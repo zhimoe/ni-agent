@@ -310,6 +310,9 @@ proc styleAnsi256*(s: string, index: int): string =
 proc styleInlineCode*(s: string): string =
   if not colorsEnabled or s.len == 0: s
   else: "\x1b[38;5;215;48;5;236m" & s & "\x1b[0m"
+proc stylePinnedEcho*(s: string): string =
+  ## Borderless gray input-bar background for the pinned user-message echo.
+  ansiWrap("48;5;236", s)
 
 proc styleHyperlink*(url, label: string): string =
   ## Format an OSC 8 clickable terminal hyperlink when colors are active.

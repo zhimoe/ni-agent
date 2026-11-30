@@ -14,6 +14,7 @@ type
   Segment* = object
     kind*: SegmentKind
     title*: string
+    prompt*: string
     entryId*: string
 
   ScreenSelection* = object
@@ -30,10 +31,11 @@ type
     scrollUp*: int
     visibleRows: int
 
-proc beginSegment*(t: Transcript, kind: SegmentKind, title = "", entryId = ""): int =
+proc beginSegment*(t: Transcript, kind: SegmentKind, title = "", entryId = "", prompt = ""): int =
   ## Open a new logical message block; committed rows and the live tail attach to it.
+  ## User segments also keep the full prompt text for the pinned echo row.
   result = t.segments.len
-  t.segments.add(Segment(kind: kind, title: title, entryId: entryId))
+  t.segments.add(Segment(kind: kind, title: title, entryId: entryId, prompt: prompt))
   t.segStart.add(t.lines.len)
   t.tailSeg = result
 
@@ -110,8 +112,43 @@ proc revealLine*(t: Transcript, row: int) =
   let targetEnd = row + max(1, t.visibleRows div 2) + 1
   t.scrollUp = clamp(t.totalLines() - targetEnd, 0, t.maxScrollUp())
 
+proc pinnedUserSegment(t: Transcript, segIdx: int): int =
+  ## Index of the user message that owns the turn containing segIdx, or -1 above the first prompt.
+  result = -1
+  var i = clamp(segIdx, 0, t.segments.high)
+  while i >= 0:
+    if t.segments[i].kind == segUser:
+      return i
+    dec i
+
+proc renderPinnedEcho(t: Transcript, prompt: string, above, width: int): string =
+  ## Borderless gray input-box row echoing the current turn's user message.
+  let hint = $above & " lines above" & (if t.atBottom(): "" else: " · End ⇣")
+  let prefix = "❯ "
+  let hintW = visibleWidth(hint)
+  var promptW = max(0, width - visibleWidth(prefix))
+  let showHint = width >= 40 and promptW >= hintW + 16
+  if showHint:
+    promptW -= hintW + 1
+  var row = prefix & truncateVisible(prompt, promptW, ellipsis = "…")
+  if showHint:
+    row.add(spaces(max(1, width - visibleWidth(row) - hintW)))
+    row.add(hint)
+  let fill = width - visibleWidth(row)
+  if fill > 0:
+    row.add(spaces(fill))
+  stylePinnedEcho(fitScreenRow(row, width))
+
 proc renderStickyHeader*(t: Transcript, segIdx, above, width: int): string =
-  ## Render the pinned one-line header of the message that owns the topmost visible row.
+  ## Pin the turn's user message above the topmost visible row, like the dock's
+  ## input box but without its rules. Fall back to the owning segment's label
+  ## when the viewport starts above the first user message (boot banner, notes).
+  let userIdx = t.pinnedUserSegment(segIdx)
+  if userIdx >= 0:
+    let prompt = (if t.segments[userIdx].prompt.len > 0: t.segments[userIdx].prompt
+                  else: t.segments[userIdx].title).strip()
+    if prompt.len > 0:
+      return t.renderPinnedEcho(prompt, above, width)
   let seg = t.segments[clamp(segIdx, 0, t.segments.high)]
   let label = case seg.kind
     of segUser: styleCyan("❯ you")

@@ -351,28 +351,36 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
       t.addLines(["a" & $i])
     check t.totalLines() == 43
 
-    # Following the live tail keeps the same header row when the message is clipped.
+    # Following the live tail pins the turn's user prompt above the clipped reply.
     check t.atBottom()
     let bottom = t.renderHistory(60, 10)
     check bottom.len == 10
-    check "assistant" in stripAnsi(bottom[0])
+    check "first question" in stripAnsi(bottom[0])
+    check "assistant" notin stripAnsi(bottom[0])
+    check "model-x" notin stripAnsi(bottom[0])
+    check "\x1b[48;5;236m" in bottom[0]
+    check "─" notin stripAnsi(bottom[0])
     check "End" notin stripAnsi(bottom[0])
     check "a29" in stripAnsi(bottom[^1])
 
-    # Scrolled into the assistant message: its header is pinned on the first row.
+    # Scrolled into the assistant message: the same prompt stays pinned, with
+    # no border rules and no assistant/model label.
     t.scrollBy(13)
     check not t.atBottom()
     let scrolled = t.renderHistory(60, 10)
     check scrolled.len == 10
-    check "assistant" in stripAnsi(scrolled[0])
-    check "model-x" in stripAnsi(scrolled[0])
+    check "first question" in stripAnsi(scrolled[0])
+    check "assistant" notin stripAnsi(scrolled[0])
+    check "model-x" notin stripAnsi(scrolled[0])
     check "lines above" in stripAnsi(scrolled[0])
+    check "End ⇣" in stripAnsi(scrolled[0])
+    check "─" notin stripAnsi(scrolled[0])
     check stripAnsi(scrolled[1]).strip().endsWith("a8")
 
-    # Scrolled into the user message: the user header is pinned instead.
+    # Scrolled into the user message itself: the prompt echo remains pinned.
     t.scrollBy(12)
     let userView = t.renderHistory(60, 10)
-    check "❯ you" in stripAnsi(userView[0])
+    check "❯ " in stripAnsi(userView[0])
     check "first question" in stripAnsi(userView[0])
     check "assistant" notin stripAnsi(userView[0])
     check stripAnsi(userView[1]).strip().endsWith("q6")
@@ -393,6 +401,21 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
 
     for row in scrolled:
       check visibleWidth(row) <= 60
+
+  test "Pinned echo shows the full prompt instead of the short segment title":
+    let t = newTranscript()
+    let prompt = "检查" & repeat("完整用户消息", 20)
+    discard t.beginSegment(segUser, "short title", prompt = prompt)
+    discard t.beginSegment(segAssistant, "model")
+    for i in 0 ..< 30:
+      t.addLines(["a" & $i])
+    discard t.renderHistory(60, 10)
+    t.scrollBy(5)
+    let header = stripAnsi(t.renderHistory(60, 10)[0])
+    check "short title" notin header
+    check "检查" in header
+    check "…" in header
+    check visibleWidth(header) == 60
 
   test "History stays filled at the top when the viewport grows":
     let t = newTranscript()

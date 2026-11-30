@@ -415,11 +415,18 @@ proc promptTitle(displayText: string): string =
       return truncateVisible(trimmed, 64, ellipsis = "…")
   ""
 
+proc promptEchoText(displayText: string): string =
+  ## Whole prompt collapsed onto one line for the pinned gray echo row.
+  let flat = displayText.replace("\r\n", "\n").replace("\t", "  ")
+    .replace('\n', ' ').strip()
+  truncateVisible(stripAnsi(flat), 4096, ellipsis = "")
+
 proc beginUserTurn*(vp: DockViewport, displayText: string, cols: int) =
   ## Start a new user message block in the transcript and render its prompt rows.
   if vp.isNil:
     return
-  discard vp.transcript.beginSegment(segUser, promptTitle(displayText))
+  discard vp.transcript.beginSegment(segUser, promptTitle(displayText),
+    prompt = promptEchoText(displayText))
   vp.redrawDock(renderUserPromptBlock(displayText, cols))
 
 # Diff & tool call formatting
@@ -517,7 +524,8 @@ proc restoreTranscript(vp: DockViewport, banner: openArray[string] = []) =
     case msg.role
     of mrUser:
       let text = stripAnsi(collectText(msg.userBlocks))
-      discard vp.transcript.beginSegment(segUser, promptTitle(text), entry.id)
+      discard vp.transcript.beginSegment(segUser, promptTitle(text), entry.id,
+        prompt = promptEchoText(text))
       vp.transcript.addLines(renderUserPromptBlock(text, cols))
     of mrAssistant:
       let thinking = stripAnsi(collectThinking(msg.assistantBlocks))
