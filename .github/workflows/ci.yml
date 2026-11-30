@@ -33,7 +33,7 @@ jobs:
             nim: 2.4.2
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Nim
         uses: jiro4989/setup-nim-action@v2
