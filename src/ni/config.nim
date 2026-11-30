@@ -25,6 +25,14 @@ type
     maxRetries*: int
     baseDelayMs*: int
     maxDelayMs*: int
+    patient*: bool
+    patientMaxRetries*: int
+    patientMaxDelayMs*: int
+
+  LoopDetectionSettings* = object
+    enabled*: bool
+    warnAfter*: int
+    abortAfter*: int
 
   CodemodeSettings* = object
     mode*: string
@@ -44,6 +52,7 @@ type
     httpProxy*: string
     httpIdleTimeoutMs*: int
     retry*: RetrySettings
+    loopDetection*: LoopDetectionSettings
     shellPath*: string
     shellCommandPrefix*: string
     skills*: seq[string]
@@ -304,7 +313,9 @@ proc defaultSettings*(): NiSettings =
     compaction: CompactionSettings(enabled: true, reserveTokens: 16384, keepRecentTokens: 20000),
     httpProxy: "",
     httpIdleTimeoutMs: 300_000,
-    retry: RetrySettings(enabled: true, maxRetries: 3, baseDelayMs: 2000, maxDelayMs: 60_000),
+    retry: RetrySettings(enabled: true, maxRetries: 3, baseDelayMs: 2000, maxDelayMs: 60_000,
+      patient: false, patientMaxRetries: 20, patientMaxDelayMs: 1_800_000),
+    loopDetection: LoopDetectionSettings(enabled: true, warnAfter: 3, abortAfter: 6),
     shellPath: "",
     shellCommandPrefix: "",
     skills: @[],
@@ -398,6 +409,23 @@ proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUs
       s.retry.baseDelayMs = max(100, r["baseDelayMs"].getInt())
     if r.hasKey("maxAgentDelayMs") and r["maxAgentDelayMs"].kind == JInt:
       s.retry.maxDelayMs = max(100, r["maxAgentDelayMs"].getInt())
+    if r.hasKey("patient") and r["patient"].kind == JBool:
+      s.retry.patient = r["patient"].getBool()
+    if r.hasKey("patientMaxRetries") and r["patientMaxRetries"].kind == JInt:
+      s.retry.patientMaxRetries = max(1, r["patientMaxRetries"].getInt())
+    if r.hasKey("patientMaxDelayMs") and r["patientMaxDelayMs"].kind == JInt:
+      s.retry.patientMaxDelayMs = max(100, r["patientMaxDelayMs"].getInt())
+
+  if node.hasKey("loopDetection") and node["loopDetection"].kind == JObject:
+    let l = node["loopDetection"]
+    if l.hasKey("enabled") and l["enabled"].kind == JBool:
+      s.loopDetection.enabled = l["enabled"].getBool()
+    if l.hasKey("warnAfter") and l["warnAfter"].kind == JInt:
+      s.loopDetection.warnAfter = max(2, l["warnAfter"].getInt())
+    if l.hasKey("abortAfter") and l["abortAfter"].kind == JInt:
+      s.loopDetection.abortAfter = max(1, l["abortAfter"].getInt())
+    if s.loopDetection.abortAfter < s.loopDetection.warnAfter:
+      s.loopDetection.abortAfter = s.loopDetection.warnAfter
 
   if node.hasKey("shellPath") and node["shellPath"].kind == JString:
     s.shellPath = expandTilde(node["shellPath"].getStr())

@@ -1,7 +1,7 @@
 # Core multi-turn Agent runtime: @file expansion, context compaction, streaming LLM turns, and tool execution loop.
 
-import std/[base64, json, monotimes, options, os, sets, strutils, tables, times]
-import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, subagents, utf8]
+import std/[algorithm, base64, hashes, json, monotimes, options, os, sets, strutils, tables, times]
+import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, subagents, loopguard, utf8]
 
 const MaxAgentTurnsPerRun* = 64
 
@@ -19,6 +19,7 @@ type
     aekCompaction
     aekTurnEnd
     aekQueueUpdate
+    aekNotice
     aekRunEnd
 
   AgentEvent* = object
@@ -60,6 +61,8 @@ type
       turnToolResults*: seq[AgentMessage]
     of aekQueueUpdate:
       queuedSteering*, queuedFollowUps*: seq[string]
+    of aekNotice:
+      text*: string
     of aekRunEnd:
       finalMessage*: AgentMessage
       totalTurns*: int
@@ -268,6 +271,18 @@ proc runtimeSystemPrompt*(rt: AgentRuntime): string =
     skills: rt.skills,
     mcpManager: rt.mcpManager
   ))
+
+proc promptIdentityHash*(rt: AgentRuntime): string =
+  ## Hash everything that forms the provider cache prefix: system prompt and
+  ## the direct tool schemas. Sorting schemas keeps the hash stable across
+  ## process starts even if registration order changes.
+  var schemas = rt.toolRegistry.declaredToolSchemas()
+  schemas.sort(proc(a, b: ToolSchemaDef): int = cmp(a.name, b.name))
+  var h: Hash = hash(rt.runtimeSystemPrompt())
+  for schema in schemas:
+    h = h !& hash(schema.name) !& hash(schema.description)
+    h = h !& hash(if schema.parameters.isNil: "" else: $schema.parameters)
+  $h
 
 proc compactSession*(rt: AgentRuntime, force = false, onEvent: AgentEventCallback = nil,
                      abort: AbortFlag = nil, overflow = false, customInstructions = ""): Option[string] =
@@ -539,12 +554,23 @@ proc runPrompt*(
   let firstNewEntry = rt.session.entries.len
   if not onEvent.isNil:
     onEvent(AgentEvent(kind: aekRunStart))
+  let promptIdentity = rt.promptIdentityHash()
+  let previousIdentity = rt.session.readPromptIdentity()
+  if previousIdentity.len > 0 and rt.session.entries.len > 0 and
+      previousIdentity != promptIdentity and not onEvent.isNil:
+    onEvent(AgentEvent(kind: aekNotice,
+      text: "Prompt cache prefix changed (system prompt, tools, or skills); the provider may miss its cache."))
+  discard rt.session.writePromptIdentity(promptIdentity)
   let userMsg = if literalPrompt: newUserMessage(rawPrompt)
     else: rt.buildUserPromptMessage(rawPrompt, explicitFiles, extraImages)
   rt.appendObservedMessage(userMsg, onEvent)
 
   var turns = 0
   var lastAssistant = AgentMessage(role: mrAssistant, timestampMs: nowUnixMs(), stopReason: srStop)
+  let loopGuard = newLoopGuard(LoopGuardConfig(
+    enabled: rt.cfg.settings.loopDetection.enabled,
+    warnAfter: rt.cfg.settings.loopDetection.warnAfter,
+    abortAfter: rt.cfg.settings.loopDetection.abortAfter))
 
   while true:
     if turnAbort.aborted:
@@ -619,8 +645,10 @@ proc runPrompt*(
       if rt.steeringQueue.len == 0 and rt.followUpQueue.len == 0:
         break
       if turns < rt.maxTurnsPerRun:
-        discard rt.appendQueuedPrompts(rt.steeringQueue, rt.steeringMode, onEvent) or
+        let appended = rt.appendQueuedPrompts(rt.steeringQueue, rt.steeringMode, onEvent) or
           rt.appendQueuedPrompts(rt.followUpQueue, rt.followUpMode, onEvent)
+        if appended:
+          loopGuard.reset()
       continue
 
     let toolCtx = ToolContext(
@@ -639,8 +667,11 @@ proc runPrompt*(
         else:
           pool.manage(name, args, turnAbort)
 
+    var loopAborted = false
+    var loopAbortReason = ""
+
     var toolResults: seq[AgentMessage]
-    for tc in toolCalls:
+    for toolIndex, tc in toolCalls.pairs:
       if turnAbort.aborted:
         let abortedOut = ToolOutput(content: @[textBlock("Tool execution cancelled by user")], isError: true)
         let toolMessage = newToolResultMessage(tc.id, tc.name, abortedOut)
@@ -661,7 +692,16 @@ proc runPrompt*(
               updateToolArgs: args, partialOutput: partial))
 
       let toolStarted = getMonoTime()
-      let outp = rt.toolRegistry.invokeTool(tc.name, tc.arguments, toolCtx)
+      var outp = rt.toolRegistry.invokeTool(tc.name, tc.arguments, toolCtx)
+      let observation = loopGuard.observe(tc.name, tc.arguments, outp)
+      if observation.verdict in {lvWarn, lvAbort}:
+        let notice = loopNoticeText(tc.name, observation.repeats, observation.verdict == lvAbort)
+        outp.content.add(textBlock("[harness note] " & notice))
+        if not onEvent.isNil:
+          onEvent(AgentEvent(kind: aekNotice, text: notice))
+        if observation.verdict == lvAbort:
+          loopAborted = true
+          loopAbortReason = notice
       if outp.diff.len > 0:
         rt.lastDiff = outp.diff
 
@@ -673,10 +713,26 @@ proc runPrompt*(
       toolResults.add(toolMessage)
       rt.appendObservedMessage(toolMessage, onEvent)
 
+      if loopAborted:
+        for skippedIndex in toolIndex + 1 ..< toolCalls.len:
+          let skipped = toolCalls[skippedIndex]
+          let skippedOut = ToolOutput(
+            content: @[textBlock("Skipped: the run was stopped after a repeated identical tool call.")],
+            isError: true)
+          let skippedMessage = newToolResultMessage(skipped.id, skipped.name, skippedOut)
+          toolResults.add(skippedMessage)
+          rt.appendObservedMessage(skippedMessage, onEvent)
+        break
+
     if not onEvent.isNil:
       onEvent(AgentEvent(kind: aekTurnEnd, assistantMessage: assistantMsg, turnToolResults: toolResults))
+    if loopAborted:
+      lastAssistant.stopReason = srError
+      lastAssistant.errorMessage = loopAbortReason
+      break
     if not turnAbort.aborted and turns < rt.maxTurnsPerRun:
-      discard rt.appendQueuedPrompts(rt.steeringQueue, rt.steeringMode, onEvent)
+      if rt.appendQueuedPrompts(rt.steeringQueue, rt.steeringMode, onEvent):
+        loopGuard.reset()
 
   if turnAbort.aborted:
     lastAssistant.stopReason = srAborted

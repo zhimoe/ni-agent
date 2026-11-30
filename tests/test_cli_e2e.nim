@@ -160,6 +160,9 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
           }
         }
       }""")
+      # This fixture's model deliberately repeats one call to exercise turn
+      # limits; loop detection would stop it first.
+      writeFile(agentDir / "settings.json", """{"loopDetection":{"enabled":false}}""")
 
       # 1. Test `ni auth login` & `ni auth check`
       let (_, loginCode) = execCmdEx(quoteShell(niBin) & " auth login mocklocal --api-key test-key-99 --agent-dir " & quoteShell(agentDir))

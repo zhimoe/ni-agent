@@ -10,6 +10,17 @@ proc readRpcOutput(stream: Stream): string =
     result.add(line & "\n")
 
 suite "TUI Layout, Multi-line Input Editor, and Terminal Markdown Renderer":
+  test "Usage receipts summarize one run's tokens, cache, cost, and elapsed time":
+    let receipt = formatUsageReceipt(Usage(inputTokens: 400, outputTokens: 60,
+      cacheReadTokens: 200, cacheWriteTokens: 10, totalTokens: 670, costTotal: 0.004), 1500)
+    check "↑400" in receipt
+    check "↓60" in receipt
+    check "R200" in receipt
+    check "W10" in receipt
+    check "$0.004" in receipt
+    check "1.5s" in receipt
+    check formatUsageReceipt(Usage(), 1000) == ""
+
   test "Unicode/CJK visibleWidth, ANSI/OSC8 stripping, and ANSI-preserving word wrap":
     let prevColors = colorsActive()
     setColorsEnabled(true)

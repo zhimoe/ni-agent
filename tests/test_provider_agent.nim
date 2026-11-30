@@ -1,7 +1,7 @@
 # Unit and integration tests for LLM providers (SSE streaming, DeepSeek reasoning_content, OpenAI Responses), sessions, and Agent loop.
 
 import std/[json, os, strutils, tables, unittest]
-import ../src/ni/[types, config, trust, provider, tools, mcp, session, agent]
+import ../src/ni/[types, config, trust, provider, tools, mcp, session, agent, loopguard]
 
 suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
   test "OpenAI Completions SSE streaming with DeepSeek reasoning_content & multi-chunk tool_calls":
@@ -322,3 +322,117 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check partialReply.stopReason == srLength
     check collectText(partialReply.assistantBlocks) == "Responses API works!"
     check partialReply.usage.totalTokens == 60
+
+  test "Provider errors classify into retryable categories and honor Retry-After":
+    proc failure(status: int; text: string; retryAfterMs = 0): AgentMessage =
+      AgentMessage(role: mrAssistant, stopReason: srError, errorMessage: text,
+        errorStatus: status, retryAfterMs: retryAfterMs)
+
+    check classifyProviderError(failure(429, "rate limit exceeded")) == pekRateLimit
+    check retryableError(pekRateLimit, patient = false)
+    check classifyProviderError(failure(529, "server overloaded")) == pekOverloaded
+    check retryableError(pekOverloaded, patient = false)
+    check classifyProviderError(failure(500, "internal server error")) == pekServer
+    check classifyProviderError(failure(0, "connection reset by peer")) == pekNetwork
+    check classifyProviderError(failure(0, "Provider 'x' HTTP 503: unavailable")) == pekServer
+    check classifyProviderError(failure(401, "invalid api key")) == pekAuth
+    check not retryableError(pekAuth, patient = true)
+    check classifyProviderError(failure(400, "maximum context length exceeded")) == pekContext
+    check not retryableError(pekContext, patient = true)
+    check classifyProviderError(failure(400, "bad request")) == pekRequest
+    check classifyProviderError(failure(402, "insufficient quota")) == pekQuota
+    check not retryableError(pekQuota, patient = false)
+    check retryableError(pekQuota, patient = true)
+
+    check parseRetryAfterMs({"retry-after": "2"}.toTable) == 2000
+    check parseRetryAfterMs({"retry-after": "0.25"}.toTable) == 250
+    check parseRetryAfterMs({"retry-after-ms": "25"}.toTable) == 25
+    check parseRetryAfterMs({"x-ratelimit-reset-requests": "6m0s"}.toTable) == 360_000
+    check parseRetryAfterMs({"x-ratelimit-reset-after": "1.5s"}.toTable) == 1500
+    check parseRetryAfterMs(initTable[string, string]()) == 0
+
+  test "Loop guard warns once then aborts on identical repeated tool results":
+    let guard = newLoopGuard(LoopGuardConfig(enabled: true, warnAfter: 3, abortAfter: 6))
+    let args = %*{"path": "same.txt"}
+    let output = ToolOutput(content: @[textBlock("unchanged")])
+
+    check guard.observe("read", args, output).verdict == lvContinue
+    check guard.observe("read", args, output).verdict == lvContinue
+    check guard.observe("read", args, output).verdict == lvWarn
+    check guard.observe("read", args, output).verdict == lvContinue
+    check guard.observe("read", args, output).verdict == lvContinue
+    check guard.observe("read", args, output).verdict == lvAbort
+
+    # A different result is progress and resets the strike count.
+    let changed = ToolOutput(content: @[textBlock("changed")])
+    check guard.observe("read", args, changed).verdict == lvContinue
+    check guard.observe("read", args, changed).verdict == lvContinue
+    check guard.observe("read", args, changed).verdict == lvWarn
+
+    # Different arguments are a different call even with the same result.
+    let otherArgs = %*{"path": "other.txt"}
+    check guard.observe("read", otherArgs, changed).verdict == lvContinue
+
+  test "Agent run stops after the loop guard's abort threshold":
+    let tmp = getTempDir() / ("ni_loop_" & $nowUnixMs())
+    createDir(tmp)
+    defer: removeDir(tmp)
+    let agentDir = tmp / "agent"
+    let ws = tmp / "ws"
+    createDir(agentDir)
+    createDir(ws)
+    writeFile(ws / "note.txt", "same result\n")
+    saveApiKeyCredential(agentDir, "deepseek", "sk-mock-deepseek")
+
+    var calls = 0
+    let mockTransport: HttpStreamTransport = proc(
+      url, httpMethod: string,
+      headers: Table[string, string],
+      body, proxyUrl: string,
+      timeoutMs: int,
+      abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      inc calls
+      onLine("""data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_r","type":"function","function":{"name":"read","arguments":"{\"path\":\"note.txt\"}"}}]},"finish_reason":"tool_calls"}]}""")
+      onLine("data: [DONE]")
+      HttpStreamResponse(statusCode: 200)
+
+    let cfg = loadConfigBundle(ws, agentDir)
+    let provReg = newProviderRegistry(cfg, mockTransport)
+    let toolReg = newToolRegistry(cfg.settings.defaultTools)
+    let mcpMgr = McpManager(servers: initOrderedTable[string, McpServerSession](), diagnostics: @[], workspaceRoot: ws)
+    let sess = newSessionManager(ws, tmp / "sessions", persist = true)
+    defer: sess.close()
+    let sec = newSecurityPolicy(ws, agentDir, smBalanced)
+    let (model, _) = provReg.resolveModel(cfg, "deepseek/deepseek-reasoner")
+    let rt = newAgentRuntime(cfg = cfg, providerRegistry = provReg, toolRegistry = toolReg,
+      mcpManager = mcpMgr, skills = @[], security = sec, session = sess,
+      initialModel = model, thinkingLevel = tlOff)
+
+    var notices: seq[string]
+    let finalMsg = rt.runPrompt("Read forever", onEvent = proc(ev: AgentEvent) =
+      if ev.kind == aekNotice: notices.add(ev.text))
+    check finalMsg.stopReason == srError
+    check "Loop detected" in finalMsg.errorMessage
+    check calls == cfg.settings.loopDetection.abortAfter
+    check notices.len == 2  # one warning, one abort
+    check "try a different approach" in notices[0]
+    check "stopping this run" in notices[1]
+
+  test "Prompt identity sidecar survives a session reload":
+    let tmp = getTempDir() / ("ni_identity_" & $nowUnixMs())
+    createDir(tmp)
+    defer: removeDir(tmp)
+
+    let sess = newSessionManager(tmp, tmp / "sessions", persist = true)
+    defer: sess.close()
+    discard sess.appendMessage(newUserMessage("hello"))
+    check sess.promptIdentityPath().len > 0
+    check sess.writePromptIdentity("hash-123")
+    check sess.readPromptIdentity() == "hash-123"
+
+    let reloaded = loadSessionFile(sess.filePath, persist = false)
+    check reloaded.readPromptIdentity() == "hash-123"
+    check not reloaded.writePromptIdentity("hash-456")
+    check reloaded.readPromptIdentity() == "hash-123"

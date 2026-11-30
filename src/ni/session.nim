@@ -273,6 +273,35 @@ proc sessionHeaderToJson*(sm: SessionManager): JsonNode =
   if sm.parentSessionPath.len > 0:
     result["parentSession"] = %sm.parentSessionPath
 
+proc promptIdentityPath*(sm: SessionManager): string =
+  ## Sidecar path for the prompt-cache identity; Pi ignores this file.
+  if sm.isNil or sm.filePath.len == 0: "" else: sm.filePath & ".prompt-identity"
+
+proc readPromptIdentity*(sm: SessionManager): string =
+  ## Last recorded system-prompt/tool identity for this session, or "".
+  let path = sm.promptIdentityPath()
+  if path.len == 0 or not fileExists(path):
+    return ""
+  try:
+    let node = parseFile(path)
+    node{"hash"}.getStr("")
+  except CatchableError:
+    ""
+
+proc writePromptIdentity*(sm: SessionManager, identity: string): bool =
+  ## Record the identity beside the JSONL so a resume can detect prefix drift.
+  ## Read-only sessions (`--no-session`) never write the sidecar.
+  if sm.isNil or not sm.persist:
+    return false
+  let path = sm.promptIdentityPath()
+  if path.len == 0 or identity.len == 0:
+    return false
+  try:
+    writeFile(path, $ %*{"version": 1, "hash": identity})
+    true
+  except CatchableError:
+    false
+
 proc flushSessionFile(file: File, path: string) =
   proc fflush(stream: File): cint {.importc, header: "<stdio.h>".}
   if fflush(file) != 0:

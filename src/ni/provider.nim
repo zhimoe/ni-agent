@@ -1,6 +1,6 @@
 # Extensible LLM provider registry and real-time SSE streaming adapters (OpenAI, DeepSeek, and OpenAI-compatible endpoints).
 
-import std/[asyncdispatch, httpclient, json, monotimes, net, options, os, strutils, tables, times, uri]
+import std/[asyncdispatch, httpclient, json, monotimes, net, options, os, random, strutils, tables, times, uri]
 import ./[types, config, utf8, release_info]
 
 type
@@ -62,6 +62,8 @@ type
     name: string
     argsBuf: string
     started: bool
+
+proc parseRetryAfterMs*(headers: Table[string, string]): int
 
 # Default real-time SSE / HTTP line transport backed by AsyncHttpClient
 
@@ -659,7 +661,9 @@ proc openAICompletionsAdapter*(
       thinkingLevel: req.thinkingLevel,
       usage: usage,
       stopReason: srError,
-      errorMessage: errMsg
+      errorMessage: errMsg,
+      errorStatus: (if httpResp.statusCode >= 400: httpResp.statusCode else: 0),
+      retryAfterMs: parseRetryAfterMs(httpResp.headers)
     )
 
   # Fallback when an OpenAI-compatible proxy returns a single JSON object instead of SSE
@@ -922,7 +926,9 @@ proc openAIResponsesAdapter*(
       thinkingLevel: req.thinkingLevel,
       usage: usage,
       stopReason: srError,
-      errorMessage: errMsg
+      errorMessage: errMsg,
+      errorStatus: (if httpResp.statusCode >= 400: httpResp.statusCode else: 0),
+      retryAfterMs: parseRetryAfterMs(httpResp.headers)
     )
 
   var blocks: seq[ContentBlock] = @[]
@@ -1321,7 +1327,9 @@ proc anthropicMessagesAdapter*(
       thinkingLevel: req.thinkingLevel,
       usage: usage,
       stopReason: srError,
-      errorMessage: errMsg
+      errorMessage: errMsg,
+      errorStatus: (if httpResp.statusCode >= 400: httpResp.statusCode else: 0),
+      retryAfterMs: parseRetryAfterMs(httpResp.headers)
     )
 
   var blocks: seq[ContentBlock] = @[]
@@ -1670,7 +1678,9 @@ proc googleGenerativeAIAdapter*(
       thinkingLevel: req.thinkingLevel,
       usage: usage,
       stopReason: srError,
-      errorMessage: errMsg
+      errorMessage: errMsg,
+      errorStatus: (if httpResp.statusCode >= 400: httpResp.statusCode else: 0),
+      retryAfterMs: parseRetryAfterMs(httpResp.headers)
     )
 
   computeCost(req.model.cost, usage)
@@ -2257,6 +2267,141 @@ proc prepareProviderAccess*(reg: ProviderRegistry, cfg: ConfigBundle, model: Mod
       "'. Set $" & model.provider.toUpperAscii() & "_API_KEY, run `ni auth login " & model.provider &
       "`, or configure ~/.pi/agent/auth.json or models.json."
 
+type
+  ProviderErrorKind* = enum
+    pekNone        ## Not a provider failure (success, abort, or empty error).
+    pekAuth        ## Missing/invalid credentials: retrying cannot help.
+    pekQuota       ## Plan or account quota is exhausted; patient retry may help.
+    pekRateLimit   ## Transient rate limit.
+    pekOverloaded  ## Provider is overloaded or shedding load.
+    pekServer      ## Transient upstream 5xx.
+    pekTimeout     ## Request or stream timed out.
+    pekNetwork     ## Connection reset, DNS, TLS, or truncated transport.
+    pekContext     ## Context length exceeded; the harness must compact.
+    pekRequest     ## Other non-retryable request error.
+
+proc httpStatusFromError*(msg: AgentMessage): int =
+  ## Prefer the structured status recorded by an adapter; fall back to the text.
+  if msg.errorStatus > 0:
+    return msg.errorStatus
+  let marker = "HTTP "
+  let idx = msg.errorMessage.find(marker)
+  if idx < 0:
+    return 0
+  var i = idx + marker.len
+  var digits = ""
+  while i < msg.errorMessage.len and msg.errorMessage[i] in {'0'..'9'}:
+    digits.add(msg.errorMessage[i])
+    inc i
+  if digits.len == 0:
+    return 0
+  try: parseInt(digits) except ValueError: 0
+
+proc classifyProviderError*(msg: AgentMessage): ProviderErrorKind =
+  ## Classify a failed provider turn so retry policy does not depend on one
+  ## substring per HTTP status. Text checks cover proxies and providers that
+  ## return errors in a 200 stream.
+  if msg.stopReason != srError:
+    return pekNone
+  let text = msg.errorMessage.toLowerAscii()
+  if text.len == 0:
+    return pekNone
+  let status = msg.httpStatusFromError()
+
+  if "context length" in text or "context window" in text or
+      "maximum context" in text or "too many tokens" in text or
+      "too many input tokens" in text or "prompt is too long" in text or
+      "input is too long" in text or "request too large" in text or
+      status == 413:
+    return pekContext
+  if status == 401 or status == 403 or "invalid api key" in text or
+      "incorrect api key" in text or "unauthorized" in text or
+      "authentication" in text or "no api key configured" in text:
+    return pekAuth
+  if "insufficient_quota" in text or "insufficient quota" in text or
+      "quota exceeded" in text or "quota has been exceeded" in text or
+      "billing" in text:
+    return pekQuota
+  if status == 429 or "rate limit" in text or "too many requests" in text or
+      "requests per" in text or "tokens per" in text:
+    return pekRateLimit
+  if status == 529 or "overloaded" in text or "server is busy" in text or
+      "capacity" in text:
+    return pekOverloaded
+  if status == 408 or status == 504 or "timeout" in text or "timed out" in text:
+    return pekTimeout
+  if status >= 500 or "internal server error" in text or "bad gateway" in text or
+      "service unavailable" in text:
+    return pekServer
+  if "connection" in text or "network" in text or "socket" in text or
+      "connection reset" in text or "stream idle" in text or "eof" in text or
+      "tls" in text or "dns" in text:
+    return pekNetwork
+  if status >= 400:
+    return pekRequest
+  pekNone
+
+proc retryableError*(kind: ProviderErrorKind, patient: bool): bool =
+  ## Whether another attempt can reasonably succeed. Quota waits are opt-in
+  ## because a free tier may not recover for hours.
+  case kind
+  of pekRateLimit, pekOverloaded, pekServer, pekTimeout, pekNetwork: true
+  of pekQuota: patient
+  of pekNone, pekAuth, pekContext, pekRequest: false
+
+proc parseRetryAfterMs*(headers: Table[string, string]): int =
+  ## Parse the common server hints: retry-after-ms, retry-after (seconds or
+  ## HTTP-date), and x-ratelimit-reset-{after,requests} seconds.
+  if headers.len == 0:
+    return 0
+  let msRaw = headers.getOrDefault("retry-after-ms", "").strip()
+  if msRaw.len > 0:
+    try: return max(0, parseInt(msRaw)) except ValueError: discard
+  let after = headers.getOrDefault("retry-after", "").strip()
+  if after.len > 0:
+    try:
+      return max(0, int(parseFloat(after) * 1000.0))
+    except ValueError:
+      try:
+        let whenUtc = parse(after, "ddd, dd MMM yyyy HH:mm:ss 'GMT'", utc())
+        return max(0, (whenUtc.toTime - getTime()).inMilliseconds)
+      except CatchableError:
+        discard
+  for key in ["x-ratelimit-reset-after", "x-ratelimit-reset-requests"]:
+    let raw = headers.getOrDefault(key, "").strip()
+    if raw.len == 0:
+      continue
+    try:
+      return max(0, int(parseFloat(raw) * 1000.0))
+    except ValueError:
+      # OpenAI style durations: "1s", "500ms", "6m0s".
+      var totalMs = 0.0
+      var i = 0
+      while i < raw.len:
+        if raw[i] notin {'0'..'9', '.'}:
+          inc i
+          continue
+        var j = i
+        while j < raw.len and raw[j] in {'0'..'9', '.'}:
+          inc j
+        var k = j
+        while k < raw.len and raw[k] in {'a'..'z', 'A'..'Z'}:
+          inc k
+        try:
+          let value = parseFloat(raw[i ..< j])
+          case raw[j ..< k].toLowerAscii()
+          of "ms": totalMs += value
+          of "s", "": totalMs += value * 1000.0
+          of "m": totalMs += value * 60_000.0
+          of "h": totalMs += value * 3_600_000.0
+          else: discard
+        except ValueError:
+          discard
+        i = k
+      if totalMs > 0:
+        return int(totalMs)
+  0
+
 proc streamCompletion*(
   reg: ProviderRegistry,
   cfg: ConfigBundle,
@@ -2307,14 +2452,20 @@ proc streamCompletion*(
   defer:
     runAbort.onIdle = prevTick
 
-  let maxAttempts = if cfg.settings.retry.enabled: max(1, cfg.settings.retry.maxRetries + 1) else: 1
+  let patient = cfg.settings.retry.patient
+  let maxAttempts =
+    if not cfg.settings.retry.enabled: 1
+    elif patient: max(cfg.settings.retry.maxRetries + 1, cfg.settings.retry.patientMaxRetries)
+    else: max(1, cfg.settings.retry.maxRetries + 1)
+  let delayCap = if patient: cfg.settings.retry.patientMaxDelayMs
+    else: cfg.settings.retry.maxDelayMs
   var attempt = 0
   proc finishRetry(msg: AgentMessage): AgentMessage =
     if attempt > 1 and not onEvent.isNil:
       onEvent(StreamEvent(kind: sekRetryEnd, retryAttempt: attempt,
         retryError: (if msg.stopReason in {srError, srAborted}: msg.errorMessage else: "")))
     msg
-  while attempt < maxAttempts:
+  while true:
     inc attempt
     if runAbort.pollAbort():
       return finishRetry(AgentMessage(role: mrAssistant, provider: model.provider, model: model.id,
@@ -2322,13 +2473,18 @@ proc streamCompletion*(
     let msg = adapter(req, reg.transport, onEvent, runAbort)
     if msg.stopReason != srError or runAbort.aborted:
       return finishRetry(msg)
-    let isTransient = ("HTTP 429" in msg.errorMessage) or ("HTTP 408" in msg.errorMessage) or
-                      ("HTTP 500" in msg.errorMessage) or ("HTTP 502" in msg.errorMessage) or
-                      ("HTTP 503" in msg.errorMessage) or ("HTTP 504" in msg.errorMessage) or
-                      ("timeout" in msg.errorMessage.toLowerAscii())
-    if not isTransient or attempt >= maxAttempts:
+    let kind = classifyProviderError(msg)
+    if not retryableError(kind, patient) or attempt >= maxAttempts:
       return finishRetry(msg)
-    let delayMs = min(cfg.settings.retry.baseDelayMs * (1 shl min(20, attempt - 1)), cfg.settings.retry.maxDelayMs)
+    var delayMs = min(cfg.settings.retry.baseDelayMs * (1 shl min(20, attempt - 1)), delayCap)
+    if msg.retryAfterMs > 0:
+      if msg.retryAfterMs > delayCap and not patient:
+        # Waiting less than the server asked for only burns another request.
+        return finishRetry(msg)
+      delayMs = max(delayMs, min(msg.retryAfterMs, delayCap))
+    # Spread retries from concurrent sessions instead of retrying in lockstep.
+    delayMs += rand(max(1, delayMs div 5))
+    delayMs = min(delayMs, delayCap)
     let deadline = getMonoTime() + initDuration(milliseconds = delayMs)
     runAbort.retrying = true
     if not onEvent.isNil:

@@ -475,9 +475,10 @@ proc renderColoredDiff*(diff: string) =
   for l in formatColoredDiffLines(diff):
     stdout.writeLine(l)
 
-proc handleWorkspaceDiff(vp: DockViewport) =
+proc handleWorkspaceDiff(vp: DockViewport, abort: AbortFlag = nil,
+                         onIdle: proc() {.closure.} = nil) =
   try:
-    let sections = readWorkspaceDiff(vp.rt.cfg.cwd, vp.rt.security)
+    let sections = readWorkspaceDiff(vp.rt.cfg.cwd, vp.rt.security, abort, onIdle)
     let width = max(8, terminalSize().cols - 1)
     var lines = @[styleBold("  Workspace diff")]
     if sections.len == 0:
@@ -496,8 +497,11 @@ proc handleWorkspaceDiff(vp: DockViewport) =
     else:
       vp.printAboveDock(lines)
   except CatchableError as error:
-    let message = fitScreenRow(stripAnsi(error.msg), high(int))
-    vp.printAboveDock("  " & styleRed("Could not read workspace diff: " & message))
+    if not abort.isNil and abort.aborted:
+      vp.printAboveDock("  " & styleYellow("Workspace diff cancelled."))
+    else:
+      let message = fitScreenRow(stripAnsi(error.msg), high(int))
+      vp.printAboveDock("  " & styleRed("Could not read workspace diff: " & message))
 
 proc indentLines(lines: openArray[string], pad = "  "): seq[string] =
   for l in lines:
@@ -662,6 +666,34 @@ proc runExitCode(reason: StopReason): int =
   of srTurnLimit: 3
   of srAborted: 130
 
+proc usageDelta(after, before: Usage): Usage =
+  Usage(
+    inputTokens: max(0, after.inputTokens - before.inputTokens),
+    outputTokens: max(0, after.outputTokens - before.outputTokens),
+    cacheReadTokens: max(0, after.cacheReadTokens - before.cacheReadTokens),
+    cacheWriteTokens: max(0, after.cacheWriteTokens - before.cacheWriteTokens),
+    totalTokens: max(0, after.totalTokens - before.totalTokens),
+    costTotal: max(0.0, after.costTotal - before.costTotal))
+
+proc formatUsageReceipt*(usage: Usage, elapsedMs: int64): string =
+  ## One dim line after a run: this run's tokens, cache use, and cost.
+  var parts: seq[string] = @[]
+  if usage.inputTokens > 0:
+    parts.add("↑" & formatCompactCount(usage.inputTokens))
+  if usage.outputTokens > 0:
+    parts.add("↓" & formatCompactCount(usage.outputTokens))
+  if usage.cacheReadTokens > 0:
+    parts.add("R" & formatCompactCount(usage.cacheReadTokens))
+  if usage.cacheWriteTokens > 0:
+    parts.add("W" & formatCompactCount(usage.cacheWriteTokens))
+  if usage.costTotal > 0.0:
+    parts.add("$" & formatFloat(usage.costTotal, ffDecimal, 3))
+  if parts.len == 0:
+    return ""
+  if elapsedMs > 0:
+    parts.add(formatFloat(elapsedMs.float / 1000.0, ffDecimal, 1) & "s")
+  "  ↳ " & parts.join(" · ")
+
 proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): AgentEventCallback =
   ## Build a streaming terminal renderer (dock-aware when vp != nil; standalone fallback otherwise).
   if vp.isNil:
@@ -692,6 +724,10 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
         of sekError:
           if inText: mdStream.finishStream(); inText = false
           stdout.writeLine(styleRed("✗ " & ev.streamEvent.errorMsg))
+        of sekRetryStart:
+          stdout.writeLine(styleYellow("  ⟳ Retry " & $ev.streamEvent.retryAttempt & "/" &
+            $ev.streamEvent.retryLimit & " in " &
+            formatFloat(ev.streamEvent.retryDelayMs.float / 1000.0, ffDecimal, 1) & "s"))
         else: discard
       of aekToolStart:
         if inText: mdStream.finishStream(); inText = false
@@ -706,6 +742,8 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
           stdout.writeLine(styleDim("    " & line))
       of aekTurnEnd:
         if inText: mdStream.finishStream(); inText = false
+      of aekNotice:
+        stdout.writeLine(styleYellow("  " & ev.text))
       of aekRunEnd:
         if ev.finalMessage.stopReason in {srLength, srTurnLimit, srToolUse}:
           stdout.writeLine(styleYellow(runStopMessage(ev.finalMessage, ev.totalTurns)))
@@ -802,6 +840,14 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
         discard vp.transcript.beginSegment(segNotice)
         vp.redrawDock(@["  " & styleRed("✗ " & sev.errorMsg), ""])
 
+      of sekRetryStart:
+        if inText:
+          flushTextAboveDock()
+        vp.activeTailLines.setLen(0)
+        vp.setWorkingStatus("Retrying", "attempt " & $sev.retryAttempt & " of " & $sev.retryLimit)
+        vp.redrawDock(@["  " & styleYellow("⟳ Retry " & $sev.retryAttempt & "/" & $sev.retryLimit &
+          " in " & formatFloat(sev.retryDelayMs.float / 1000.0, ffDecimal, 1) & "s")])
+
       else:
         discard
 
@@ -847,6 +893,9 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       for i in firstTurnSegment ..< vp.transcript.segments.len:
         vp.transcript.segments[i].entryId = ev.assistantEntryId
       vp.redrawDock()
+
+    of aekNotice:
+      vp.printAboveDock("  " & styleYellow(ev.text))
 
     of aekRunEnd:
       vp.setWorkingStatus()
@@ -1182,6 +1231,8 @@ proc makeJsonEventPrinter*(): AgentEventCallback =
       emit(%*{"type": "turn_end", "message": ev.assistantMessage.toJson(), "toolResults": results})
     of aekQueueUpdate:
       emit(%*{"type": "queue_update", "steering": ev.queuedSteering, "followUp": ev.queuedFollowUps})
+    of aekNotice:
+      emit(%*{"type": "notice", "text": ev.text})
     of aekRunEnd:
       var messages = newJArray()
       for message in ev.runMessages: messages.add(message.toJson())
@@ -1446,6 +1497,27 @@ proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArr
   )
   vp.ed.invalidateFileCache()
 
+proc pollKeysDuringCommand(vp: DockViewport, abort: AbortFlag, deferredText: var string) =
+  ## Keep the editor and Esc alive while a slow slash command is on the main
+  ## thread. A submitted prompt is held aside and run after the command.
+  while true:
+    let kevOpt = vp.pollDockKey(0)
+    if kevOpt.isNone:
+      break
+    let kev = kevOpt.get
+    if kev.kind == kkEof:
+      abort.aborted = true
+      break
+    if (kev.kind == kkEscape and vp.ed.acKind == ackNone) or
+        (kev.kind == kkCtrlC and vp.ed.currentText().len == 0):
+      abort.aborted = true
+    else:
+      let outcome = vp.handleDockKey(kev)
+      if outcome.isSome and outcome.get.kind == eokSubmit and
+          outcome.get.text.strip().len > 0:
+        deferredText = outcome.get.text
+    vp.redrawDock()
+
 proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq[string] = @[],
                          noAltScreen = false): int =
   ## Run the interactive editor in a fixed viewport or the terminal's regular scrollback.
@@ -1595,6 +1667,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
   proc runTurn(prompt: string, explicitFiles: seq[string] = @[]) =
     reporter.report(hsWorking)
     defer: reporter.report(hsIdle)
+    let usageBefore = rt.session.totalUsage
+    let startedAt = getMonoTime()
     if vp.fullScreen:
       runAgentTurnDocked(vp, prompt, explicitFiles)
       while vp.queuedShellCommands.len > 0:
@@ -1607,6 +1681,21 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       defer: activeRunAbort = nil
       discard rt.runPrompt(prompt, explicitFiles,
         onEvent = makeInteractiveEventPrinter(rt.cfg.settings.hideThinkingBlock), abort = runAbort)
+    let receipt = formatUsageReceipt(usageDelta(rt.session.totalUsage, usageBefore),
+      (getMonoTime() - startedAt).inMilliseconds)
+    if receipt.len > 0:
+      vp.printAboveDock(styleDim(receipt))
+
+  proc runDeferredInput(text: string, cols: int) =
+    ## Input submitted while a slow command owned the main thread. Slash and
+    ## shell commands go back to the editor so their dispatch rules still run.
+    if text.startsWith("/") or text.startsWith("!"):
+      vp.ed.setText(text)
+      vp.printAboveDock("  " & styleDim("Input restored; press Enter to run it."))
+      vp.redrawDock()
+    else:
+      vp.beginUserTurn(text, cols)
+      runTurn(text)
 
   vp.restoreTranscript(banner)
   if initialPrompt.strip().len > 0 or initialFiles.len > 0:
@@ -1697,8 +1786,26 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       of "/copy":
         handleCopyCommand(rt, arg, vp)
       of "/diff":
-        if arg.len == 0: handleWorkspaceDiff(vp)
-        else: vp.printAboveDock("  " & styleYellow("Usage: /diff"))
+        if arg.len > 0:
+          vp.printAboveDock("  " & styleYellow("Usage: /diff"))
+        elif vp.fullScreen:
+          let diffAbort = newAbortFlag()
+          var deferredDiff = ""
+          vp.setWorkingStatus("Reading diff")
+          vp.redrawDock()
+          vp.flushPaint(immediate = true)
+          handleWorkspaceDiff(vp, diffAbort, proc() =
+            pollKeysDuringCommand(vp, diffAbort, deferredDiff)
+            vp.refreshWorkingPaint())
+          vp.setWorkingStatus()
+          if diffAbort.aborted:
+            vp.redrawDock()
+          elif deferredDiff.strip().len > 0:
+            runDeferredInput(deferredDiff, cols)
+          else:
+            vp.redrawDock()
+        else:
+          handleWorkspaceDiff(vp)
       of "/search":
         let items = conversationSearchItems(rt.session)
         if items.len == 0:
@@ -1982,13 +2089,21 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         vp.redrawDock()
         vp.flushPaint(immediate = true)
         let compactAbort = newAbortFlag()
-        compactAbort.onIdle = proc() = vp.refreshWorkingPaint()
+        var deferredCompact = ""
+        compactAbort.onIdle = proc() =
+          if vp.fullScreen:
+            pollKeysDuringCommand(vp, compactAbort, deferredCompact)
+          vp.refreshWorkingPaint()
         let res = rt.compactSession(force = true, abort = compactAbort)
         vp.setWorkingStatus()
-        if res.isSome:
+        if compactAbort.aborted:
+          vp.printAboveDock("  " & styleYellow("Compaction cancelled."))
+        elif res.isSome:
           vp.printAboveDock("  " & styleGreen("✓ Compacted session history."))
         else:
           vp.printAboveDock("  " & styleYellow("Nothing to compact (conversation is short or compaction failed)."))
+        if deferredCompact.strip().len > 0:
+          runDeferredInput(deferredCompact, cols)
       of "/clear":
         discard rt.session.branchTo("")
         rt.restoreSessionState()

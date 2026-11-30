@@ -12,28 +12,40 @@ type
 
 const MaxUntrackedPreviews = 20
 
-proc readWorkspaceDiff*(cwd: string, policy: SecurityPolicy): seq[WorkspaceDiffSection] =
+proc readWorkspaceDiff*(cwd: string, policy: SecurityPolicy,
+                        abort: AbortFlag = nil,
+                        onIdle: proc() {.closure.} = nil): seq[WorkspaceDiffSection] =
   ## Read tracked changes and new files within the current workspace without using a shell.
   let git = findExe("git")
   if git.len == 0:
     raise newException(IOError, "Git is required for /diff.")
   let env = policy.processEnvironment()
   env["GIT_OPTIONAL_LOCKS"] = "0"
+  let runAbort = if abort.isNil: newAbortFlag() else: abort
+  runAbort.onIdle = onIdle
 
   proc capture(args: seq[string], maxBytes = DefaultMaxBytes): GitOutput =
     let flags = @["--no-pager", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false"]
     let (exe, argv) = policy.wrapProcess(git, flags & args, cwd)
-    let abort = newAbortFlag()
     var bytes = 0
-    let reply = runProcessCapture(exe, argv, cwd, env, 5, abort, onOutput = proc(delta: string) =
+    var limitHit = false
+    var captureAbort = newAbortFlag()
+    captureAbort.onIdle = proc() =
+      if runAbort.pollAbort():
+        captureAbort.aborted = true
+    let reply = runProcessCapture(exe, argv, cwd, env, 5, captureAbort, onOutput = proc(delta: string) =
       bytes += delta.len
-      if bytes > maxBytes: abort.aborted = true
+      if bytes > maxBytes:
+        limitHit = true
+        captureAbort.aborted = true
     )
+    if runAbort.aborted:
+      raise newException(IOError, "Diff cancelled")
     if reply.timedOut:
       raise newException(IOError, "Git did not finish reading the workspace within 5 seconds.")
     let endAt = min(maxBytes, reply.output.len)
     GitOutput(text: reply.output[0 ..< endAt], exitCode: reply.exitCode,
-      truncated: abort.aborted or endAt < reply.output.len)
+      truncated: limitHit or endAt < reply.output.len)
 
   let inside = capture(@["rev-parse", "--is-inside-work-tree"])
   if inside.exitCode != 0 or inside.text.strip() != "true":

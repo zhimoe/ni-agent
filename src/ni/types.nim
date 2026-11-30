@@ -74,6 +74,8 @@ type
       usage*: Usage
       stopReason*: StopReason
       errorMessage*: string
+      errorStatus*: int
+      retryAfterMs*: int
     of mrToolResult:
       toolCallId*: string
       toolName*: string
