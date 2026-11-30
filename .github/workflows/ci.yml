@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            os: ubuntu-24.04
+            nim: 2.4.2
+          - name: macOS arm64
+            os: macos-14
+            nim: 2.4.2
+          - name: Windows x64
+            os: windows-2025
+            nim: 2.4.2
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Nim
+        uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: ${{ matrix.nim }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Expose python3 on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pythonDir = Split-Path (Get-Command python.exe).Source
+          if (-not (Test-Path "$pythonDir\python3.exe")) {
+            Copy-Item "$pythonDir\python.exe" "$pythonDir\python3.exe"
+          }
+          python3 --version
+
+      - name: Show toolchain
+        run: |
+          nim -v
+          nimble -v
+          python --version
+
+      - name: Build and run the test suite
+        run: nimble test
+
+      - name: PTY scroll, selection, and mouse regression
+        if: runner.os != 'Windows'
+        run: python3 tests/check_tui_scroll.py "$PWD/ni"
+
+      - name: Native Windows console regression
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python tests/check_windows_console.py .\ni.exe
