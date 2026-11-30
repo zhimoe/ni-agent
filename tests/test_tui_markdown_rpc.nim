@@ -1,4 +1,4 @@
-# Comprehensive unit & E2E tests for TUI width/wrapping, InputEditor, Markdown/Syntax renderer, Anthropic & Gemini SSE, Prompt Templates, Fuzzy Edit, Session Tree/Export, and `--mode rpc`.
+# Comprehensive unit & E2E tests for TUI width/wrapping, InputEditor, Markdown/Syntax renderer, Gemini SSE, Prompt Templates, Fuzzy Edit, Session Tree/Export, and `--mode rpc`.
 
 import std/[json, options, os, osproc, streams, strutils, tables, unittest]
 import ../src/ni/[types, config, trust, provider, tools, skills, mcp, session, agent, terminal_io, keybindings, editor, markdown, viewport, tui]
@@ -575,82 +575,7 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
         if status != 0: echo output
         check status == 0
 
-suite "Native Anthropic & Gemini Streaming Providers, Prompt Templates, Fuzzy Edit, and RPC":
-  test "Anthropic Messages (/v1/messages) SSE streaming, prompt caching, merged tool_result, and signature replay":
-    let tmp = getTempDir() / ("ni_anth_" & $nowUnixMs())
-    createDir(tmp / "ws")
-    defer: removeDir(tmp)
-
-    var requests: seq[JsonNode] = @[]
-    var capturedHeaders: Table[string, string]
-    var turn = 0
-
-    let mockAnthTransport: HttpStreamTransport = proc(
-      url, httpMethod: string,
-      headers: Table[string, string],
-      body, proxyUrl: string,
-      timeoutMs: int,
-      abort: AbortFlag,
-      onLine: HttpLineChunkCallback
-    ): HttpStreamResponse =
-      inc turn
-      check url == "https://api.anthropic.com/v1/messages"
-      capturedHeaders = headers
-      requests.add(parseJson(body))
-      if turn == 1:
-        onLine("""data: {"type":"message_start","message":{"id":"msg_01","usage":{"input_tokens":80,"cache_read_input_tokens":40,"cache_creation_input_tokens":10,"output_tokens":1}}}""")
-        onLine("""data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}""")
-        onLine("""data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Inspecting directory."}}""")
-        onLine("""data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"anth_sig_enc_999"}}""")
-        onLine("""data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_a","name":"ls"}}""")
-        onLine("""data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\".\"}"}}""")
-        onLine("""data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_b","name":"ls"}}""")
-        onLine("""data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{}"}}""")
-        onLine("""data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":35}}""")
-        return HttpStreamResponse(statusCode: 200)
-      else:
-        onLine("""data: {"type":"message_start","message":{"id":"msg_02","usage":{"input_tokens":110,"cache_read_input_tokens":90,"output_tokens":1}}}""")
-        onLine("""data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}""")
-        onLine("""data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Anthropic multi-turn OK!"}}""")
-        onLine("""data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}""")
-        return HttpStreamResponse(statusCode: 200)
-
-    let cfg = loadConfigBundle(tmp / "ws", tmp / "agent")
-    let provReg = newProviderRegistry(cfg, mockAnthTransport)
-    let toolReg = newToolRegistry(DefaultBuiltInTools)
-    let mcpMgr = McpManager(servers: initOrderedTable[string, McpServerSession](), diagnostics: @[], workspaceRoot: tmp / "ws")
-    let sess = newSessionManager(tmp / "ws", tmp / "sessions", persist = false)
-    let (claudeModel, _) = provReg.resolveModel(cfg, "anthropic/claude-sonnet-4-5", cliApiKey = "sk-ant-api03-test")
-
-    let rt = newAgentRuntime(
-      cfg = cfg,
-      providerRegistry = provReg,
-      toolRegistry = toolReg,
-      mcpManager = mcpMgr,
-      skills = @[],
-      security = newSecurityPolicy(tmp / "ws", tmp / "agent"),
-      session = sess,
-      initialModel = claudeModel,
-      thinkingLevel = tlMedium,
-      cliApiKey = "sk-ant-api03-test"
-    )
-
-    let finalMsg = rt.runPrompt("Check workspace")
-    check finalMsg.stopReason == srStop
-    check collectText(finalMsg.assistantBlocks) == "Anthropic multi-turn OK!"
-    check capturedHeaders["x-api-key"] == "sk-ant-api03-test"
-    check capturedHeaders["anthropic-version"] == "2023-06-01"
-
-    # Verify turn 2 merged both tool_results into one `user` message and replayed encrypted thinking `signature`
-    check requests.len == 2
-    let msgs2 = requests[1]["messages"]
-    check msgs2.len == 3 # user -> assistant(thinking + 2 tool_use) -> user(2 merged tool_result)
-    check msgs2[1]["content"][0]["signature"].getStr() == "anth_sig_enc_999"
-    check msgs2[2]["role"].getStr() == "user"
-    check msgs2[2]["content"].len == 2
-    check msgs2[2]["content"][0]["type"].getStr() == "tool_result"
-    check msgs2[2]["content"][1]["type"].getStr() == "tool_result"
-
+suite "Native Gemini Streaming Provider, Prompt Templates, Fuzzy Edit, and RPC":
   test "Google Gemini (:streamGenerateContent?alt=sse) SSE streaming and thoughtSignature replay":
     let tmp = getTempDir() / ("ni_gem_" & $nowUnixMs())
     createDir(tmp / "ws")

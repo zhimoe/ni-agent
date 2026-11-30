@@ -34,6 +34,10 @@ type
     warnAfter*: int
     abortAfter*: int
 
+  EmptyReplySettings* = object
+    enabled*: bool
+    maxRetries*: int
+
   CodemodeSettings* = object
     mode*: string
     inlineBudget*: int
@@ -53,6 +57,7 @@ type
     httpIdleTimeoutMs*: int
     retry*: RetrySettings
     loopDetection*: LoopDetectionSettings
+    emptyReply*: EmptyReplySettings
     shellPath*: string
     shellCommandPrefix*: string
     skills*: seq[string]
@@ -316,6 +321,7 @@ proc defaultSettings*(): NiSettings =
     retry: RetrySettings(enabled: true, maxRetries: 3, baseDelayMs: 2000, maxDelayMs: 60_000,
       patient: false, patientMaxRetries: 20, patientMaxDelayMs: 1_800_000),
     loopDetection: LoopDetectionSettings(enabled: true, warnAfter: 3, abortAfter: 6),
+    emptyReply: EmptyReplySettings(enabled: true, maxRetries: 2),
     shellPath: "",
     shellCommandPrefix: "",
     skills: @[],
@@ -426,6 +432,13 @@ proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUs
       s.loopDetection.abortAfter = max(1, l["abortAfter"].getInt())
     if s.loopDetection.abortAfter < s.loopDetection.warnAfter:
       s.loopDetection.abortAfter = s.loopDetection.warnAfter
+
+  if node.hasKey("emptyReply") and node["emptyReply"].kind == JObject:
+    let e = node["emptyReply"]
+    if e.hasKey("enabled") and e["enabled"].kind == JBool:
+      s.emptyReply.enabled = e["enabled"].getBool()
+    if e.hasKey("maxRetries") and e["maxRetries"].kind == JInt:
+      s.emptyReply.maxRetries = max(0, e["maxRetries"].getInt())
 
   if node.hasKey("shellPath") and node["shellPath"].kind == JString:
     s.shellPath = expandTilde(node["shellPath"].getStr())

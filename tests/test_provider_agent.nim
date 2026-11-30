@@ -420,6 +420,62 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check "try a different approach" in notices[0]
     check "stopping this run" in notices[1]
 
+  test "Empty replies auto-continue once before ending the run":
+    let tmp = getTempDir() / ("ni_empty_" & $nowUnixMs())
+    createDir(tmp)
+    defer: removeDir(tmp)
+    let agentDir = tmp / "agent"
+    let ws = tmp / "ws"
+    createDir(agentDir)
+    createDir(ws)
+    saveApiKeyCredential(agentDir, "deepseek", "sk-mock-deepseek")
+
+    var calls = 0
+    let mockTransport: HttpStreamTransport = proc(
+      url, httpMethod: string,
+      headers: Table[string, string],
+      body, proxyUrl: string,
+      timeoutMs: int,
+      abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      inc calls
+      if calls == 1:
+        onLine("""data: {"choices":[{"delta":{},"finish_reason":"stop"}]}""")
+      else:
+        onLine("""data: {"choices":[{"delta":{"content":"Recovered after empty reply"},"finish_reason":"stop"}]}""")
+      onLine("data: [DONE]")
+      HttpStreamResponse(statusCode: 200)
+
+    let cfg = loadConfigBundle(ws, agentDir)
+    check cfg.settings.emptyReply.enabled
+    check cfg.settings.emptyReply.maxRetries == 2
+    let provReg = newProviderRegistry(cfg, mockTransport)
+    let toolReg = newToolRegistry(cfg.settings.defaultTools)
+    let mcpMgr = McpManager(servers: initOrderedTable[string, McpServerSession](), diagnostics: @[], workspaceRoot: ws)
+    let sess = newSessionManager(ws, tmp / "sessions", persist = false)
+    let sec = newSecurityPolicy(ws, agentDir, smBalanced)
+    let (model, _) = provReg.resolveModel(cfg, "deepseek/deepseek-reasoner")
+    let rt = newAgentRuntime(cfg = cfg, providerRegistry = provReg, toolRegistry = toolReg,
+      mcpManager = mcpMgr, skills = @[], security = sec, session = sess,
+      initialModel = model, thinkingLevel = tlOff)
+
+    var notices: seq[string]
+    let finalMsg = rt.runPrompt("Do the task", onEvent = proc(ev: AgentEvent) =
+      if ev.kind == aekNotice: notices.add(ev.text))
+    check finalMsg.stopReason == srStop
+    check collectText(finalMsg.assistantBlocks) == "Recovered after empty reply"
+    check calls == 2
+    check notices.len == 1
+    check "empty reply" in notices[0]
+    # The nudge is part of the persisted conversation the next request sees.
+    let (history, _, _) = sess.buildActiveContext()
+    var sawNudge = false
+    for message in history:
+      if message.role == mrUser and collectText(message.userBlocks) == EmptyReplyNudge:
+        sawNudge = true
+    check sawNudge
+
   test "Prompt identity sidecar survives a session reload":
     let tmp = getTempDir() / ("ni_identity_" & $nowUnixMs())
     createDir(tmp)

@@ -4,6 +4,7 @@ import std/[algorithm, base64, hashes, json, monotimes, options, os, sets, strut
 import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, subagents, loopguard, utf8]
 
 const MaxAgentTurnsPerRun* = 64
+const EmptyReplyNudge* = "Continue the task. Your previous reply was empty; if the work is complete, briefly confirm what changed."
 
 type
   AgentEventKind* = enum
@@ -566,6 +567,7 @@ proc runPrompt*(
   rt.appendObservedMessage(userMsg, onEvent)
 
   var turns = 0
+  var emptyReplyRetries = 0
   var lastAssistant = AgentMessage(role: mrAssistant, timestampMs: nowUnixMs(), stopReason: srStop)
   let loopGuard = newLoopGuard(LoopGuardConfig(
     enabled: rt.cfg.settings.loopDetection.enabled,
@@ -630,6 +632,25 @@ proc runPrompt*(
     if not onEvent.isNil:
       onEvent(AgentEvent(kind: aekAssistantEnd, assistantMessage: assistantMsg, assistantEntryId: assistantEntryId))
 
+    let hasVisibleText = txt.strip().len > 0
+    let hasToolCalls = collectToolCalls(assistantMsg.assistantBlocks).len > 0
+    if hasVisibleText or hasToolCalls:
+      emptyReplyRetries = 0
+    if assistantMsg.stopReason == srStop and not hasVisibleText and not hasToolCalls and
+        not turnAbort.aborted and rt.cfg.settings.emptyReply.enabled and
+        emptyReplyRetries < rt.cfg.settings.emptyReply.maxRetries and
+        rt.steeringQueue.len == 0 and rt.followUpQueue.len == 0:
+      inc emptyReplyRetries
+      if not onEvent.isNil:
+        onEvent(AgentEvent(kind: aekNotice,
+          text: "Model returned an empty reply; asking it to continue (" &
+            $emptyReplyRetries & "/" & $rt.cfg.settings.emptyReply.maxRetries & ")."))
+      rt.appendObservedMessage(newUserMessage(EmptyReplyNudge), onEvent)
+      continue
+    if assistantMsg.stopReason == srStop and not hasVisibleText and not hasToolCalls and
+        emptyReplyRetries > 0 and not turnAbort.aborted and not onEvent.isNil:
+      onEvent(AgentEvent(kind: aekNotice, text: "Model returned an empty reply again; stopping this run."))
+
     if assistantMsg.stopReason in {srError, srAborted, srLength}:
       if not onEvent.isNil:
         onEvent(AgentEvent(kind: aekTurnEnd, assistantMessage: assistantMsg))
@@ -649,6 +670,7 @@ proc runPrompt*(
           rt.appendQueuedPrompts(rt.followUpQueue, rt.followUpMode, onEvent)
         if appended:
           loopGuard.reset()
+          emptyReplyRetries = 0
       continue
 
     let toolCtx = ToolContext(
@@ -733,6 +755,7 @@ proc runPrompt*(
     if not turnAbort.aborted and turns < rt.maxTurnsPerRun:
       if rt.appendQueuedPrompts(rt.steeringQueue, rt.steeringMode, onEvent):
         loopGuard.reset()
+        emptyReplyRetries = 0
 
   if turnAbort.aborted:
     lastAssistant.stopReason = srAborted

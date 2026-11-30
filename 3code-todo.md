@@ -6,7 +6,8 @@
 > - [x] 循环/flail 检测：相同调用 + 相同结果，先提示后中止；可在 `settings.json` 的 `loopDetection` 调整。
 > - [x] Prompt cache 身份 sidecar + 恢复时前缀变化提示；每次 run 结束显示 token/cache/cost 回执。
 > - [x] `/compact`、`/diff` 在 TUI 全屏时轮询按键，支持 Esc 取消并在结束后继续处理已提交的输入。
-> - [ ] 不透明 400 的一次摘要重试、空回复自动继续；`/mcp login` 仍是终端接管式交互。
+> - [x] 空回复自动继续：模型返回无文本、无工具的 `stop` 时，自动追加一次内部提示并重试，默认最多 2 次（`emptyReply.maxRetries`）。
+> - [ ] 不透明 400 的一次摘要重试；`/mcp login` 仍是终端接管式交互。
 
 从 3code 的视角看 Ni，不建议照搬它的 scrollback-only 和全局状态，也不建议抄它 `api.nim` / `turns.nim` 的单体结构。3code 真正值得学的是三套**运行纪律**：
 
