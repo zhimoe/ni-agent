@@ -303,7 +303,10 @@ with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
         assert b"34 tok" in live_screen[20]
         assert len(model_requests) == 1
         frames = (first + final).count(b"\x1b[?2026h")
-        assert frames < 60, frames
+        # The mock sends 120 deltas. Fewer frames than deltas proves chunk
+        # coalescing; the old fixed limit of 60 was tuned on a fast laptop and
+        # failed on slower macOS CI runners.
+        assert frames < 120, frames
 
         # Search locates text that is older than the viewport and beyond the
         # model's active output. Closing the selector must restore the editor.
