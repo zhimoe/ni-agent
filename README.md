@@ -60,7 +60,7 @@ Ni 0.3.0 gives each saved session one writer at a time across Ni processes. If a
 
 When a session contains malformed JSONL, Ni reports the file and the first affected line. It preserves the original bytes and starts the next entry on a new line, including when the last complete record has no final newline.
 - **Sessions.** Resume or fork Pi v3 JSONL sessions, navigate conversation branches, compact history, and export HTML, Markdown, or JSONL.
-- **Headless modes.** `--print` prints the final reply, `--mode json` streams JSONL events, and `--mode rpc` accepts JSONL commands on stdin. During model streaming, RPC clients can inspect state, steer, queue follow-ups, or abort. Other commands wait for the prompt to finish.
+- **Headless modes and SDK.** `--print` prints the final reply, `--mode json` streams JSONL events, and `--mode rpc` accepts JSONL commands on stdin. During model streaming, RPC clients can inspect state, steer, queue follow-ups, or abort. Other commands wait for the prompt to finish. The stable [embedding SDK](docs/sdk.md) lets Nim programs drive the same runtime without a TTY or TUI.
 
 RPC clients can use `get_entries` with an optional `since` entry ID to read session history in append order. `get_tree` returns nested branches and their labels. `get_fork_messages` lists the text prompts available for forking.
 

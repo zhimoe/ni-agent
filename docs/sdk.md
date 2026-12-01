@@ -1,0 +1,74 @@
+# Embedding Ni
+
+`src/ni/sdk.nim` is the supported embedding API. It runs without a TTY, does not import the TUI, and keeps each `NiAgent` independent. Internal modules such as `agent.nim`, `session.nim`, and `provider.nim` are implementation details; their APIs may change.
+
+## Example
+
+See [examples/embed_ni.nim](../examples/embed_ni.nim):
+
+```nim
+import ni/sdk
+
+let agent = newNiAgent(NiAgentOptions(
+  cwd: getCurrentDir(),
+  noMcp: true,
+  persist: false
+))
+defer: agent.close()
+
+let reply = agent.prompt("Summarize this repository.", onEvent = proc(ev: NiEvent) =
+  case ev.kind
+  of nieTextDelta: stdout.write(ev.text)
+  of nieToolStart: stderr.writeLine("[tool] " & ev.toolName)
+  else: discard)
+```
+
+## Options
+
+| Field | Meaning |
+| --- | --- |
+| `cwd`, `agentDir` | Workspace and Pi-compatible config directory (defaults: current dir, `~/.pi/agent`). |
+| `projectTrusted` | Allow trusted project `.pi` configuration. |
+| `model`, `provider`, `apiKey` | Model resolution and a runtime credential override. |
+| `thinking` | Reasoning effort. |
+| `tools` | Tool allowlist; empty means the configured defaults. |
+| `security`, `sandbox` | Permission mode and process sandbox. |
+| `sessionPath`, `resume` | Load a saved session or the latest session in `cwd`. |
+| `persist` | Write the session JSONL. Defaults to `false`. |
+| `maxTurns` | Turn limit per prompt. |
+| `subagents` | Enable the subagent tools. |
+| `noMcp` | Skip MCP startup. |
+| `transport` | Injectable HTTP stream transport, useful for tests. |
+
+## Events
+
+`prompt` is blocking and runs on the calling thread. `onEvent` receives:
+
+- `nieTextDelta`, `nieThinkingDelta`
+- `nieToolStart`, `nieToolUpdate`, `nieToolEnd`
+- `nieUsage`, `nieNotice`, `nieCompaction`
+- `nieRunEnd` (stop reason, turns, final usage)
+- `nieError`
+
+Only one turn may be active per `NiAgent`. Call `interrupt` to stop it, and `close` to release the session, MCP processes, sandbox temp directory, and subagent manager.
+
+## Sessions, models, and rewind
+
+```nim
+agent.loadSession("/path/to/session.jsonl")
+agent.forkSession(entryId)
+agent.setModel("anthropic/claude-sonnet-5-5")
+agent.setThinking(tlHigh)
+let models = agent.listModels()
+let result = agent.rewind(entryId, files = true, force = false)
+```
+
+`rewind` uses the same file-snapshot sidecar as the CLI/TUI. `prompt` uses literal text; it does not expand `@file` references. Read or attach files explicitly.
+
+## Relationship to ACP and HTTP
+
+ACP and HTTP adapters will use the same runtime factory and session service underneath. They are separate transports; the SDK is the in-process facade. Do not import adapter modules from an embedded program.
+
+## Versioning
+
+Additive fields and event kinds are preferred. Breaking changes to `sdk.nim` require a major version bump. Pin Ni's version in your build and compile the example in CI.

@@ -65,6 +65,9 @@ jobs:
       - name: Build and run the test suite
         run: nimble test
 
+      - name: Compile embedding SDK example
+        run: nim check --hints:off examples/embed_ni.nim
+
       - name: PTY scroll, selection, and mouse regression
         if: runner.os != 'Windows'
         run: python3 tests/check_tui_scroll.py "$PWD/ni"
