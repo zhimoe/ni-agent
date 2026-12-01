@@ -33,22 +33,48 @@ class Provider(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def send_stream(self, content, usage=None):
+    def send_delta(self, delta, reason="stop", usage=None):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
         self.end_headers()
-        payload = {"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]}
+        payload = {"choices": [{"delta": delta, "finish_reason": reason}]}
         if usage:
             payload["usage"] = usage
         self.wfile.write(("data: " + json.dumps(payload) + "\n\ndata: [DONE]\n\n").encode())
         self.wfile.flush()
 
+    def send_stream(self, content, usage=None):
+        self.send_delta({"content": content}, "stop", usage)
+
     def do_POST(self):
         try:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            users = [m["content"] for m in request["messages"] if m["role"] == "user"]
+            messages = request["messages"]
+            users = [m["content"] for m in messages if m["role"] == "user"]
+            last_user = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=-1)
+            results = [m["content"] for m in messages[last_user + 1:] if m["role"] == "tool"]
             prompt = users[-1] if users else ""
+            if prompt == "permission":
+                if not results:
+                    call = {"index": 0, "id": "call_1", "type": "function",
+                            "function": {"name": "write",
+                                         "arguments": json.dumps({"path": "../outside-http.txt",
+                                                                  "content": "allowed\n"})}}
+                    self.send_delta({"tool_calls": [call]}, "tool_calls")
+                else:
+                    self.send_stream("permission ok")
+                return
+            if prompt == "permission-deny":
+                if not results:
+                    call = {"index": 0, "id": "call_1", "type": "function",
+                            "function": {"name": "write",
+                                         "arguments": json.dumps({"path": "../denied-http.txt",
+                                                                  "content": "denied\n"})}}
+                    self.send_delta({"tool_calls": [call]}, "tool_calls")
+                else:
+                    self.send_stream("permission denied")
+                return
             if prompt == "slow":
                 self.server.release.wait(10)
             self.send_stream("http " + prompt)
@@ -73,23 +99,76 @@ def request(port, method, path, token=None, body=None, headers=None):
     return response.status, parsed
 
 
-def read_sse(port, token, session_id, events, stop):
+def read_sse(port, token, session_id, events, stop, last_event_id=None):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
-    connection.request("GET", f"/v1/sessions/{session_id}/events",
-                       headers={"Authorization": "Bearer " + token})
+    headers = {"Authorization": "Bearer " + token}
+    if last_event_id is not None:
+        headers["Last-Event-ID"] = str(last_event_id)
+    connection.request("GET", f"/v1/sessions/{session_id}/events", headers=headers)
     response = connection.getresponse()
     assert response.status == 200, response.status
+    current_id = None
     while not stop.is_set():
         line = response.readline()
         if not line:
             break
         text = line.decode("utf-8", "replace").strip()
-        if text.startswith("data: "):
+        if text.startswith("id: "):
             try:
-                events.append(json.loads(text[6:]))
+                current_id = int(text[4:])
+            except ValueError:
+                current_id = None
+        elif text.startswith("data: "):
+            try:
+                event = json.loads(text[6:])
+                event["_id"] = current_id
+                events.append(event)
             except json.JSONDecodeError:
                 pass
     connection.close()
+
+
+def read_replay(port, token, session_id, last_event_id, timeout=5):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    connection.request("GET", f"/v1/sessions/{session_id}/events",
+                       headers={"Authorization": "Bearer " + token,
+                                "Last-Event-ID": str(last_event_id)})
+    response = connection.getresponse()
+    assert response.status == 200, response.status
+    events = []
+    current_id = None
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            line = response.readline()
+        except (TimeoutError, OSError):
+            break
+        if not line:
+            break
+        text = line.decode("utf-8", "replace").strip()
+        if text.startswith("id: "):
+            current_id = int(text[4:])
+        elif text.startswith("data: "):
+            try:
+                event = json.loads(text[6:])
+                event["_id"] = current_id
+                events.append(event)
+            except json.JSONDecodeError:
+                pass
+        if any(event.get("type") == "agent_end" for event in events):
+            break
+    connection.close()
+    return events
+
+
+def wait_for_event(events, kind, start=0, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for event in events[start:]:
+            if event.get("type") == kind:
+                return event
+        time.sleep(0.05)
+    raise AssertionError(f"Timed out waiting for {kind}: {events[-10:]}")
 
 
 def main():
@@ -157,6 +236,52 @@ def main():
                     break
                 time.sleep(0.05)
             assert any(event.get("type") == "agent_end" for event in events), events
+
+            ids = [event["_id"] for event in events if event.get("_id") is not None]
+            assert ids, events
+            replay = read_replay(port, "test-token", session_id, 0)
+            assert any(event.get("type") == "agent_end" for event in replay), replay
+
+            # Permission allow: the dialog arrives over SSE and is answered over HTTP.
+            permission_start = len(events)
+            status, _ = request(port, "POST", f"/v1/sessions/{session_id}/prompt",
+                                token="test-token", body={"text": "permission"})
+            assert status == 202, status
+            dialog = wait_for_event(events, "dialog", permission_start)
+            status, pending = request(port, "GET", f"/v1/sessions/{session_id}/dialogs",
+                                      token="test-token")
+            assert status == 200 and any(d["dialogId"] == dialog["dialogId"]
+                                         for d in pending["dialogs"]), pending
+            status, _ = request(port, "POST",
+                                f"/v1/sessions/{session_id}/dialogs/{dialog['dialogId']}",
+                                token="test-token", body={"decision": "allow"})
+            assert status == 202, status
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if any(event.get("type") == "agent_end" for event in events[permission_start:]):
+                    break
+                time.sleep(0.05)
+            assert (root / "outside-http.txt").read_text() == "allowed\n"
+            status, pending = request(port, "GET", f"/v1/sessions/{session_id}/dialogs",
+                                      token="test-token")
+            assert pending["dialogs"] == [], pending
+
+            # Permission deny: no file is written.
+            deny_start = len(events)
+            status, _ = request(port, "POST", f"/v1/sessions/{session_id}/prompt",
+                                token="test-token", body={"text": "permission-deny"})
+            assert status == 202, status
+            dialog = wait_for_event(events, "dialog", deny_start)
+            status, _ = request(port, "POST",
+                                f"/v1/sessions/{session_id}/dialogs/{dialog['dialogId']}",
+                                token="test-token", body={"decision": "deny"})
+            assert status == 202, status
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if any(event.get("type") == "agent_end" for event in events[deny_start:]):
+                    break
+                time.sleep(0.05)
+            assert not (root / "denied-http.txt").exists()
 
             status, messages = request(port, "GET", f"/v1/sessions/{session_id}/messages",
                                        token="test-token")

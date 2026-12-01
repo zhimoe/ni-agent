@@ -88,7 +88,7 @@ Inside the TUI, `/rewind [entry-id]` opens the same flow and asks for confirmati
 
 ### Editors and HTTP
 
-`ni --acp` speaks ACP over stdio for editors such as Zed and Neovim. One connection negotiates ACP v1 or v2 during `initialize`; the two wire adapters share the same session, permission, and tool engine. ACP clients receive streaming message and tool updates and answer permission requests through `session/request_permission`.
+`ni --acp` speaks ACP over stdio for editors such as Zed and Neovim. One connection negotiates ACP v1 or v2 during `initialize`; the two wire adapters share the same session, permission, and tool engine. ACP clients receive streaming message and tool updates and answer permission requests through `session/request_permission`. See [ACP acceptance](docs/acp-acceptance.md) for a tested Zed configuration and results.
 
 `ni serve` starts a local HTTP API with server-sent events. It binds `127.0.0.1` by default, prints a random bearer token, and requires it on every `/v1` route except `/v1/health`.
 
@@ -101,7 +101,9 @@ curl -H "Authorization: Bearer $TOKEN" \
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:4096/v1/sessions/<id>/events
 ```
 
-Sessions run on their own worker threads, so one slow turn does not block another. A second prompt on the same session returns `409`; `POST /v1/sessions/<id>/cancel` stops it. The API also exposes `/messages`, `/close`, `/rewind`, `/v1/models`, and `/v1/admin/shutdown`. `--host` enables access from other devices; use it only on a private network. There is no web UI yet, and the API is plain HTTP.
+Sessions run on their own worker threads, so one slow turn does not block another. A second prompt on the same session returns `409`; `POST /v1/sessions/<id>/cancel` stops it. Approval requests arrive on the SSE stream as `{"type":"dialog"}` events; answer them with `POST /v1/sessions/<id>/dialogs/<dialogId>` and `{"decision":"allow"}` (or `deny`), or list pending dialogs with `GET /v1/sessions/<id>/dialogs`. SSE frames carry `id:` values; reconnect with `Last-Event-ID` to replay the bounded recent history.
+
+The API also exposes `/messages`, `/close`, `/rewind`, `/v1/models`, and `/v1/admin/shutdown`. `--host` enables access from other devices; use it only on a private network. There is no web UI yet, and the API is plain HTTP.
 
 ### Tool permissions and process sandbox
 

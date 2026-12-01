@@ -18,6 +18,13 @@ type
     noMcp, subagentsEnabled, allowRemote: bool
     maxSessions: int
 
+  DialogInfo = object
+    channel: ptr Channel[string]
+    kind: string
+    action: string
+    target: string
+    reason: string
+
   HttpSession = ref object
     id: string
     cwd: string
@@ -28,6 +35,11 @@ type
     closed: Atomic[bool]
     subscribers: seq[ptr Channel[string]]
     subscribersLock: Lock
+    eventSeq: int
+    eventHistory: seq[tuple[id: int, payload: string]]
+    dialogs: Table[string, DialogInfo]
+    dialogsLock: Lock
+    nextDialogId: int
     thread: Thread[HttpSession]
 
   ServeState = ref object
@@ -88,17 +100,28 @@ proc originAllowed(req: Request): bool =
 
 proc publish(session: HttpSession, payload: string) =
   acquire(session.subscribersLock)
+  inc session.eventSeq
+  let eventId = session.eventSeq
+  let framed = $eventId & "\t" & payload
+  session.eventHistory.add((eventId, payload))
+  if session.eventHistory.len > 512:
+    session.eventHistory.delete(0)
   for channel in session.subscribers:
-    discard channel[].trySend(payload)
+    discard channel[].trySend(framed)
   release(session.subscribersLock)
 
-proc subscribe(session: HttpSession): ptr Channel[string] =
+proc subscribe(session: HttpSession, lastEventId: Option[int]):
+    tuple[channel: ptr Channel[string], replay: seq[string]] =
   let channel = cast[ptr Channel[string]](allocShared0(sizeof(Channel[string])))
   channel[].open(256)
   acquire(session.subscribersLock)
   session.subscribers.add(channel)
+  if lastEventId.isSome:
+    for item in session.eventHistory:
+      if item.id > lastEventId.get:
+        result.replay.add($item.id & "\t" & item.payload)
   release(session.subscribersLock)
-  channel
+  result.channel = channel
 
 proc unsubscribe(session: HttpSession, channel: ptr Channel[string]) =
   acquire(session.subscribersLock)
@@ -109,6 +132,73 @@ proc unsubscribe(session: HttpSession, channel: ptr Channel[string]) =
   release(session.subscribersLock)
   channel[].close()
   deallocShared(channel)
+
+proc newDialog(session: HttpSession, kind, action, target, reason: string):
+    tuple[id: string, channel: ptr Channel[string]] =
+  let channel = cast[ptr Channel[string]](allocShared0(sizeof(Channel[string])))
+  channel[].open(4)
+  acquire(session.dialogsLock)
+  inc session.nextDialogId
+  let id = "dlg-" & $session.nextDialogId
+  session.dialogs[id] = DialogInfo(channel: channel, kind: kind, action: action,
+    target: target, reason: reason)
+  release(session.dialogsLock)
+  (id, channel)
+
+proc removeDialog(session: HttpSession, id: string, channel: ptr Channel[string]) =
+  acquire(session.dialogsLock)
+  if session.dialogs.hasKey(id) and session.dialogs[id].channel == channel:
+    session.dialogs.del(id)
+  release(session.dialogsLock)
+
+proc resolveDialog(session: HttpSession, id, decision: string): bool =
+  acquire(session.dialogsLock)
+  if not session.dialogs.hasKey(id):
+    release(session.dialogsLock)
+    return false
+  let channel = session.dialogs[id].channel
+  session.dialogs.del(id)
+  release(session.dialogsLock)
+  discard channel[].trySend(decision)
+  true
+
+proc listDialogs(session: HttpSession): JsonNode =
+  result = newJArray()
+  acquire(session.dialogsLock)
+  for id, dialog in session.dialogs:
+    result.add(%*{"dialogId": id, "kind": dialog.kind, "action": dialog.action,
+      "target": dialog.target, "reason": dialog.reason})
+  release(session.dialogsLock)
+
+proc httpPermission(session: HttpSession, action: PermissionAction,
+                    target, reason: string): PermissionDecision =
+  if session.closed.load(moRelaxed):
+    return pdDeny
+  let (id, channel) = newDialog(session, "permission", $action, target, reason)
+  try:
+    publish(session, encodeJsonUtf8(%*{
+      "type": "dialog",
+      "dialogId": id,
+      "kind": "permission",
+      "action": $action,
+      "target": target,
+      "reason": reason
+    }))
+    let deadline = epochTime() + 60
+    while epochTime() < deadline:
+      let (available, decision) = channel[].tryRecv()
+      if available:
+        return (if decision == "allow": pdAllow else: pdDeny)
+      if session.closed.load(moRelaxed):
+        return pdDeny
+      if not session.abort.isNil and session.abort.aborted:
+        return pdDeny
+      sleep(20)
+    pdDeny
+  finally:
+    removeDialog(session, id, channel)
+    channel[].close()
+    deallocShared(channel)
 
 proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
   try:
@@ -165,13 +255,18 @@ proc buildHttpSession(state: ServeState, cwd: string): HttpSession =
   let trusted = resolveProjectTrust(cwd, state.opts.agentDir, preCfg.settings.defaultProjectTrust)
   let cfg = loadConfigBundle(cwd, state.opts.agentDir, projectTrusted = trusted, loadContext = true)
   let session = newSessionManager(cwd, resolveSessionsRoot(cfg, ""), persist = true)
+  let httpSession = HttpSession(cwd: cwd, abort: nil)
+  httpSession.commands.open(16)
+  initLock(httpSession.subscribersLock)
+  initLock(httpSession.dialogsLock)
+  httpSession.dialogs = initTable[string, DialogInfo]()
   let buildOptions = RuntimeBuildOptions(
     cwd: cwd,
     agentDir: state.opts.agentDir,
     projectTrusted: trusted,
     overrides: RuntimeConfigOverrides(securityMode: state.opts.security),
     securityPrompt: proc(action: PermissionAction, target, reason: string): PermissionDecision =
-      pdDeny,
+      httpPermission(httpSession, action, target, reason),
     sandboxMode: state.opts.sandboxMode,
     modelPattern: state.opts.modelPattern,
     providerOverride: state.opts.providerOverride,
@@ -185,15 +280,10 @@ proc buildHttpSession(state: ServeState, cwd: string): HttpSession =
     except CatchableError:
       session.close()
       raise
-  result = HttpSession(
-    id: bundle.rt.session.id,
-    cwd: cwd,
-    bundle: bundle,
-    abort: nil
-  )
-  result.commands.open(16)
-  initLock(result.subscribersLock)
-  createThread(result.thread, httpSessionWorker, result)
+  httpSession.bundle = bundle
+  httpSession.id = bundle.rt.session.id
+  createThread(httpSession.thread, httpSessionWorker, httpSession)
+  result = httpSession
 
 proc sessionDescriptor(session: HttpSession): JsonNode =
   %*{
@@ -219,7 +309,13 @@ proc closeHttpSession(state: ServeState, session: HttpSession) =
   state.sessions.del(session.id)
 
 proc handleEvents(state: ServeState, req: Request, session: HttpSession) {.async.} =
-  let channel = subscribe(session)
+  var lastEventId = none(int)
+  let rawLast = header(req, "last-event-id").strip()
+  if rawLast.len > 0:
+    let parsed = try: parseInt(rawLast) except ValueError: -1
+    if parsed >= 0:
+      lastEventId = some(parsed)
+  let subscription = subscribe(session, lastEventId)
   try:
     await req.client.send("HTTP/1.1 200 OK\r\n" &
       "Content-Type: text/event-stream\r\n" &
@@ -227,13 +323,25 @@ proc handleEvents(state: ServeState, req: Request, session: HttpSession) {.async
       "Connection: keep-alive\r\n" &
       "X-Accel-Buffering: no\r\n\r\n")
     var lastPing = epochTime()
+    for framed in subscription.replay:
+      let tab = framed.find('\t')
+      if tab < 0:
+        continue
+      try:
+        await req.client.send("id: " & framed[0 ..< tab] & "\ndata: " &
+          framed[tab + 1 .. ^1] & "\n\n")
+      except CatchableError:
+        return
     while not state.stop.load(moRelaxed) and not session.closed.load(moRelaxed):
-      let (available, payload) = channel[].tryRecv()
+      let (available, framed) = subscription.channel[].tryRecv()
       if available:
-        try:
-          await req.client.send("data: " & payload & "\n\n")
-        except CatchableError:
-          break
+        let tab = framed.find('\t')
+        if tab >= 0:
+          try:
+            await req.client.send("id: " & framed[0 ..< tab] & "\ndata: " &
+              framed[tab + 1 .. ^1] & "\n\n")
+          except CatchableError:
+            break
       else:
         await sleepAsync(30)
       if epochTime() - lastPing > 15:
@@ -243,7 +351,7 @@ proc handleEvents(state: ServeState, req: Request, session: HttpSession) {.async
           break
         lastPing = epochTime()
   finally:
-    unsubscribe(session, channel)
+    unsubscribe(session, subscription.channel)
 
 proc handleRequest(state: ServeState, req: Request) {.async.} =
   try:
@@ -379,6 +487,32 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         respondError(req, Http405, "Method not allowed")
         return
       await handleEvents(state, req, session)
+    of "dialogs":
+      if parts.len == 5:
+        if req.reqMethod != HttpGet:
+          respondError(req, Http405, "Method not allowed")
+          return
+        respondJson(req, Http200, %*{"dialogs": listDialogs(session)})
+      elif parts.len == 6:
+        if req.reqMethod != HttpPost:
+          respondError(req, Http405, "Method not allowed")
+          return
+        let body = try: parseJson(req.body)
+          except CatchableError:
+            respondError(req, Http400, "Invalid JSON body")
+            return
+        var decision = body{"decision"}.getStr("").toLowerAscii()
+        if decision.len == 0:
+          decision = body{"optionId"}.getStr("").toLowerAscii()
+        if decision notin ["allow", "deny"]:
+          respondError(req, Http400, "decision must be allow or deny")
+          return
+        if resolveDialog(session, parts[5], decision):
+          respondJson(req, Http202, %*{"resolved": true})
+        else:
+          respondError(req, Http404, "Unknown dialog")
+      else:
+        respondError(req, Http404, "Not found")
     of "messages":
       if req.reqMethod != HttpGet:
         respondError(req, Http405, "Method not allowed")
