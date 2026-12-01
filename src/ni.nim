@@ -1,7 +1,7 @@
 # CLI entry point for `ni` coding agent (`ni`, `ni mcp ...`, `ni auth ...`).
 
 import std/[json, options, os, strutils, tables]
-import ./ni/[types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, sandbox, subagents, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info]
+import ./ni/[types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, sandbox, subagents, subagent_profiles, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info]
 
 type CliArgumentError = object of ValueError
 
@@ -906,7 +906,8 @@ proc main(): int =
     stderr.writeLine("Warning: " & diagnostic)
 
   let toolOverrides = if toolsSpec.len > 0: @[toolsSpec] else: @[]
-  let extraTools = if subagentsEnabled: subagentTools() else: @[]
+  let subagentProfileSet = discoverSubagentProfiles(cfg.agentDir, cfg.cwd, cfg.projectTrusted)
+  let extraTools = if subagentsEnabled: subagentTools(subagentProfileSet.profiles) else: @[]
   let (toolReg, mcpMgr) = configureRuntimeTools(cfg, toolOverrides, noTools, noMcp, secPolicy, extraTools)
   defer: mcpMgr.closeAll()
   let (skillList, promptTplList, _) = discoverRuntimeResources(cfg, configOverrides)
@@ -947,6 +948,11 @@ proc main(): int =
   rt.subagentsEnabled = subagentsEnabled and not noTools
   rt.sessionsRoot = sessionsRoot
   defer: rt.session.close()
+  defer:
+    if not rt.subagentManager.isNil:
+      rt.subagentManager.close()
+  for diagnostic in rt.subagentProfileDiagnostics:
+    stderr.writeLine("Warning: " & diagnostic)
 
   if outputMode == "rpc":
     return runRpcMode(rt)

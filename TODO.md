@@ -4,6 +4,8 @@
 
 ## 0.5.0 后已补齐
 
+- [x] **文件级 Rewind 与 Checkpoint**。`write`/`edit` 记录 before/after 快照，`ni rewind` 按 LCA 撤销/重放文件改动，默认跳过用户后改的文件；支持 `ni log`、`ni checkpoint export/import`、TUI `/rewind` 和 RPC `rewind`。
+- [x] **进阶子 Agent**。Markdown profiles（`general`/`explore` 内置，用户与项目目录可扩展）、background 报告、Git worktree 隔离、JSON Schema 结构化报告、context fork，以及权限/工具收紧。子会话持久化并链接父会话。
 - [x] **`Ctrl+R` 输入历史搜索**。按内容搜索过去的提示或 `!` 命令。再次按 `Ctrl+R` 查看更早的结果，`Enter` 将选中项带回编辑器，`Esc` 恢复原草稿。
 - [x] **普通终端模式**。`--no-alt-screen` 使用终端自己的历史和复制。普通模式可继续使用斜杠命令、多行编辑和 `!`。
 - [x] **`!` 命令实时输出**。运行时显示已经输出的内容，结束后保留完整行和退出状态。Shell 别名、`!!` 上下文规则和命令队列继续适用。

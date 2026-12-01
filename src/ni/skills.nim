@@ -26,7 +26,7 @@ type
     filePath*: string
     source*: string
 
-proc unquoteYamlScalar(raw: string): string =
+proc unquoteYamlScalar*(raw: string): string =
   let s = raw.strip()
   if s.len >= 2 and ((s.startsWith("\"") and s.endsWith("\"")) or (s.startsWith("'") and s.endsWith("'"))):
     return s[1 ..< s.high]

@@ -24,6 +24,11 @@ RPC reads stdin on a dedicated thread. The agent thread processes prompt control
 | `src/ni/rewind.nim` | Compute LCA undo/redo plans and restore/delete tracked files before moving the session branch. |
 | `src/ni/checkpoint.nim` | Export and import session + snapshot bundles, redacting known secret patterns. |
 | `src/ni/sha256.nim` | Pure Nim SHA-256 for content addressing. |
+| `src/ni/subagent_profiles.nim` | Discover and validate Markdown agent profiles; narrow parent tools and permissions. |
+| `src/ni/subagents.nim` | Supervisor for foreground/background workers, worktrees, reports, and the spawn/list/wait/cancel tools. |
+| `src/ni/subagent_worker.nim` | Private child entry point: profile tools, optional persisted session, sandbox, context fork, and structured report validation. |
+| `src/ni/jsonschema.nim` | Validate structured sub-agent reports against a JSON Schema subset. |
+| `src/ni/worktree.nim` | Create, summarize, keep, and remove isolated Git worktrees. |
 | `src/ni/mcp.nim` | Connect to stdio and Streamable HTTP MCP servers and expose their tools and resources. |
 | `src/ni/skills.nim` | Discover skills and prompt templates and expand their arguments. |
 | `src/ni/prompt.nim` | Assemble tools, instructions, project context, skills, and MCP metadata into the system prompt. |

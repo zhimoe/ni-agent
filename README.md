@@ -94,11 +94,34 @@ The process sandbox uses Seatbelt on macOS and bubblewrap on Linux. Requests for
 
 ### Subagents
 
-Start Ni with `./ni --subagents` and ask it to investigate independent parts of the workspace in parallel. For example, ask it to have one subagent trace configuration loading and another review the tests, then combine their findings.
+Start Ni with `./ni --subagents` and ask it to investigate or implement independent parts of the workspace in parallel. `spawn_agent` starts a worker, `list_agents` shows status, `wait_agent` returns results and usage, and `cancel_agent` stops a worker. In the TUI, `/agents` lists workers and `/agents stop <id>` or `/agents report <id>` manages them.
 
-`spawn_agent` starts a worker with a self-contained task. `list_agents` shows status, `wait_agent` returns results and reported token usage, and `cancel_agent` stops a worker. These tools work in the TUI, print, JSONL, and RPC modes. An explicit `--tools` list must include the subagent tools you want to use. `--no-tools` disables them.
+Workers use an agent profile. Two are built in:
 
-Each worker uses the parent's active model and a separate in-memory session. Workers can use the parent-enabled subset of `read`, `grep`, `find`, and `ls` within the workspace. Worker `grep` uses literal matching. Ni keeps up to four workers active and accepts up to twelve tasks per parent run. A worker can run for up to two minutes and take up to eight agent turns, further limited by the parent's `--max-turns`. Collect results before the parent run ends, since Ni stops any workers still running at that point.
+- `general` inherits the parent's active built-in tools, model, and permission ceiling.
+- `explore` is read-only and uses `read`, `grep`, `find`, and `ls`.
+
+Profiles can use the built-in tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`); MCP and control tools are not passed to workers yet. Workers cannot start their own sub-agents in this version.
+
+Add your own profiles as Markdown files in `~/.pi/agent/agents/*.md` or, after project trust, `.pi/agents/*.md`:
+
+```markdown
+---
+description: Reviews a diff for correctness bugs
+tools: [read, grep, bash]
+mode: read-only
+model: deepseek/deepseek-reasoner
+thinking: low
+max_turns: 30
+isolation: worktree
+output_schema: ./schemas/review.json
+---
+You review; you never edit. Quote the lines you rely on.
+```
+
+`spawn_agent` accepts `agent`, `description`, `background`, `context` (`fresh` or `fork`), `isolation` (`none` or `worktree`), and `output_schema`. Background workers return immediately; their reports are appended to the parent conversation before the next prompt and also appear in `/agents`. A `worktree` worker runs in a separate Git worktree on branch `ni/<session>/<agent>`; a changed worktree is kept for review, and an unchanged one is removed. `context: fork` starts the child from a copy of the parent's current conversation.
+
+Sub-agent permissions only narrow: the effective mode is the stricter of the parent and profile, tools are the intersection of the parent's active tools and the profile list, and a strict ceiling is treated as read-only because workers have no interactive approval prompt. Ni keeps four workers active and accepts twelve tasks per parent run; a worker runs for up to two minutes and is capped by `max_turns`, `--max-turns`, and the hard limit. Child sessions are persisted and linked to the parent when the parent session is persisted. An explicit `--tools` list must include the subagent tools you want; `--no-tools` disables them.
 
 ### MCP authentication and management
 

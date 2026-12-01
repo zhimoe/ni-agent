@@ -1,7 +1,7 @@
 # Core multi-turn Agent runtime: @file expansion, context compaction, streaming LLM turns, and tool execution loop.
 
-import std/[algorithm, base64, hashes, json, monotimes, options, os, sets, strutils, tables, times]
-import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, subagents, loopguard, file_snapshots, utf8]
+import std/[algorithm, base64, hashes, json, monotimes, options, os, strutils, tables, times]
+import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, subagents, subagent_profiles, loopguard, file_snapshots, utf8]
 
 const MaxAgentTurnsPerRun* = 64
 const EmptyReplyNudge* = "Continue the task. Your previous reply was empty; if the work is complete, briefly confirm what changed."
@@ -113,6 +113,9 @@ type
     followUpMode*: QueueMode
     lastAssistantText*: string
     lastDiff*: string
+    subagentProfiles*: seq[AgentProfile]
+    subagentProfileDiagnostics*: seq[string]
+    subagentManager*: SubagentManager
 
 proc loadRuntimeConfig*(cwd, agentDir: string, projectTrusted: bool,
                         overrides: RuntimeConfigOverrides): ConfigBundle =
@@ -426,6 +429,9 @@ proc restoreSessionState*(rt: AgentRuntime, keepModel = false, keepThinking = fa
 
 proc switchSession*(rt: AgentRuntime, session: SessionManager) =
   if rt.session != session:
+    if not rt.subagentManager.isNil:
+      rt.subagentManager.close()
+      rt.subagentManager = nil
     rt.session.close()
     rt.session = session
   rt.restoreSessionState()
@@ -470,6 +476,9 @@ proc newAgentRuntime*(
     lastAssistantText: "",
     lastDiff: ""
   )
+  let discoveredProfiles = discoverSubagentProfiles(cfg.agentDir, cfg.cwd, cfg.projectTrusted)
+  result.subagentProfiles = discoveredProfiles.profiles
+  result.subagentProfileDiagnostics = discoveredProfiles.diagnostics
   result.restoreSessionState(keepModel, keepThinking)
 
 proc switchModel*(rt: AgentRuntime, newModel: ModelConfig) =
@@ -509,26 +518,59 @@ proc appendQueuedPrompts(rt: AgentRuntime, queue: var seq[QueuedPrompt], mode: Q
   rt.emitQueueUpdate(onEvent)
   true
 
-proc prepareSubagent(rt: AgentRuntime): SubagentRequest =
-  result.model = rt.currentModel
-  result.access = rt.providerRegistry.prepareProviderAccess(rt.cfg, rt.currentModel, rt.cliApiKey)
+proc prepareSubagent(rt: AgentRuntime, profile: AgentProfile,
+                     contextMode: SubagentContext,
+                     outputSchema: JsonNode): SubagentRequest =
+  result.cwd = rt.cfg.cwd
+  var model = rt.currentModel
+  if profile.model.strip().len > 0:
+    try:
+      model = rt.providerRegistry.resolveModel(rt.cfg, profile.model, "", rt.cliApiKey)[0]
+    except CatchableError as e:
+      result.access.error = "Unknown model " & profile.model & ": " & e.msg
+      return
+  result.model = model
+  result.access = rt.providerRegistry.prepareProviderAccess(rt.cfg, model, rt.cliApiKey)
   result.model.headers.clear()
   result.model.samplingParams = newJObject()
-  let sampling = rt.currentModel.samplingParams
+  let sampling = model.samplingParams
   if not sampling.isNil and sampling.kind == JObject:
     for key in ["temperature", "top_p", "top_k", "seed", "frequency_penalty", "presence_penalty"]:
       if sampling.hasKey(key): result.model.samplingParams[key] = sampling[key]
   let modelLimit = result.model.maxTokens
   result.model.maxTokens = if modelLimit > 0: min(modelLimit, SubagentMaxOutputTokens) else: SubagentMaxOutputTokens
-  result.thinking = rt.thinkingLevel
+  result.thinking = if profile.thinking.isSome: profile.thinking.get else: rt.thinkingLevel
   result.agentDir = rt.cfg.agentDir
-  result.security = rt.security.mode
-  result.maxTurns = min(rt.maxTurnsPerRun, SubagentMaxTurns)
+  result.security = effectiveSecurityMode(profile, rt.security.mode)
+  result.readOnly = effectiveReadOnly(profile, rt.security.mode)
+  result.network = profile.network
+  result.sandboxMode = rt.security.sandboxMode
+  result.tools = effectiveTools(profile, rt.toolRegistry.activeNames)
+  result.maxTurns = effectiveMaxTurns(profile, rt.maxTurnsPerRun)
+  result.timeoutSeconds = SubagentRunSeconds
+  result.sessionsRoot = if rt.session.persist: rt.sessionsRoot else: ""
+  result.parentSessionPath = rt.session.filePath
+  result.depth = 1
+  result.profile = profile.name
+  result.profileBody = profile.body
+  result.outputSchema = if outputSchema.isNil: newJNull() else: outputSchema
+  result.contextMode = $contextMode
+  result.contextMessages = newJNull()
+  result.compaction = rt.cfg.settings.compaction
+  result.loopDetection = rt.cfg.settings.loopDetection
+  result.emptyReply = rt.cfg.settings.emptyReply
   result.proxy = rt.cfg.settings.httpProxy
   result.httpTimeoutMs = rt.cfg.settings.httpIdleTimeoutMs
   result.retry = rt.cfg.settings.retry
-  for name in SubagentReadTools:
-    if name in rt.toolRegistry.activeNames: result.tools.add(name)
+  if contextMode == scFork:
+    var arr = newJArray()
+    for msg in rt.session.buildActiveContext().messages:
+      arr.add(msg.toJson())
+    let encoded = encodeJsonUtf8(arr)
+    if encoded.len > SubagentMaxContextBytes:
+      result.contextError = "Forked context exceeds " & $SubagentMaxContextBytes & " bytes."
+    else:
+      result.contextMessages = arr
 
 proc runPrompt*(
   rt: AgentRuntime,
@@ -543,16 +585,36 @@ proc runPrompt*(
   let turnAbort = if abort.isNil: newAbortFlag() else: abort
   let previousIdle = turnAbort.onIdle
   let idle = if previousIdle.isNil: rt.providerRegistry.onIdleTick else: previousIdle
-  let pool = if rt.subagentsEnabled: newSubagentPool(rt.cfg.cwd) else: nil
+  var pool: SubagentManager = nil
+  if rt.subagentsEnabled:
+    if rt.subagentManager.isNil:
+      rt.subagentManager = newSubagentManager(rt.cfg.cwd, rt.cfg.agentDir, rt.session.id)
+    pool = rt.subagentManager
+    pool.beginRun()
   if pool.isNil:
     turnAbort.onIdle = idle
   else:
     turnAbort.onIdle = proc() =
       if not idle.isNil: idle()
       pool.poll()
-  defer:
-    if not pool.isNil: pool.close()
   defer: turnAbort.onIdle = previousIdle
+  if not pool.isNil:
+    for report in pool.takeReports():
+      var text = "[subagent report: " & report.profile & " (" & report.id & ")]\n" & report.text
+      if report.text.len == 0 and report.structured != nil and report.structured.kind != JNull:
+        text.add($report.structured)
+      if report.error.len > 0 and report.text.len == 0:
+        text.add(report.error)
+      discard rt.appendObservedMessage(newUserMessage(text), onEvent)
+      rt.session.totalUsage.inputTokens += report.usage.inputTokens
+      rt.session.totalUsage.outputTokens += report.usage.outputTokens
+      rt.session.totalUsage.cacheReadTokens += report.usage.cacheReadTokens
+      rt.session.totalUsage.cacheWriteTokens += report.usage.cacheWriteTokens
+      rt.session.totalUsage.totalTokens += report.usage.totalTokens
+      rt.session.totalUsage.costTotal += report.usage.costTotal
+      if not onEvent.isNil:
+        onEvent(AgentEvent(kind: aekNotice,
+          text: "Subagent " & report.id & " (" & report.profile & ") finished."))
   let firstNewEntry = rt.session.entries.len
   if not onEvent.isNil:
     onEvent(AgentEvent(kind: aekRunStart))
@@ -687,7 +749,29 @@ proc runPrompt*(
     if not pool.isNil:
       toolCtx.subagentTool = proc(name: string, args: JsonNode): ToolOutput =
         if name == "spawn_agent":
-          pool.spawn(args{"task"}.getStr().strip(), proc(): SubagentRequest = rt.prepareSubagent())
+          let profileName = args{"agent"}.getStr("general").strip()
+          let profileOpt = findProfile(rt.subagentProfiles, profileName)
+          if profileOpt.isNone:
+            return subagentToolError("Unknown agent profile: " & profileName)
+          let profile = profileOpt.get
+          let contextParsed = parseContextMode(args{"context"}.getStr(""))
+          let contextMode = if contextParsed.isSome: contextParsed.get else: profile.context
+          let isolationParsed = parseIsolation(args{"isolation"}.getStr(""))
+          let isolation = if isolationParsed.isSome: isolationParsed.get else: profile.isolation
+          var schemaOpt = profile.outputSchema
+          let inputSchema = args{"output_schema"}
+          if not inputSchema.isNil and inputSchema.kind == JObject:
+            schemaOpt = some(inputSchema)
+          let schemaNode = if schemaOpt.isSome: schemaOpt.get else: newJNull()
+          pool.spawn(profile,
+            task = args{"task"}.getStr().strip(),
+            description = args{"description"}.getStr(""),
+            background = args{"background"}.getBool(profile.background),
+            contextMode = contextMode,
+            isolation = isolation,
+            outputSchema = schemaNode,
+            prepare = proc(p: AgentProfile): SubagentRequest =
+              rt.prepareSubagent(p, contextMode, schemaNode))
         else:
           pool.manage(name, args, turnAbort)
 
@@ -770,7 +854,8 @@ proc runPrompt*(
 
   if turnAbort.aborted:
     lastAssistant.stopReason = srAborted
-  if not pool.isNil: pool.close()
+  if not pool.isNil:
+    pool.endRun(keepForeground = lastAssistant.stopReason notin {srAborted, srError})
   if not onEvent.isNil:
     var messages: seq[AgentMessage]
     for i in firstNewEntry ..< rt.session.entries.len:

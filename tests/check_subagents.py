@@ -15,8 +15,11 @@ def call(name, arguments, index=0):
             "function": {"name": name, "arguments": json.dumps(arguments)}}
 
 
-def spawn(task, index=0):
-    return call("spawn_agent", {"task": task}, index)
+def spawn(task, index=0, agent="explore"):
+    arguments = {"task": task}
+    if agent:
+        arguments["agent"] = agent
+    return call("spawn_agent", arguments, index)
 
 
 def wait_for(*ids):

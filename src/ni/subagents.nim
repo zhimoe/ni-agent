@@ -1,18 +1,20 @@
-# Per-run supervisor for independent read-only agent processes.
+# Sub-agent supervisor: profiles, background jobs, worktrees, structured reports.
 
-import std/[json, jsonutils, monotimes, os, osproc, streams, strtabs, strutils, tables, times]
+import std/[json, jsonutils, monotimes, options, os, osproc, streams, strtabs, strutils, tables, times]
 when defined(posix):
   import std/posix
-import ./[config, provider, tools, types, utf8]
+import ./[config, provider, tools, types, trust, subagent_profiles, worktree, utf8]
 
 const
   SubagentWorkerArg* = "--internal-subagent-worker"
+  SubagentProtocol* = 2
   SubagentReadTools* = ["read", "grep", "find", "ls"]
   SubagentMaxTurns* = 8
   SubagentMaxOutputTokens* = 4096
   SubagentRunSeconds* = 120
   SubagentMaxTaskBytes* = 12 * 1024
   SubagentMaxResultBytes* = 12 * 1024
+  SubagentMaxContextBytes* = 1024 * 1024
   SubagentMaxConcurrent = 4
   SubagentMaxPerRun = 12
   SubagentMaxWaitMs = 30000
@@ -20,16 +22,31 @@ const
 
 type
   SubagentRequest* = object
+    protocol*: int
     task*, agentDir*: string
+    profile*, profileBody*: string
+    cwd*, sessionsRoot*, parentSessionPath*: string
+    depth*: int
     model*: ModelConfig
     access*: ProviderAccess
     thinking*: ThinkingLevel
     security*: SecurityMode
+    readOnly*: bool
+    network*: bool
+    sandboxMode*: SandboxMode
     tools*: seq[string]
     maxTurns*: int
+    timeoutSeconds*: int
+    outputSchema*: JsonNode
+    contextMode*: string
+    contextMessages*: JsonNode
+    contextError*: string
     proxy*: string
     httpTimeoutMs*: int
     retry*: RetrySettings
+    compaction*: CompactionSettings
+    loopDetection*: LoopDetectionSettings
+    emptyReply*: EmptyReplySettings
 
   SubagentState* = enum
     saRunning = "running"
@@ -39,22 +56,52 @@ type
     saTimedOut = "timedOut"
 
   SubagentJob = ref object
+    id: string
     task: string
+    description: string
+    profile: string
     state: SubagentState
+    background: bool
     child: Process
     started: MonoTime
+    timeoutSeconds: int
     pending: string
     turns: int
     usage: Usage
-    resultText, stopReason, error: string
-    receivedResult: bool
+    resultText, stopReason, error, schemaError: string
+    structured: JsonNode
+    receivedResult, ready: bool
+    childSessionId, childSessionPath: string
+    worktree: WorktreeInfo
+    worktreeSummary: WorktreeSummary
+    worktreeFinalized, reportQueued: bool
+    repoCwd: string
 
-  SubagentPool* = ref object
-    cwd: string
-    jobs: OrderedTable[string, SubagentJob]
+  SubagentReport* = object
+    id*: string
+    profile*: string
+    description*: string
+    text*: string
+    stopReason*: string
+    error*: string
+    turns*: int
+    usage*: Usage
+    structured*: JsonNode
+    worktreeBranch*: string
+    worktreePath*: string
 
-proc newSubagentPool*(cwd: string): SubagentPool =
-  SubagentPool(cwd: cwd)
+  SubagentManager* = ref object
+    cwd*: string
+    agentDir*: string
+    sessionId*: string
+    jobs*: OrderedTable[string, SubagentJob]
+    nextId*: int
+    runSpawnCount*: int
+    pendingReports*: seq[SubagentReport]
+
+proc newSubagentManager*(cwd, agentDir, sessionId: string): SubagentManager =
+  SubagentManager(cwd: cwd, agentDir: agentDir, sessionId: sessionId,
+    jobs: initOrderedTable[string, SubagentJob](), nextId: 0)
 
 proc toolReply(node: JsonNode): ToolOutput =
   ToolOutput(content: @[textBlock(encodeJsonUtf8(node))])
@@ -63,11 +110,33 @@ proc subagentToolError*(message: string): ToolOutput =
   ToolOutput(content: @[textBlock(message)], isError: true)
 
 proc subagentJobJson(id: string, job: SubagentJob, includeOutput = false): JsonNode =
-  result = %*{"id": id, "status": $job.state, "task": job.task, "turns": job.turns,
-    "usage": toJson(job.usage)}
+  result = %*{
+    "id": id,
+    "status": $job.state,
+    "task": job.task,
+    "profile": job.profile,
+    "background": job.background,
+    "turns": job.turns,
+    "usage": toJson(job.usage)
+  }
+  if job.description.len > 0: result["description"] = %job.description
   if job.stopReason.len > 0: result["stopReason"] = %job.stopReason
   if job.error.len > 0: result["error"] = %job.error
-  if includeOutput and job.receivedResult: result["output"] = %job.resultText
+  if job.schemaError.len > 0: result["schemaError"] = %job.schemaError
+  if job.childSessionId.len > 0: result["sessionId"] = %job.childSessionId
+  if job.childSessionPath.len > 0: result["sessionPath"] = %job.childSessionPath
+  if job.worktree.ok:
+    result["worktree"] = %*{
+      "path": job.worktree.path,
+      "branch": job.worktree.branch,
+      "changed": job.worktreeSummary.changed,
+      "commits": job.worktreeSummary.commits,
+      "diffStat": job.worktreeSummary.diffStat
+    }
+  if includeOutput and job.receivedResult:
+    result["output"] = %job.resultText
+    if job.structured != nil and job.structured.kind != JNull:
+      result["structured"] = job.structured
 
 proc closeChild(job: SubagentJob, terminate: bool) =
   let child = job.child
@@ -75,19 +144,55 @@ proc closeChild(job: SubagentJob, terminate: bool) =
   job.child = nil
   try:
     if terminate and child.peekExitCode() == -1:
-      try: child.kill()
-      except OSError: discard # The worker can exit between checking and signalling.
+      killProcessTree(child)
     discard child.waitForExit()
   finally:
     child.close()
     job.pending.setLen(0)
 
-proc stop(job: SubagentJob, state: SubagentState, reason: string) =
+proc finalizeWorktree(job: SubagentJob) =
+  if job.worktreeFinalized:
+    return
+  job.worktreeFinalized = true
+  if job.worktree.ok:
+    job.worktreeSummary = finalizeWorktree(job.repoCwd, job.worktree)
+
+proc queueReport(m: SubagentManager, job: SubagentJob) =
+  if job.reportQueued:
+    return
+  job.reportQueued = true
+  var text = if job.resultText.len > 0: job.resultText else: job.error
+  if job.schemaError.len > 0:
+    text.add("\n\n[structured report] " & job.schemaError)
+  if job.worktree.ok and job.worktreeSummary.changed:
+    text.add("\n\n[worktree] branch " & job.worktree.branch & " at " & job.worktree.path)
+    if job.worktreeSummary.commits.len > 0:
+      text.add("\ncommits: " & job.worktreeSummary.commits.join(", "))
+    if job.worktreeSummary.diffStat.len > 0:
+      text.add("\n" & job.worktreeSummary.diffStat)
+  m.pendingReports.add(SubagentReport(
+    id: job.id,
+    profile: job.profile,
+    description: job.description,
+    text: text,
+    stopReason: job.stopReason,
+    error: job.error,
+    turns: job.turns,
+    usage: job.usage,
+    structured: job.structured,
+    worktreeBranch: (if job.worktree.ok: job.worktree.branch else: ""),
+    worktreePath: (if job.worktree.ok: job.worktree.path else: "")
+  ))
+
+proc stop(m: SubagentManager, job: SubagentJob, state: SubagentState, reason: string) =
   job.state = state
   job.error = reason
   job.closeChild(terminate = true)
+  job.finalizeWorktree()
+  if job.background:
+    m.queueReport(job)
 
-proc readWorkerOutput(job: SubagentJob) =
+proc readWorkerOutput(m: SubagentManager, job: SubagentJob) =
   while true:
     let (chunk, _) = readAvailableFd(job.child.outputHandle())
     if chunk.len == 0: break
@@ -97,63 +202,133 @@ proc readWorkerOutput(job: SubagentJob) =
     while true:
       let newline = job.pending.find('\n')
       if newline < 0: break
-      let frame = parseJson(job.pending[0 ..< newline])
+      let rawLine = job.pending[0 ..< newline]
       job.pending = job.pending[newline + 1 .. ^1]
-      job.turns = frame{"turns"}.getInt()
-      job.usage = parseUsage(frame{"usage"})
+      if rawLine.strip().len == 0:
+        continue
+      let frame = try: parseJson(rawLine)
+        except CatchableError:
+          raise newException(IOError, "Invalid response from subagent")
+      if frame.kind != JObject:
+        continue
+      if frame.hasKey("turns"): job.turns = frame{"turns"}.getInt()
+      if frame.hasKey("usage"): job.usage = parseUsage(frame{"usage"})
       case frame{"type"}.getStr()
-      of "usage": discard
+      of "ready":
+        job.ready = true
+        job.profile = frame{"profile"}.getStr(job.profile)
+        job.childSessionId = frame{"sessionId"}.getStr()
+        job.childSessionPath = frame{"sessionPath"}.getStr()
+      of "usage":
+        discard
       of "result":
         job.receivedResult = true
         job.resultText = frame{"output"}.getStr()
         job.stopReason = frame{"stopReason"}.getStr()
         job.error = frame{"error"}.getStr()
+        job.schemaError = frame{"schemaError"}.getStr()
+        if frame.hasKey("structured") and frame{"structured"}.kind != JNull:
+          job.structured = frame{"structured"}
+        if frame.hasKey("sessionId"): job.childSessionId = frame{"sessionId"}.getStr()
+        if frame.hasKey("sessionPath"): job.childSessionPath = frame{"sessionPath"}.getStr()
       else:
-        raise newException(IOError, "Invalid response from subagent")
+        # Newer workers may add frames; ignore them instead of failing the job.
+        discard
 
-proc poll*(pool: SubagentPool) =
-  for job in pool.jobs.values:
+proc poll*(m: SubagentManager) =
+  for job in m.jobs.values:
     if job.child.isNil: continue
     try:
-      job.readWorkerOutput()
+      m.readWorkerOutput(job)
       let code = job.child.peekExitCode()
       if code != -1:
-        job.readWorkerOutput()
+        m.readWorkerOutput(job)
         job.closeChild(terminate = false)
         if code == 0 and job.receivedResult:
           job.state = case job.stopReason
             of $srStop: saCompleted
             of "timeout": saTimedOut
             else: saFailed
+          if job.schemaError.len > 0 and job.error.len == 0:
+            job.error = job.schemaError
+            job.state = saFailed
         else:
           job.state = saFailed
           job.error = "Subagent process exited without a result (exit code " & $code & ")"
-      elif (getMonoTime() - job.started).inSeconds >= SubagentRunSeconds:
-        job.stop(saTimedOut, "Subagent exceeded its runtime limit")
+        job.finalizeWorktree()
+        if job.background:
+          m.queueReport(job)
+      elif (getMonoTime() - job.started).inSeconds >= job.timeoutSeconds:
+        m.stop(job, saTimedOut, "Subagent exceeded its runtime limit")
     except CatchableError:
-      job.stop(saFailed, "Could not read the subagent result")
+      m.stop(job, saFailed, "Could not read the subagent result")
 
-proc close*(pool: SubagentPool) =
-  pool.poll()
-  for job in pool.jobs.values:
+proc beginRun*(m: SubagentManager) =
+  m.runSpawnCount = 0
+  m.poll()
+
+proc endRun*(m: SubagentManager, keepForeground = true) =
+  m.poll()
+  for job in m.jobs.values:
+    if job.state == saRunning and not job.background:
+      if keepForeground:
+        job.background = true
+      else:
+        m.stop(job, saCancelled, "Parent run ended")
+
+proc takeReports*(m: SubagentManager): seq[SubagentReport] =
+  m.poll()
+  result = m.pendingReports
+  m.pendingReports.setLen(0)
+
+proc close*(m: SubagentManager) =
+  m.poll()
+  for job in m.jobs.values:
     if not job.child.isNil:
-      job.stop(saCancelled, "Parent run ended")
+      m.stop(job, saCancelled, "Subagent manager closed")
+    elif not job.worktreeFinalized:
+      job.finalizeWorktree()
 
-proc spawn*(pool: SubagentPool, task: string, prepare: proc(): SubagentRequest {.closure.}): ToolOutput =
+proc spawn*(m: SubagentManager, profile: AgentProfile, task, description: string,
+            background: bool, contextMode: SubagentContext, isolation: SubagentIsolation,
+            outputSchema: JsonNode,
+            prepare: proc(profile: AgentProfile): SubagentRequest {.closure.}): ToolOutput =
   if task.len == 0 or task.len > SubagentMaxTaskBytes:
     return subagentToolError("Provide a nonempty task under " & $SubagentMaxTaskBytes & " bytes.")
-  pool.poll()
-  if pool.jobs.len >= SubagentMaxPerRun:
+  m.poll()
+  if m.runSpawnCount >= SubagentMaxPerRun:
     return subagentToolError("Reached the subagent task limit for this run.")
   var running = 0
-  for job in pool.jobs.values:
+  for job in m.jobs.values:
     if job.state == saRunning: inc running
   if running >= SubagentMaxConcurrent:
     return subagentToolError("All " & $SubagentMaxConcurrent & " subagent slots are in use. Wait for or cancel a running subagent.")
 
-  var request = prepare()
+  var request = prepare(profile)
   if request.access.error.len > 0: return subagentToolError(request.access.error)
+  if request.contextError.len > 0: return subagentToolError(request.contextError)
   request.task = task
+  request.profile = profile.name
+  request.profileBody = profile.body
+  request.outputSchema = outputSchema
+  request.contextMode = $contextMode
+  request.protocol = SubagentProtocol
+  if request.timeoutSeconds <= 0:
+    request.timeoutSeconds = SubagentRunSeconds
+
+  inc m.nextId
+  let id = "agent-" & $m.nextId
+  var jobCwd = m.cwd
+  var worktreeInfo = WorktreeInfo()
+  if isolation == siWorktree:
+    worktreeInfo = createWorktree(m.cwd, m.agentDir, m.sessionId, id)
+    if not worktreeInfo.ok:
+      return subagentToolError("isolation worktree failed: " & worktreeInfo.error)
+    jobCwd = worktreeInfo.path
+    request.cwd = worktreeInfo.path
+
+  if request.cwd.len == 0:
+    request.cwd = jobCwd
   let payload = encodeJsonUtf8(toJson(request))
   # Pass only the runtime environment needed by the worker. Credentials go over the private pipe.
   let env = newStringTable(when defined(windows): modeCaseInsensitive else: modeCaseSensitive)
@@ -161,10 +336,21 @@ proc spawn*(pool: SubagentPool, task: string, prepare: proc(): SubagentRequest {
     if key.toUpperAscii() in ["PATH", "SYSTEMROOT", "WINDIR", "SSL_CERT_FILE", "SSL_CERT_DIR",
         "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "LANG", "TZ"]:
       env[key] = value
-  let child = startProcess(getAppFilename(), workingDir = pool.cwd, args = [SubagentWorkerArg],
+  let child = startProcess(getAppFilename(), workingDir = jobCwd, args = [SubagentWorkerArg],
     env = env, options = {poDaemon, poStdErrToStdOut})
   let preview = if task.len <= 240: task else: task[0 ..< utf8BoundaryBefore(task, 240)] & "…"
-  let job = SubagentJob(task: preview, child: child, started: getMonoTime())
+  let job = SubagentJob(
+    id: id,
+    task: preview,
+    description: description,
+    profile: profile.name,
+    child: child,
+    started: getMonoTime(),
+    timeoutSeconds: request.timeoutSeconds,
+    background: background,
+    worktree: worktreeInfo,
+    repoCwd: m.cwd
+  )
   try:
     when defined(posix):
       # Other processes launched by the parent must not keep this worker's pipe open.
@@ -174,26 +360,31 @@ proc spawn*(pool: SubagentPool, task: string, prepare: proc(): SubagentRequest {
     child.inputStream.flush()
   except CatchableError:
     job.closeChild(terminate = true)
+    job.finalizeWorktree()
     return subagentToolError("Could not send the task to the subagent.")
-  let id = "agent-" & $(pool.jobs.len + 1)
-  pool.jobs[id] = job
+  inc m.runSpawnCount
+  m.jobs[id] = job
   toolReply(subagentJobJson(id, job))
 
-proc manage*(pool: SubagentPool, name: string, args: JsonNode, abort: AbortFlag): ToolOutput =
-  pool.poll()
+proc manage*(m: SubagentManager, name: string, args: JsonNode, abort: AbortFlag): ToolOutput =
+  m.poll()
   case name
   of "list_agents":
     var agents = newJArray()
-    for id, job in pool.jobs.pairs:
+    for id, job in m.jobs.pairs:
       agents.add(subagentJobJson(id, job))
     return toolReply(%*{"agents": agents})
   of "cancel_agent":
     let id = args{"id"}.getStr()
-    if not pool.jobs.hasKey(id): return subagentToolError("Unknown subagent ID: " & id)
-    let job = pool.jobs[id]
+    if not m.jobs.hasKey(id): return subagentToolError("Unknown subagent ID: " & id)
+    let job = m.jobs[id]
     if job.state == saRunning:
-      job.stop(saCancelled, "Subagent cancelled")
+      m.stop(job, saCancelled, "Subagent cancelled")
     return toolReply(subagentJobJson(id, job, includeOutput = true))
+  of "get_agent":
+    let id = args{"id"}.getStr()
+    if not m.jobs.hasKey(id): return subagentToolError("Unknown subagent ID: " & id)
+    return toolReply(subagentJobJson(id, m.jobs[id], includeOutput = true))
   of "wait_agent":
     let requested = args{"ids"}
     if requested.isNil or requested.kind != JArray or requested.len == 0:
@@ -201,27 +392,33 @@ proc manage*(pool: SubagentPool, name: string, args: JsonNode, abort: AbortFlag)
     var ids: seq[string]
     for item in requested:
       let id = item.getStr()
-      if not pool.jobs.hasKey(id): return subagentToolError("Unknown subagent ID: " & id)
+      if not m.jobs.hasKey(id): return subagentToolError("Unknown subagent ID: " & id)
       if id notin ids: ids.add(id)
     let timeoutMs = clamp(args{"timeoutMs"}.getInt(SubagentMaxWaitMs), 0, SubagentMaxWaitMs)
     let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
     while true:
       if abort.pollAbort(): return subagentToolError("Waiting for subagents was cancelled.")
-      pool.poll()
+      m.poll()
       var allDone = true
       for id in ids:
-        if pool.jobs[id].state == saRunning:
+        if m.jobs[id].state == saRunning:
           allDone = false
           break
       if allDone or getMonoTime() >= deadline:
         var agents = newJArray()
-        for id in ids: agents.add(subagentJobJson(id, pool.jobs[id], includeOutput = true))
+        for id in ids: agents.add(subagentJobJson(id, m.jobs[id], includeOutput = true))
         return toolReply(%*{"agents": agents, "allDone": allDone})
       sleep(30)
   else:
     return subagentToolError("Unknown subagent tool: " & name)
 
-proc subagentTools*(): seq[AgentTool] =
+proc subagentTools*(profiles: seq[AgentProfile] = @[]): seq[AgentTool] =
+  var profileHint = ""
+  if profiles.len > 0:
+    var parts: seq[string] = @[]
+    for profile in profiles:
+      parts.add(profile.name & " — " & profile.description)
+    profileHint = " Profiles: " & parts.join("; ") & "."
   proc tool(name, description: string, parameters: JsonNode): AgentTool =
     AgentTool(name: name, description: description, parameters: parameters,
       execute: proc(args: JsonNode, ctx: ToolContext): ToolOutput =
@@ -229,18 +426,25 @@ proc subagentTools*(): seq[AgentTool] =
         else: ctx.subagentTool(name, args))
   @[
     tool("spawn_agent",
-      "Start an independent, read-only worker for a self-contained project task. Include the necessary context in task. " &
-      "Spawn independent workers before waiting to run them in parallel. Collect needed results with wait_agent before ending your reply.",
-      %*{"type": "object", "properties": {"task": {"type": "string", "description": "Self-contained task and expected findings"}},
-         "required": ["task"]}),
-    tool("list_agents", "List this run's subagents with their status and reported token usage.",
+      "Start a worker for a self-contained project task. Include the necessary context in task. " &
+      "Use background for work that can finish after this reply, and worktree for parallel writers." & profileHint,
+      %*{"type": "object", "properties": {
+        "task": {"type": "string", "description": "Self-contained task and expected findings"},
+        "description": {"type": "string", "description": "Short label for the UI"},
+        "agent": {"type": "string", "description": "Agent profile (default general)"},
+        "background": {"type": "boolean", "description": "Return at once; deliver the report later"},
+        "context": {"type": "string", "enum": ["fresh", "fork"], "description": "fresh: task only; fork: inherit this conversation"},
+        "isolation": {"type": "string", "enum": ["none", "worktree"], "description": "worktree: run in a separate Git worktree"},
+        "output_schema": {"type": "object", "description": "JSON Schema for a structured report"}
+      }, "required": ["task"]}),
+    tool("list_agents", "List subagents with their profile, status, worktree, and reported token usage.",
       %*{"type": "object", "properties": {}}),
     tool("wait_agent", "Wait for the selected subagents and return their status, findings, and reported usage.",
       %*{"type": "object", "properties": {
         "ids": {"type": "array", "items": {"type": "string"}},
         "timeoutMs": {"type": "integer", "minimum": 0, "maximum": SubagentMaxWaitMs}},
         "required": ["ids"]}),
-    tool("cancel_agent", "Stop a subagent in this run and return its status.",
+    tool("cancel_agent", "Stop a subagent and return its status.",
       %*{"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]})
   ]
 
@@ -258,8 +462,10 @@ proc subagentResultSummary*(name: string, output: ToolOutput): seq[string] =
         continue
       if status notin [$saRunning, $saCompleted, $saFailed, $saCancelled, $saTimedOut]:
         continue
+      let profile = job{"profile"}.getStr()
       let tokens = job{"usage", "totalTokens"}.getInt()
       let usage = if tokens > 0: " · " & $tokens & " tok" else: ""
-      result.add(id & " · " & status & usage)
+      let background = if job{"background"}.getBool(false): " · background" else: ""
+      result.add(id & (if profile.len > 0: " · " & profile else: "") & " · " & status & usage & background)
   except CatchableError:
     discard

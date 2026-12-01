@@ -2,7 +2,7 @@
 
 import std/[algorithm, json, monotimes, options, os, sequtils, sets, strutils, tables, times]
 from std/unicode import toLower
-import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, workspace_diff, subagents, file_snapshots, rewind]
+import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, workspace_diff, subagents, subagent_profiles, file_snapshots, rewind]
 
 type
   DockViewport* = ref object
@@ -101,6 +101,7 @@ proc buildSlashCommandDefs*(rt: AgentRuntime): seq[SlashCommandDef] =
     SlashCommandDef(name: "resume", description: "Select and resume a saved session", source: "builtin"),
     SlashCommandDef(name: "tree", description: "Navigate session tree and switch branches", source: "builtin"),
     SlashCommandDef(name: "rewind", argumentHint: "[entryId]", description: "Rewind conversation and tracked files", source: "builtin"),
+    SlashCommandDef(name: "agents", argumentHint: "[list|stop <id>|report <id>]", description: "List, stop, or inspect subagents", source: "builtin"),
     SlashCommandDef(name: "fork", argumentHint: "[entryId]", description: "Fork conversation into a new session", source: "builtin"),
     SlashCommandDef(name: "export", argumentHint: "[path.html|path.md|path.jsonl]", description: "Export active session transcript", source: "builtin"),
     SlashCommandDef(name: "compact", description: "Summarize older turns to free context tokens", source: "builtin"),
@@ -1265,7 +1266,7 @@ proc helpMarkdown(): string =
 | `/diff` | Show the staged, unstaged, and untracked changes in this Git workspace |
 | `/search [query]` | Find text in the current conversation, including older saved messages |
 | `/new` · `/resume` · `/clear` | Start new session, resume saved session, or reset root branch |
-| `/tree` · `/rewind` · `/fork` · `/export` | Switch conversation branch, rewind conversation + tracked files, fork session, or export HTML/MD/JSONL |
+| `/tree` · `/rewind` · `/agents` · `/fork` · `/export` | Switch conversation branch, rewind files, manage subagents, fork session, or export HTML/MD/JSONL |
 | `/compact` · `/session` · `/name` | Compact context history, inspect token/cost stats, or rename session |
 | `/skills` · `/prompts` · `/mcp` | List Agent Skills, Markdown prompt templates, or MCP servers |
 | `/tools` · `/trust` · `/reload` | Toggle tools, manage project trust, or reload `~/.pi/agent` config |
@@ -1408,7 +1409,10 @@ proc reloadRuntimeResources(rt: AgentRuntime, vp: DockViewport) =
   rt.providerRegistry = newProviderRegistry(newCfg, rt.providerRegistry.transport)
   if not rt.mcpManager.isNil:
     rt.mcpManager.closeAll()
-  let extraTools = if rt.subagentsEnabled: subagentTools() else: @[]
+  let discoveredProfiles = discoverSubagentProfiles(newCfg.agentDir, newCfg.cwd, newCfg.projectTrusted)
+  rt.subagentProfiles = discoveredProfiles.profiles
+  rt.subagentProfileDiagnostics = discoveredProfiles.diagnostics
+  let extraTools = if rt.subagentsEnabled: subagentTools(rt.subagentProfiles) else: @[]
   let (newToolReg, newMcp) = configureRuntimeTools(newCfg, rt.toolOverrides, rt.noTools, rt.noMcp, rt.security, extraTools)
   let (newSkills, newTpls, resourceDiags) = discoverRuntimeResources(newCfg, rt.configOverrides)
   rt.toolRegistry = newToolReg
@@ -1422,7 +1426,7 @@ proc reloadRuntimeResources(rt: AgentRuntime, vp: DockViewport) =
   var lines = @["  " & styleGreen("✓ Reloaded config: ") &
                 $newSkills.len & " skill(s), " & $newTpls.len & " prompt template(s), " &
                 $newMcp.servers.len & " MCP server(s)."]
-  for d in newCfg.diagnostics & resourceDiags & newMcp.diagnostics:
+  for d in newCfg.diagnostics & resourceDiags & newMcp.diagnostics & discoveredProfiles.diagnostics:
     lines.add("    " & styleYellow("! " & d))
   vp.printAboveDock(lines)
 
@@ -2096,6 +2100,68 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           rt.restoreSessionState()
           vp.restoreTranscript()
           vp.printAboveDock("  " & styleGreen("✓ Rewound to ") & styleBold(targetId))
+      of "/agents":
+        if rt.subagentManager.isNil:
+          vp.printAboveDock("  " & styleDim("No subagents have been started in this session."))
+          continue
+        let parts = arg.strip().splitWhitespace()
+        let action = if parts.len > 0: parts[0].toLowerAscii() else: "list"
+        case action
+        of "list":
+          let reply = rt.subagentManager.manage("list_agents", newJObject(), newAbortFlag())
+          if reply.isError:
+            vp.printAboveDock("  " & styleRed(collectText(reply.content)))
+          else:
+            try:
+              let agents = parseJson(collectText(reply.content)){"agents"}
+              if agents.isNil or agents.kind != JArray or agents.len == 0:
+                vp.printAboveDock("  " & styleDim("No subagents in this session."))
+              else:
+                vp.printAboveDock("  " & styleBold("Subagents"))
+                for job in agents.items:
+                  let id = job{"id"}.getStr()
+                  let profile = job{"profile"}.getStr()
+                  let status = job{"status"}.getStr()
+                  let background = if job{"background"}.getBool(false): " · background" else: ""
+                  let tokens = job{"usage", "totalTokens"}.getInt()
+                  let branch = job{"worktree", "branch"}.getStr()
+                  var line = id & (if profile.len > 0: " · " & profile else: "") &
+                    " · " & status & background
+                  if tokens > 0: line.add(" · " & $tokens & " tok")
+                  if branch.len > 0: line.add(" · " & branch)
+                  vp.printAboveDock("  " & line)
+            except CatchableError as e:
+              vp.printAboveDock("  " & styleRed(e.msg))
+        of "stop", "cancel":
+          if parts.len < 2:
+            vp.printAboveDock("  " & styleYellow("Usage: /agents stop <id>"))
+          else:
+            let reply = rt.subagentManager.manage("cancel_agent", %*{"id": parts[1]}, newAbortFlag())
+            vp.printAboveDock("  " & (if reply.isError: styleRed(collectText(reply.content))
+                                     else: styleGreen("✓ `" & parts[1] & "` cancelled.")))
+        of "report", "log":
+          if parts.len < 2:
+            vp.printAboveDock("  " & styleYellow("Usage: /agents report <id>"))
+          else:
+            let reply = rt.subagentManager.manage("get_agent", %*{"id": parts[1]}, newAbortFlag())
+            if reply.isError:
+              vp.printAboveDock("  " & styleRed(collectText(reply.content)))
+            else:
+              try:
+                let job = parseJson(collectText(reply.content))
+                let output = job{"output"}.getStr()
+                let error = job{"error"}.getStr()
+                if output.len > 0:
+                  for line in output.splitLines():
+                    vp.printAboveDock("  " & line)
+                if error.len > 0:
+                  vp.printAboveDock("  " & styleYellow(error))
+                if output.len == 0 and error.len == 0:
+                  vp.printAboveDock("  " & styleDim("No report yet."))
+              except CatchableError as e:
+                vp.printAboveDock("  " & styleRed(e.msg))
+        else:
+          vp.printAboveDock("  " & styleYellow("Usage: /agents [list|stop <id>|report <id>]"))
       of "/fork":
         var targetId = arg.strip()
         if targetId.len == 0:

@@ -1,11 +1,12 @@
 # Private child entry point. One request per process and no project startup hooks.
 
-import std/[json, jsonutils, monotimes, options, os, times]
+import std/[json, jsonutils, monotimes, options, os, strutils, times]
 when defined(windows):
   import std/winlean
 else:
   import std/posix
-import ./[agent, config, provider, session, subagents, tools, trust, types, utf8]
+import ./[agent, config, provider, sandbox, session, subagents, subagent_profiles,
+          tools, trust, types, utf8, jsonschema]
 
 proc watchParent() {.thread.} =
   # Read the pipe directly. A blocking stdio read can hold its stream lock
@@ -30,6 +31,24 @@ proc clip(text: string): string =
   if text.len <= SubagentMaxResultBytes: return text
   text[0 ..< utf8BoundaryBefore(text, SubagentMaxResultBytes)] & "\n[Subagent output truncated]"
 
+proc resultFrame(request: SubagentRequest, stopReason, output, error, schemaError: string,
+                 structured: JsonNode, turns: int, usage: Usage,
+                 sessionId, sessionPath: string): JsonNode =
+  %*{
+    "type": "result",
+    "protocol": SubagentProtocol,
+    "profile": request.profile,
+    "turns": turns,
+    "usage": toJson(usage),
+    "stopReason": stopReason,
+    "output": output,
+    "error": error,
+    "schemaError": schemaError,
+    "structured": structured,
+    "sessionId": sessionId,
+    "sessionPath": sessionPath
+  }
+
 proc runSubagentWorker*(): int =
   var line: string
   if not stdin.readLine(line): return 1
@@ -41,43 +60,142 @@ proc runSubagentWorker*(): int =
 
   let cwd = getCurrentDir()
   let policy = newSecurityPolicy(cwd, request.agentDir, request.security)
-  policy.workspaceReadsOnly = true
-  var enabled: seq[string]
-  for name in SubagentReadTools:
-    if name in request.tools: enabled.add(name)
-  let cfg = ConfigBundle(cwd: cwd, agentDir: request.agentDir, settings: NiSettings(
-    httpProxy: request.proxy, httpIdleTimeoutMs: request.httpTimeoutMs, retry: request.retry),
-    customSystemPrompt: "You are a read-only subagent. Complete the assigned project task within the current " &
-      "workspace. The grep tool searches for literal text. Return concise findings with file references " &
-      "and report any work you could not verify.")
+  policy.workspaceReadsOnly = request.readOnly
+  var sandboxMode = request.sandboxMode
+  if not request.network and sandboxMode == sandboxOff:
+    sandboxMode = if request.readOnly: sandboxReadOnly else: sandboxWorkspaceWrite
+  if request.readOnly and sandboxMode == sandboxOff and
+      ("bash" in request.tools or "powershell" in request.tools):
+    sandboxMode = sandboxReadOnly
+  var sandboxError = ""
+  if sandboxMode != sandboxOff:
+    try:
+      policy.configureSandbox(sandboxMode)
+    except CatchableError as e:
+      sandboxError = e.msg
+  defer: policy.closeSandbox()
+
+  var systemPrompt = "You are a sub-agent. Complete the assigned task within the current workspace. " &
+    "Return a concise report with file references and anything you could not verify."
+  if request.readOnly:
+    systemPrompt.add(" You are read-only: do not modify files or run commands that write.")
+  if request.profileBody.len > 0:
+    systemPrompt.add("\n\n" & request.profileBody)
+
+  let settings = NiSettings(
+    httpProxy: request.proxy,
+    httpIdleTimeoutMs: request.httpTimeoutMs,
+    retry: request.retry,
+    compaction: request.compaction,
+    loopDetection: request.loopDetection,
+    emptyReply: request.emptyReply,
+    securityMode: request.security
+  )
+  let cfg = ConfigBundle(cwd: cwd, agentDir: request.agentDir, settings: settings,
+    customSystemPrompt: systemPrompt)
   let registry = newProviderRegistry(cfg)
   registry.resolvedAccess = some(request.access)
-  let sm = newSessionManager(cwd, "", persist = false)
+
+  var sm: SessionManager
+  if request.sessionsRoot.len > 0:
+    sm = newSessionManager(cwd, request.sessionsRoot, persist = true,
+      parentSessionPath = request.parentSessionPath)
+  else:
+    sm = newSessionManager(cwd, "", persist = false)
   defer: sm.close()
+
+  sendFrame(%*{
+    "type": "ready",
+    "protocol": SubagentProtocol,
+    "profile": request.profile,
+    "sessionId": sm.id,
+    "sessionPath": sm.filePath
+  })
+
+  if sandboxError.len > 0:
+    sendFrame(resultFrame(request, "error", "", clip(sandboxError), "",
+      newJNull(), 0, sm.totalUsage, sm.id, sm.filePath))
+    return 1
+
+  if request.contextMessages != nil and request.contextMessages.kind == JArray:
+    for item in request.contextMessages.items:
+      let parsed = parseAgentMessage(item)
+      if parsed.isSome:
+        discard sm.appendMessage(parsed.get)
+
+  let enabled = request.tools
   var model = request.model
   model.maxTokens = clamp(model.maxTokens, 1, SubagentMaxOutputTokens)
   let rt = newAgentRuntime(cfg, registry, newToolRegistry(enabled), nil, @[], policy, sm,
-    model, request.thinking, maxTurnsPerRun = clamp(request.maxTurns, 1, SubagentMaxTurns))
+    model, request.thinking,
+    maxTurnsPerRun = clamp(request.maxTurns, 1, SubagentHardMaxTurns))
   let abort = newAbortFlag()
   let started = getMonoTime()
+  let timeoutSeconds = if request.timeoutSeconds > 0: request.timeoutSeconds else: SubagentRunSeconds
   var timedOut = false
   abort.onIdle = proc() =
-    if (getMonoTime() - started).inSeconds >= SubagentRunSeconds:
+    if (getMonoTime() - started).inSeconds >= timeoutSeconds:
       timedOut = true
       abort.aborted = true
   var turns = 0
   let reply = rt.runPrompt(request.task, abort = abort, literalPrompt = true,
     onEvent = proc(ev: AgentEvent) =
       case ev.kind
-      of aekTurnStart: turns = ev.turnIndex
+      of aekTurnStart:
+        turns = max(turns, ev.turnIndex)
       of aekAssistantEnd:
         sendFrame(%*{"type": "usage", "turns": turns, "usage": toJson(sm.totalUsage)})
       else: discard)
-  let detail = if timedOut: "Subagent exceeded its runtime limit"
+
+  var outputText = clip(collectText(reply.assistantBlocks))
+  var structured: JsonNode = newJNull()
+  var schemaError = ""
+  let schema = request.outputSchema
+  if schema != nil and schema.kind == JObject:
+    let extracted = extractJson(outputText)
+    if extracted.value.isNone:
+      schemaError = extracted.error
+    else:
+      let errors = validate(schema, extracted.value.get)
+      if errors.len == 0:
+        structured = extracted.value.get
+      else:
+        schemaError = errors.join("; ")
+    if schemaError.len > 0 and not timedOut and reply.stopReason == srStop:
+      let nudge = "Your previous report did not match the requested JSON schema: " & schemaError &
+        "\nReturn only a JSON value that matches the schema."
+      let oldTurns = rt.maxTurnsPerRun
+      rt.maxTurnsPerRun = 2
+      let retry = rt.runPrompt(nudge, abort = abort, literalPrompt = true)
+      rt.maxTurnsPerRun = oldTurns
+      let retryText = clip(collectText(retry.assistantBlocks))
+      if retryText.len > 0:
+        outputText = retryText
+      let retryExtracted = extractJson(outputText)
+      if retryExtracted.value.isSome:
+        let errors = validate(schema, retryExtracted.value.get)
+        if errors.len == 0:
+          structured = retryExtracted.value.get
+          schemaError = ""
+        else:
+          schemaError = errors.join("; ")
+      else:
+        schemaError = retryExtracted.error
+
+  let detail =
+    if timedOut: "Subagent exceeded its runtime limit"
+    elif schemaError.len > 0: schemaError
     elif reply.errorMessage.len > 0: clip(reply.errorMessage)
     elif reply.stopReason == srTurnLimit: "Subagent reached its turn limit"
     else: ""
-  sendFrame(%*{"type": "result", "turns": turns, "usage": toJson(sm.totalUsage),
-    "stopReason": (if timedOut: "timeout" else: $reply.stopReason),
-    "output": clip(collectText(reply.assistantBlocks)), "error": detail})
+  sendFrame(resultFrame(request,
+    stopReason = (if timedOut: "timeout" else: $reply.stopReason),
+    output = outputText,
+    error = detail,
+    schemaError = schemaError,
+    structured = structured,
+    turns = turns,
+    usage = sm.totalUsage,
+    sessionId = sm.id,
+    sessionPath = sm.filePath))
   0

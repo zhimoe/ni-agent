@@ -8,6 +8,7 @@ const ProtectedProjectEntries = [
   "mcp.json",
   "extensions",
   "skills",
+  "agents",
   "prompts",
   "themes",
   "SYSTEM.md",

@@ -73,6 +73,10 @@ jobs:
         if: runner.os != 'Windows'
         run: python3 tests/check_tui_rewind.py "$PWD/ni"
 
+      - name: Advanced subagent regression
+        if: runner.os != 'Windows'
+        run: python3 tests/check_subagent_advanced.py "$PWD/ni"
+
       - name: Native Windows console regression
         if: runner.os == 'Windows'
         shell: pwsh
