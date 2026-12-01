@@ -31,8 +31,8 @@ RPC reads stdin on a dedicated thread. The agent thread processes prompt control
 | `src/ni/acp.nim` | ACP v1/v2 stdio adapter with per-connection version negotiation. |
 | `src/ni/serve.nim` | Loopback HTTP API, SSE fan-out, and per-session worker threads. |
 | `src/ni/subagent_profiles.nim` | Discover and validate Markdown agent profiles; narrow parent tools and permissions. |
-| `src/ni/subagents.nim` | Supervisor for foreground/background workers, worktrees, reports, and the spawn/list/wait/cancel tools. |
-| `src/ni/subagent_worker.nim` | Private child entry point: profile tools, optional persisted session, sandbox, context fork, and structured report validation. |
+| `src/ni/subagents.nim` | Supervisor for foreground/background workers, follow-up tasks, nested workers, worktrees, reports, and the spawn/send/list/wait/cancel tools. |
+| `src/ni/subagent_worker.nim` | Private child entry point: profile tools, optional persisted session, sandbox, context fork, structured report validation, and follow-up frames. |
 | `src/ni/jsonschema.nim` | Validate structured sub-agent reports against a JSON Schema subset. |
 | `src/ni/worktree.nim` | Create, summarize, keep, and remove isolated Git worktrees. |
 | `src/ni/mcp.nim` | Connect to stdio and Streamable HTTP MCP servers and expose their tools and resources. |

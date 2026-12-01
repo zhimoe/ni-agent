@@ -88,6 +88,14 @@ jobs:
         if: runner.os != 'Windows'
         run: python3 tests/check_http.py "$PWD/ni"
 
+      - name: ACP v1/v2 regression (Windows)
+        if: runner.os == 'Windows'
+        run: python3 tests/check_acp.py .\ni.exe
+
+      - name: HTTP API and SSE regression (Windows)
+        if: runner.os == 'Windows'
+        run: python3 tests/check_http.py .\ni.exe
+
       - name: Native Windows console regression
         if: runner.os == 'Windows'
         shell: pwsh

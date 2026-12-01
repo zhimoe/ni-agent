@@ -116,6 +116,8 @@ type
     subagentProfiles*: seq[AgentProfile]
     subagentProfileDiagnostics*: seq[string]
     subagentManager*: SubagentManager
+    agentDepth*: int
+    maxAgentDepth*: int
 
 proc loadRuntimeConfig*(cwd, agentDir: string, projectTrusted: bool,
                         overrides: RuntimeConfigOverrides): ConfigBundle =
@@ -479,6 +481,7 @@ proc newAgentRuntime*(
   let discoveredProfiles = discoverSubagentProfiles(cfg.agentDir, cfg.cwd, cfg.projectTrusted)
   result.subagentProfiles = discoveredProfiles.profiles
   result.subagentProfileDiagnostics = discoveredProfiles.diagnostics
+  result.maxAgentDepth = SubagentMaxDepth
   result.restoreSessionState(keepModel, keepThinking)
 
 proc switchModel*(rt: AgentRuntime, newModel: ModelConfig) =
@@ -550,7 +553,11 @@ proc prepareSubagent(rt: AgentRuntime, profile: AgentProfile,
   result.timeoutSeconds = SubagentRunSeconds
   result.sessionsRoot = if rt.session.persist: rt.sessionsRoot else: ""
   result.parentSessionPath = rt.session.filePath
-  result.depth = 1
+  result.depth = rt.agentDepth + 1
+  result.maxDepth = if rt.maxAgentDepth > 0: rt.maxAgentDepth else: SubagentMaxDepth
+  result.allowSpawn = profile.spawn and result.depth < result.maxDepth
+  if result.allowSpawn:
+    result.profiles = rt.subagentProfiles
   result.profile = profile.name
   result.profileBody = profile.body
   result.outputSchema = if outputSchema.isNil: newJNull() else: outputSchema

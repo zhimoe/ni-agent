@@ -144,7 +144,7 @@ def stop_client(process):
 
 
 def main():
-    binary = sys.argv[1]
+    binary = str(Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory(prefix="ni-acp-") as tmp, \
             Server(("127.0.0.1", 0), Provider) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()

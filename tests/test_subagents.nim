@@ -42,6 +42,19 @@ suite "Sub-agent profiles":
     check profile.outputSchema.isSome
     check profile.outputSchema.get()["required"].kind == JArray
 
+  test "spawn is opt-in per profile":
+    check not findProfile(discoverSubagentProfiles("", getTempDir(), false).profiles,
+      "general").get().spawn
+    let root = getTempDir() / ("ni_profiles_spawn_" & $nowUnixMs())
+    let profileDir = root / "agent" / "agents"
+    createDir(profileDir)
+    defer: removeDir(root)
+    writeFile(profileDir / "orchestrator.md", profileMarkdown("Orchestrate.",
+      "spawn: true\n"))
+    let found = discoverSubagentProfiles(root / "agent", root / "ws", false)
+    check findProfile(found.profiles, "orchestrator").get().spawn
+    check not findProfile(found.profiles, "explore").get().spawn
+
   test "invalid profiles are reported instead of silently ignored":
     let root = getTempDir() / ("ni_profiles_bad_" & $nowUnixMs())
     let profileDir = root / "agent" / "agents"

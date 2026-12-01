@@ -1,6 +1,6 @@
-# Private child entry point. One request per process and no project startup hooks.
+# Private child entry point. One worker process can receive follow-up tasks.
 
-import std/[json, jsonutils, monotimes, options, os, strutils, times]
+import std/[json, jsonutils, monotimes, options, os, sets, strutils, tables, times]
 when defined(windows):
   import std/winlean
 else:
@@ -8,20 +8,32 @@ else:
 import ./[agent, config, provider, sandbox, session, subagents, subagent_profiles,
           tools, trust, types, utf8, jsonschema]
 
-proc watchParent() {.thread.} =
-  # Read the pipe directly. A blocking stdio read can hold its stream lock
-  # while the worker's main thread is flushing streams during process exit.
+var inputLines: Channel[string]
+
+proc feedInput() {.thread.} =
+  # Own stdin with raw reads so a follow-up line is never swallowed by a
+  # parent-death watcher. EOF means the parent exited; stop this worker too.
+  var buffer = ""
   var byte: char
-  when defined(windows):
-    let input = getStdHandle(STD_INPUT_HANDLE)
-    var count: int32
-    while readFile(input, addr byte, 1, addr count, nil) != 0 and count > 0: discard
-    discard terminateProcess(getCurrentProcess(), 130)
-  else:
-    while true:
-      let count = posix.read(STDIN_FILENO, addr byte, 1)
-      if count <= 0 and (count == 0 or osLastError() != OSErrorCode(EINTR)): break
-    exitnow(130)
+  while true:
+    var count: int
+    when defined(windows):
+      var readCount: int32
+      let ok = readFile(getStdHandle(STD_INPUT_HANDLE), addr byte, 1, addr readCount, nil)
+      count = if ok != 0: int(readCount) else: 0
+    else:
+      count = int(posix.read(STDIN_FILENO, addr byte, 1))
+      if count < 0 and osLastError() == OSErrorCode(EINTR):
+        continue
+    if count <= 0:
+      quit(130)
+    if byte == '\n':
+      if buffer.len > 0 and buffer[^1] == '\r':
+        buffer.setLen(buffer.len - 1)
+      inputLines.send(buffer)
+      buffer.setLen(0)
+    else:
+      buffer.add(byte)
 
 proc sendFrame(frame: JsonNode) =
   stdout.writeLine(encodeJsonUtf8(frame))
@@ -50,13 +62,14 @@ proc resultFrame(request: SubagentRequest, stopReason, output, error, schemaErro
   }
 
 proc runSubagentWorker*(): int =
-  var line: string
-  if not stdin.readLine(line): return 1
-  let request = jsonTo(parseJson(line), SubagentRequest)
+  inputLines.open()
+  var inputThread: Thread[void]
+  createThread(inputThread, feedInput)
+  let firstLine = inputLines.recv()
+  if firstLine.strip().len == 0: return 1
+  let request = jsonTo(parseJson(firstLine), SubagentRequest)
   if request.task.len == 0 or request.task.len > SubagentMaxTaskBytes or request.agentDir.len == 0:
     return 1
-  var parentWatcher: Thread[void]
-  createThread(parentWatcher, watchParent)
 
   let cwd = getCurrentDir()
   let policy = newSecurityPolicy(cwd, request.agentDir, request.security)
@@ -126,76 +139,114 @@ proc runSubagentWorker*(): int =
   let enabled = request.tools
   var model = request.model
   model.maxTokens = clamp(model.maxTokens, 1, SubagentMaxOutputTokens)
-  let rt = newAgentRuntime(cfg, registry, newToolRegistry(enabled), nil, @[], policy, sm,
+  let toolReg = newToolRegistry(enabled)
+  let canSpawn = request.allowSpawn
+  if canSpawn:
+    for extra in subagentTools(request.profiles):
+      toolReg.tools[extra.name] = extra
+      toolReg.activeNames.incl(extra.name)
+  let rt = newAgentRuntime(cfg, registry, toolReg, nil, @[], policy, sm,
     model, request.thinking,
     maxTurnsPerRun = clamp(request.maxTurns, 1, SubagentHardMaxTurns))
-  let abort = newAbortFlag()
-  let started = getMonoTime()
-  let timeoutSeconds = if request.timeoutSeconds > 0: request.timeoutSeconds else: SubagentRunSeconds
-  var timedOut = false
-  abort.onIdle = proc() =
-    if (getMonoTime() - started).inSeconds >= timeoutSeconds:
-      timedOut = true
-      abort.aborted = true
-  var turns = 0
-  let reply = rt.runPrompt(request.task, abort = abort, literalPrompt = true,
-    onEvent = proc(ev: AgentEvent) =
-      case ev.kind
-      of aekTurnStart:
-        turns = max(turns, ev.turnIndex)
-      of aekAssistantEnd:
-        sendFrame(%*{"type": "usage", "turns": turns, "usage": toJson(sm.totalUsage)})
-      else: discard)
+  rt.agentDepth = request.depth
+  rt.maxAgentDepth = if request.maxDepth > 0: request.maxDepth else: SubagentMaxDepth
+  if request.sessionsRoot.len > 0:
+    rt.sessionsRoot = request.sessionsRoot
+  rt.subagentsEnabled = canSpawn
+  if request.profiles.len > 0:
+    rt.subagentProfiles = request.profiles
+  defer:
+    if not rt.subagentManager.isNil:
+      rt.subagentManager.close()
 
-  var outputText = clip(collectText(reply.assistantBlocks))
-  var structured: JsonNode = newJNull()
-  var schemaError = ""
-  let schema = request.outputSchema
-  if schema != nil and schema.kind == JObject:
-    let extracted = extractJson(outputText)
-    if extracted.value.isNone:
-      schemaError = extracted.error
-    else:
-      let errors = validate(schema, extracted.value.get)
-      if errors.len == 0:
-        structured = extracted.value.get
+  var firstRun = true
+  var schema = request.outputSchema
+  while true:
+    var task = request.task
+    if not firstRun:
+      let nextLine = inputLines.recv()
+      if nextLine.strip().len == 0: continue
+      let frame = try: parseJson(nextLine)
+        except CatchableError: break
+      if frame.kind != JObject or frame{"type"}.getStr() != "followup": break
+      task = frame{"task"}.getStr()
+      if task.len == 0 or task.len > SubagentMaxTaskBytes: break
+      if frame.hasKey("output_schema"):
+        let incoming = frame{"output_schema"}
+        if incoming != nil and incoming.kind == JObject:
+          schema = incoming
+    firstRun = false
+
+    let abort = newAbortFlag()
+    let started = getMonoTime()
+    let timeoutSeconds = if request.timeoutSeconds > 0: request.timeoutSeconds else: SubagentRunSeconds
+    var timedOut = false
+    abort.onIdle = proc() =
+      if (getMonoTime() - started).inSeconds >= timeoutSeconds:
+        timedOut = true
+        abort.aborted = true
+    var turns = 0
+    let reply = rt.runPrompt(task, abort = abort, literalPrompt = true,
+      onEvent = proc(ev: AgentEvent) =
+        case ev.kind
+        of aekTurnStart:
+          turns = max(turns, ev.turnIndex)
+        of aekAssistantEnd:
+          sendFrame(%*{"type": "usage", "turns": turns, "usage": toJson(sm.totalUsage)})
+        else: discard)
+
+    var outputText = clip(collectText(reply.assistantBlocks))
+    var structured: JsonNode = newJNull()
+    var schemaError = ""
+    if schema != nil and schema.kind == JObject:
+      let extracted = extractJson(outputText)
+      if extracted.value.isNone:
+        schemaError = extracted.error
       else:
-        schemaError = errors.join("; ")
-    if schemaError.len > 0 and not timedOut and reply.stopReason == srStop:
-      let nudge = "Your previous report did not match the requested JSON schema: " & schemaError &
-        "\nReturn only a JSON value that matches the schema."
-      let oldTurns = rt.maxTurnsPerRun
-      rt.maxTurnsPerRun = 2
-      let retry = rt.runPrompt(nudge, abort = abort, literalPrompt = true)
-      rt.maxTurnsPerRun = oldTurns
-      let retryText = clip(collectText(retry.assistantBlocks))
-      if retryText.len > 0:
-        outputText = retryText
-      let retryExtracted = extractJson(outputText)
-      if retryExtracted.value.isSome:
-        let errors = validate(schema, retryExtracted.value.get)
+        let errors = validate(schema, extracted.value.get)
         if errors.len == 0:
-          structured = retryExtracted.value.get
-          schemaError = ""
+          structured = extracted.value.get
         else:
           schemaError = errors.join("; ")
-      else:
-        schemaError = retryExtracted.error
+      if schemaError.len > 0 and not timedOut and reply.stopReason == srStop:
+        let nudge = "Your previous report did not match the requested JSON schema: " & schemaError &
+          "\nReturn only a JSON value that matches the schema."
+        let oldTurns = rt.maxTurnsPerRun
+        rt.maxTurnsPerRun = 2
+        let retry = rt.runPrompt(nudge, abort = abort, literalPrompt = true)
+        rt.maxTurnsPerRun = oldTurns
+        let retryText = clip(collectText(retry.assistantBlocks))
+        if retryText.len > 0:
+          outputText = retryText
+        let retryExtracted = extractJson(outputText)
+        if retryExtracted.value.isSome:
+          let errors = validate(schema, retryExtracted.value.get)
+          if errors.len == 0:
+            structured = retryExtracted.value.get
+            schemaError = ""
+          else:
+            schemaError = errors.join("; ")
+        else:
+          schemaError = retryExtracted.error
 
-  let detail =
-    if timedOut: "Subagent exceeded its runtime limit"
-    elif schemaError.len > 0: schemaError
-    elif reply.errorMessage.len > 0: clip(reply.errorMessage)
-    elif reply.stopReason == srTurnLimit: "Subagent reached its turn limit"
-    else: ""
-  sendFrame(resultFrame(request,
-    stopReason = (if timedOut: "timeout" else: $reply.stopReason),
-    output = outputText,
-    error = detail,
-    schemaError = schemaError,
-    structured = structured,
-    turns = turns,
-    usage = sm.totalUsage,
-    sessionId = sm.id,
-    sessionPath = sm.filePath))
+    let detail =
+      if timedOut: "Subagent exceeded its runtime limit"
+      elif schemaError.len > 0: schemaError
+      elif reply.errorMessage.len > 0: clip(reply.errorMessage)
+      elif reply.stopReason == srTurnLimit: "Subagent reached its turn limit"
+      else: ""
+    sendFrame(resultFrame(request,
+      stopReason = (if timedOut: "timeout" else: $reply.stopReason),
+      output = outputText,
+      error = detail,
+      schemaError = schemaError,
+      structured = structured,
+      turns = turns,
+      usage = sm.totalUsage,
+      sessionId = sm.id,
+      sessionPath = sm.filePath))
+    if request.protocol < 3:
+      # An older parent expects the worker to exit after its single result.
+      break
+  # Keep stdout/stderr pipes open until the parent closes them or exits.
   0

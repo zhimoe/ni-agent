@@ -1994,6 +1994,15 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
                   vp.printAboveDock("  " & line)
             except CatchableError as e:
               vp.printAboveDock("  " & styleRed(e.msg))
+        of "send":
+          if parts.len < 3:
+            vp.printAboveDock("  " & styleYellow("Usage: /agents send <id> <task>"))
+          else:
+            let reply = rt.subagentManager.sendFollowup(parts[1], parts[2 .. ^1].join(" "))
+            if reply.isError:
+              vp.printAboveDock("  " & styleRed(collectText(reply.content)))
+            else:
+              vp.printAboveDock("  " & styleGreen("✓ Follow-up queued for `" & parts[1] & "`."))
         of "stop", "cancel":
           if parts.len < 2:
             vp.printAboveDock("  " & styleYellow("Usage: /agents stop <id>"))
@@ -2023,7 +2032,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
               except CatchableError as e:
                 vp.printAboveDock("  " & styleRed(e.msg))
         else:
-          vp.printAboveDock("  " & styleYellow("Usage: /agents [list|stop <id>|report <id>]"))
+          vp.printAboveDock("  " & styleYellow("Usage: /agents [list|send <id> <task>|stop <id>|report <id>]"))
       of "/fork":
         var targetId = arg.strip()
         if targetId.len == 0:

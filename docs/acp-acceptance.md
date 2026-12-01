@@ -92,6 +92,14 @@ CodeCompanion.nvim also supports ACP adapters; use Ni's absolute binary path and
 `--acp` as the argument. Re-run this section on a machine with Neovim and the
 chosen plugin before claiming Neovim support.
 
+## Windows
+
+The Windows CI job runs `tests/check_acp.py` and `tests/check_http.py` against
+`ni.exe`. They cover ACP stdio framing, permission requests, HTTP loopback,
+SSE, and dialog delivery with a local mock provider. Run them on a native
+Windows machine with the commands in [Windows 使用与打包](windows.md) and record
+the terminal and result here before claiming a full Windows acceptance.
+
 ## Follow-ups
 
 - Pin the negotiated ACP version used by Zed and record it here. Zed 1.30.2

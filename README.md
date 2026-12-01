@@ -113,14 +113,14 @@ The process sandbox uses Seatbelt on macOS and bubblewrap on Linux. Requests for
 
 ### Subagents
 
-Start Ni with `./ni --subagents` and ask it to investigate or implement independent parts of the workspace in parallel. `spawn_agent` starts a worker, `list_agents` shows status, `wait_agent` returns results and usage, and `cancel_agent` stops a worker. In the TUI, `/agents` lists workers and `/agents stop <id>` or `/agents report <id>` manages them.
+Start Ni with `./ni --subagents` and ask it to investigate or implement independent parts of the workspace in parallel. `spawn_agent` starts a worker, `send_agent` adds a follow-up task to a live worker, `list_agents` shows status, `wait_agent` returns results and usage, and `cancel_agent` stops a worker. In the TUI, `/agents` lists workers and `/agents send <id> <task>`, `/agents stop <id>`, or `/agents report <id>` manages them.
 
 Workers use an agent profile. Two are built in:
 
 - `general` inherits the parent's active built-in tools, model, and permission ceiling.
 - `explore` is read-only and uses `read`, `grep`, `find`, and `ls`.
 
-Profiles can use the built-in tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`); MCP and control tools are not passed to workers yet. Workers cannot start their own sub-agents in this version.
+Profiles can select the built-in tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`); MCP tools are not passed to workers yet. A profile with `spawn: true` also receives the subagent control tools and can start nested workers, up to a total depth of two (the top-level worker plus one nested level). Nested workers receive the same narrowed tools and permissions. `send_agent` queues a follow-up behind a running task or reuses a completed worker and its session; workers stay alive until the parent session closes.
 
 Add your own profiles as Markdown files in `~/.pi/agent/agents/*.md` or, after project trust, `.pi/agents/*.md`:
 
@@ -138,9 +138,11 @@ output_schema: ./schemas/review.json
 You review; you never edit. Quote the lines you rely on.
 ```
 
-`spawn_agent` accepts `agent`, `description`, `background`, `context` (`fresh` or `fork`), `isolation` (`none` or `worktree`), and `output_schema`. Background workers return immediately; their reports are appended to the parent conversation before the next prompt and also appear in `/agents`. A `worktree` worker runs in a separate Git worktree on branch `ni/<session>/<agent>`; a changed worktree is kept for review, and an unchanged one is removed. `context: fork` starts the child from a copy of the parent's current conversation.
+Other profile fields include `spawn: true` for nested workers, `context: fork`, `isolation: worktree`, `background: true`, `network: false`, and an `output_schema` path.
 
-Sub-agent permissions only narrow: the effective mode is the stricter of the parent and profile, tools are the intersection of the parent's active tools and the profile list, and a strict ceiling is treated as read-only because workers have no interactive approval prompt. Ni keeps four workers active and accepts twelve tasks per parent run; a worker runs for up to two minutes and is capped by `max_turns`, `--max-turns`, and the hard limit. Child sessions are persisted and linked to the parent when the parent session is persisted. An explicit `--tools` list must include the subagent tools you want; `--no-tools` disables them.
+`spawn_agent` accepts `agent`, `description`, `background`, `context` (`fresh` or `fork`), `isolation` (`none` or `worktree`), and `output_schema`. Background workers return immediately; their reports are appended to the parent conversation before the next prompt and also appear in `/agents`. A `worktree` worker runs in a separate Git worktree on branch `ni/<session>/<agent>`; a changed worktree is kept for review, and an unchanged one is removed. `context: fork` starts the child from a copy of the parent's current conversation. `send_agent` takes `to` and `task`; the worker keeps its session, workspace, and profile for the follow-up.
+
+Sub-agent permissions only narrow: the effective mode is the stricter of the parent and profile, tools are the intersection of the parent's active tools and the profile list, and a strict ceiling is treated as read-only because workers have no interactive approval prompt. Ni keeps four workers active and accepts twelve tasks per parent run; each worker accepts up to eight follow-ups, runs for up to two minutes per task, and is capped by `max_turns`, `--max-turns`, and the hard limit. Child sessions are persisted and linked to the parent when the parent session is persisted. An explicit `--tools` list must include the subagent tools you want, including `send_agent`; `--no-tools` disables them.
 
 ### MCP authentication and management
 

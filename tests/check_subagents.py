@@ -70,9 +70,20 @@ class Provider(http.server.BaseHTTPRequestHandler):
         results = [m["content"] for m in messages if m["role"] == "tool"]
         assert "outside-secret" not in json.dumps(messages) and "dotenv-secret" not in json.dumps(messages)
         if prompt.startswith("worker "):
-            assert len(users) == 1 and tools == {"read", "grep"}
+            assert tools == {"read", "grep"} or tools == {"read", "grep", "spawn_agent",
+                                                           "list_agents", "wait_agent", "cancel_agent"}
             assert request["max_tokens"] == 4096
             task = prompt.split()[1]
+            if task.startswith("follow"):
+                outputs = {"follow": "followup first", "follow2": "followup second",
+                           "follow3": "followup third"}
+                self.send_stream({"content": outputs[task]}, "stop")
+                return
+            if task == "nested-child":
+                assert tools == {"read", "grep"}
+                self.send_stream({"content": "nested child done"}, "stop")
+                return
+            assert tools == {"read", "grep"}
             if task in self.server.connected:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -113,12 +124,58 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 self.send_stream({"tool_calls": [call("read", {"path": "note.txt"})]}, "tool_calls")
             return
 
+        if prompt == "nested-root":
+            assert tools == {"read", "grep", "spawn_agent", "send_agent",
+                             "list_agents", "wait_agent", "cancel_agent"}, tools
+            if not results:
+                calls = [spawn("worker nested-child")]
+            elif len(results) == 1:
+                calls = [wait_for("agent-1")]
+            else:
+                job = json.loads(results[-1])["agents"][0]
+                assert job["status"] == "completed" and job["output"] == "nested child done", job
+                self.send_stream({"content": "nested root done"}, "stop")
+                return
+            self.send_stream({"tool_calls": calls}, "tool_calls")
+            return
+
         if prompt == "disabled":
             assert tools == {"read"} or not tools
             self.send_stream({"content": "disabled verified"}, "stop")
             return
-        assert tools == {"read", "grep", "spawn_agent", "list_agents", "wait_agent", "cancel_agent"}
-        if prompt == "parallel":
+        assert tools == {"read", "grep", "spawn_agent", "send_agent", "list_agents",
+                         "wait_agent", "cancel_agent"}
+        if prompt == "followup":
+            if not results:
+                calls = [spawn("worker follow")]
+            elif len(results) == 1:
+                job = json.loads(results[-1])
+                assert job["id"] == "agent-1" and job["status"] == "running"
+                calls = [call("send_agent", {"to": "agent-1", "task": "worker follow2"}, 1)]
+            elif len(results) == 2:
+                calls = [wait_for("agent-1")]
+            elif len(results) == 3:
+                job = json.loads(results[-1])["agents"][0]
+                assert job["status"] == "completed" and job["output"] == "followup second", job
+                calls = [call("send_agent", {"to": "agent-1", "task": "worker follow3"}, 3)]
+            elif len(results) == 4:
+                calls = [wait_for("agent-1")]
+            else:
+                job = json.loads(results[-1])["agents"][0]
+                assert job["status"] == "completed" and job["output"] == "followup third", job
+                self.send_stream({"content": "followup verified"}, "stop")
+                return
+        elif prompt == "nested":
+            if not results:
+                calls = [spawn("nested-root", agent="orchestrator")]
+            elif len(results) == 1:
+                calls = [wait_for("agent-1")]
+            else:
+                job = json.loads(results[-1])["agents"][0]
+                assert job["status"] == "completed" and job["output"] == "nested root done", job
+                self.send_stream({"content": "nested verified"}, "stop")
+                return
+        elif prompt == "parallel":
             if not results:
                 calls = [spawn("worker read @../outside.txt @.env"), spawn("worker other", 1)]
             elif len(results) == 2:
@@ -173,6 +230,15 @@ with tempfile.TemporaryDirectory(prefix="ni-subagents-") as tmp, Server(("127.0.
     (root / "outside.txt").write_text("outside-secret\n")
     agent = root / "agent"
     agent.mkdir()
+    (agent / "agents").mkdir()
+    (agent / "agents" / "orchestrator.md").write_text(
+        "---\n"
+        "description: Nested orchestrator for integration tests\n"
+        "tools: [read, grep]\n"
+        "spawn: true\n"
+        "---\n"
+        "Delegate self-contained research to explore workers.\n",
+        encoding="utf-8")
     (agent / "models.json").write_text(json.dumps({"providers": {"local-test": {
         "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
         "api": "openai-completions", "headers": {"X-Ni-Fixture": "inherited-header"},
@@ -182,9 +248,10 @@ with tempfile.TemporaryDirectory(prefix="ni-subagents-") as tmp, Server(("127.0.
                     "thinkingLevelMap": {"off": "none"}}],
     }}}))
     env = {key: value for key, value in os.environ.items() if key.upper() not in {"HTTPS_PROXY", "HTTP_PROXY"}}
-    command = [sys.argv[1], "--no-mcp", "--no-session", "--agent-dir", str(agent),
+    command = [str(Path(sys.argv[1]).resolve()), "--no-mcp", "--no-session", "--agent-dir", str(agent),
                "--model", "local-test/worker-test", "--api-key", "test-subagent-api-key"]
-    active = command + ["--subagents", "--tools", "read,grep,spawn_agent,list_agents,wait_agent,cancel_agent"]
+    active = command + ["--subagents", "--tools",
+                        "read,grep,spawn_agent,send_agent,list_agents,wait_agent,cancel_agent"]
 
     def run(args, prompt):
         result = subprocess.run(args + ["--mode", "json", prompt], cwd=workspace, env=env,
@@ -197,6 +264,8 @@ with tempfile.TemporaryDirectory(prefix="ni-subagents-") as tmp, Server(("127.0.
     assert "disabled verified" in run(command + ["--subagents", "--tools", "read"], "disabled")
     assert "disabled verified" in run(active + ["--no-tools"], "disabled")
     assert "parallel verified" in run(active, "parallel")
+    assert "followup verified" in run(active, "followup")
+    assert "nested verified" in run(active, "nested")
     assert "limit verified" in run(active + ["--max-turns", "3"], "limit")
     for name in ("cancel", "exit"):
         assert f"{name} verified" in run(active, name)

@@ -9,8 +9,8 @@ import http.server
 import json
 import os
 from pathlib import Path
+import queue
 import re
-import select
 import subprocess
 import sys
 import tempfile
@@ -172,7 +172,7 @@ def wait_for_event(events, kind, start=0, timeout=10):
 
 
 def main():
-    binary = sys.argv[1]
+    binary = str(Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory(prefix="ni-http-") as tmp, \
             Server(("127.0.0.1", 0), Provider) as provider:
         threading.Thread(target=provider.serve_forever, daemon=True).start()
@@ -196,12 +196,19 @@ def main():
             text=True, encoding="utf-8")
         try:
             port = None
+            stderr_lines = queue.Queue()
+
+            def read_stderr():
+                for line in process.stderr:
+                    stderr_lines.put(line)
+
+            threading.Thread(target=read_stderr, daemon=True).start()
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and port is None:
-                ready, _, _ = select.select([process.stderr], [], [], 0.5)
-                if not ready:
+                try:
+                    line = stderr_lines.get(timeout=0.5)
+                except queue.Empty:
                     continue
-                line = process.stderr.readline()
                 match = re.search(r"127\.0\.0\.1:(\d+)", line)
                 if match:
                     port = int(match.group(1))

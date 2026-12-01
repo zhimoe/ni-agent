@@ -44,6 +44,15 @@ python tests/check_windows_console.py dist/windows/x64/ni.exe
 
 实际输入法的候选窗口和选字仍需分别在传统 CMD 和 Windows Terminal 中验证。自动测试通过 Windows 控制台 API 注入已转换的 Unicode 字符。全屏时可用鼠标滚轮、Page Up、Page Down 和 End 浏览历史。拖选可见的历史或输入框文字，松开鼠标即可复制。Windows 上 `--sandbox read-only` 和 `--sandbox workspace-write` 会明确报错，因为暂未提供受限子进程后端。
 
+ACP 和 HTTP 回归使用本地模拟模型，覆盖 ACP 管道、HTTP loopback、SSE 和权限对话框：
+
+```powershell
+python tests/check_acp.py dist/windows/x64/ni.exe
+python tests/check_http.py dist/windows/x64/ni.exe
+```
+
+CI 在 Windows runner 上运行同样的两个脚本。首次在原生 Windows 实机执行后，把结果和终端版本记录到 [ACP 验收](acp-acceptance.md)。
+
 ## 在 macOS 或 Linux 重新打包
 
 准备 Nim、Zig 和 Python 3.11 或更新版本。从 Ni 源码根目录运行。
