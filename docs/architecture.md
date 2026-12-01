@@ -24,6 +24,12 @@ RPC reads stdin on a dedicated thread. The agent thread processes prompt control
 | `src/ni/rewind.nim` | Compute LCA undo/redo plans and restore/delete tracked files before moving the session branch. |
 | `src/ni/checkpoint.nim` | Export and import session + snapshot bundles, redacting known secret patterns. |
 | `src/ni/sha256.nim` | Pure Nim SHA-256 for content addressing. |
+| `src/ni/event_json.nim` | Pi-compatible JSON event encoder with an injectable sink. |
+| `src/ni/state_json.nim` | Transport-neutral model, state, context-usage, and prompt JSON. |
+| `src/ni/runtime_factory.nim` | Build a runtime without the TUI for the SDK, ACP, and HTTP. |
+| `src/ni/sdk.nim` | Stable embedding facade (`NiAgent`, options, events). |
+| `src/ni/acp.nim` | ACP v1/v2 stdio adapter with per-connection version negotiation. |
+| `src/ni/serve.nim` | Loopback HTTP API, SSE fan-out, and per-session worker threads. |
 | `src/ni/subagent_profiles.nim` | Discover and validate Markdown agent profiles; narrow parent tools and permissions. |
 | `src/ni/subagents.nim` | Supervisor for foreground/background workers, worktrees, reports, and the spawn/list/wait/cancel tools. |
 | `src/ni/subagent_worker.nim` | Private child entry point: profile tools, optional persisted session, sandbox, context fork, and structured report validation. |

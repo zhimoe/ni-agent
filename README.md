@@ -86,6 +86,23 @@ ni checkpoint import <dir>              # resume on another machine/workspace
 
 Inside the TUI, `/rewind [entry-id]` opens the same flow and asks for confirmation. Files changed by you after Ni wrote them are skipped and reported; `--force` overrides that. Snapshots live beside the JSONL in `<session>.jsonl.files/`, so the Pi session format stays unchanged. RPC clients can use `rewind` and `get_rewind_plan`.
 
+### Editors and HTTP
+
+`ni --acp` speaks ACP over stdio for editors such as Zed and Neovim. One connection negotiates ACP v1 or v2 during `initialize`; the two wire adapters share the same session, permission, and tool engine. ACP clients receive streaming message and tool updates and answer permission requests through `session/request_permission`.
+
+`ni serve` starts a local HTTP API with server-sent events. It binds `127.0.0.1` by default, prints a random bearer token, and requires it on every `/v1` route except `/v1/health`.
+
+```sh
+ni serve --port 4096
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:4096/v1/sessions \
+  -d '{"cwd":"/path/to/project"}'
+curl -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:4096/v1/sessions/<id>/prompt -d '{"text":"Fix the test"}'
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:4096/v1/sessions/<id>/events
+```
+
+Sessions run on their own worker threads, so one slow turn does not block another. A second prompt on the same session returns `409`; `POST /v1/sessions/<id>/cancel` stops it. The API also exposes `/messages`, `/close`, `/rewind`, `/v1/models`, and `/v1/admin/shutdown`. `--host` enables access from other devices; use it only on a private network. There is no web UI yet, and the API is plain HTTP.
+
 ### Tool permissions and process sandbox
 
 Use `--tools read,grep,find,ls` to limit which tools the model can execute or `--no-tools` to disable all model tools. `--sandbox read-only` prohibits project file edits and `--sandbox workspace-write` allows edits inside the workspace. Both modes constrain built-in file tools to the workspace and isolate Shell and stdio MCP processes. Sandboxed subprocesses can write to private scratch space, read system files subject to the platform policy, and cannot make IP connections through the host network. Configured HTTP MCP servers and model providers still connect through Ni.

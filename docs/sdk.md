@@ -67,7 +67,7 @@ let result = agent.rewind(entryId, files = true, force = false)
 
 ## Relationship to ACP and HTTP
 
-ACP and HTTP adapters will use the same runtime factory and session service underneath. They are separate transports; the SDK is the in-process facade. Do not import adapter modules from an embedded program.
+`ni --acp` and `ni serve` use the same runtime factory underneath. They are separate transports; the SDK is the in-process facade. Do not import adapter modules from an embedded program.
 
 ## Versioning
 

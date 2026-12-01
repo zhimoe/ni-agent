@@ -1,0 +1,250 @@
+"""Exercise ACP v1 and v2 over stdio against a local mock provider.
+
+Usage:
+    python3 tests/check_acp.py ./ni
+"""
+
+import http.server
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+
+
+class Server(http.server.ThreadingHTTPServer):
+    def __init__(self, address, handler):
+        super().__init__(address, handler)
+        self.errors = []
+
+
+class Provider(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def send_stream(self, delta, reason, usage=None):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        payload = {"choices": [{"delta": delta, "finish_reason": reason}]}
+        if usage:
+            payload["usage"] = usage
+        self.wfile.write(("data: " + json.dumps(payload) + "\n\ndata: [DONE]\n\n").encode())
+        self.wfile.flush()
+
+    def do_POST(self):
+        try:
+            self.handle_request()
+        except Exception as error:
+            self.server.errors.append(repr(error))
+            raise
+
+    def handle_request(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        messages = request["messages"]
+        users = [m["content"] for m in messages if m["role"] == "user"]
+        results = [m["content"] for m in messages if m["role"] == "tool"]
+        prompt = users[-1] if users else ""
+        if prompt == "hello":
+            self.send_stream({"content": "acp hello"}, "stop")
+            return
+        if prompt == "permission":
+            if not results:
+                call = {"index": 0, "id": "call_1", "type": "function",
+                        "function": {"name": "write",
+                                     "arguments": json.dumps({"path": "../outside.txt",
+                                                              "content": "allowed\n"})}}
+                self.send_stream({"tool_calls": [call]}, "tool_calls")
+            else:
+                self.send_stream({"content": "permission ok"}, "stop")
+            return
+        self.send_stream({"content": "unknown"}, "stop")
+
+
+class Client:
+    """Buffered line reader; select on a buffered stdout stream can stall."""
+
+    def __init__(self, process):
+        self.process = process
+        self.frames = queue.Queue()
+        self.thread = threading.Thread(target=self._read, daemon=True)
+        self.thread.start()
+
+    def _read(self):
+        while True:
+            line = self.process.stdout.readline()
+            if not line:
+                break
+            try:
+                self.frames.put(json.loads(line))
+            except json.JSONDecodeError:
+                self.frames.put({"type": "invalid", "raw": line})
+
+    def send(self, payload):
+        self.process.stdin.write(json.dumps(payload) + "\n")
+        self.process.stdin.flush()
+
+    def read_frame(self, timeout=15):
+        try:
+            return self.frames.get(timeout=timeout)
+        except queue.Empty:
+            self.process.kill()
+            stderr = self.process.stderr.read()
+            raise AssertionError(f"Timed out waiting for ACP frame; stderr={stderr!r}")
+
+
+def wait_response(client, request_id, allow_permission=True):
+    notifications = []
+    while True:
+        frame = client.read_frame()
+        if frame.get("method") == "session/request_permission" and allow_permission:
+            client.send({"jsonrpc": "2.0", "id": frame["id"],
+                         "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}})
+            continue
+        if frame.get("id") == request_id and ("result" in frame or "error" in frame):
+            return frame, notifications
+        notifications.append(frame)
+
+
+def wait_for_update(client, session_update, allow_permission=True):
+    while True:
+        frame = client.read_frame()
+        if frame.get("method") == "session/request_permission" and allow_permission:
+            client.send({"jsonrpc": "2.0", "id": frame["id"],
+                         "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}})
+            continue
+        update = frame.get("params", {}).get("update", {})
+        if update.get("sessionUpdate") == session_update:
+            return update
+
+
+def start_client(binary, agent, workspace):
+    env = {key: value for key, value in os.environ.items()
+           if key.upper() not in {"HTTPS_PROXY", "HTTP_PROXY"}}
+    process = subprocess.Popen(
+        [binary, "--acp", "--agent-dir", str(agent), "--model", "local-test/acp",
+         "--api-key", "test-key", "--no-mcp"],
+        cwd=workspace, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, encoding="utf-8")
+    return process, Client(process)
+
+
+def stop_client(process):
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+
+
+def main():
+    binary = sys.argv[1]
+    with tempfile.TemporaryDirectory(prefix="ni-acp-") as tmp, \
+            Server(("127.0.0.1", 0), Provider) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        root = Path(tmp)
+        workspace = root / "workspace"
+        workspace.mkdir()
+        agent = root / "agent"
+        agent.mkdir()
+        (agent / "models.json").write_text(json.dumps({"providers": {"local-test": {
+            "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
+            "api": "openai-completions",
+            "models": [{"id": "acp", "maxTokens": 4096}],
+        }}}), encoding="utf-8")
+
+        # ACP v1
+        process, client = start_client(binary, agent, workspace)
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                         "params": {"protocolVersion": 1}})
+            response, _ = wait_response(client, 1)
+            assert response["result"]["protocolVersion"] == 1, response
+            client.send({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+                         "params": {"cwd": str(workspace), "mcpServers": []}})
+            response, _ = wait_response(client, 2)
+            session_id = response["result"]["sessionId"]
+            client.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                         "params": {"sessionId": session_id,
+                                    "prompt": [{"type": "text", "text": "hello"}]}})
+            response, notifications = wait_response(client, 3)
+            assert response["result"]["stopReason"] == "end_turn", response
+            assert any(frame.get("params", {}).get("update", {}).get("sessionUpdate") ==
+                       "agent_message_chunk" for frame in notifications), notifications
+
+            client.send({"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                         "params": {"sessionId": session_id,
+                                    "prompt": [{"type": "text", "text": "permission"}]}})
+            response, _ = wait_response(client, 4)
+            assert response["result"]["stopReason"] == "end_turn", response
+            assert (root / "outside.txt").read_text() == "allowed\n"
+
+            client.send({"jsonrpc": "2.0", "id": 5, "method": "session/load",
+                         "params": {"sessionId": session_id, "cwd": str(workspace)}})
+            response, _ = wait_response(client, 5)
+            assert "result" in response, response
+
+            client.send({"jsonrpc": "2.0", "id": 6, "method": "nope", "params": {}})
+            response, _ = wait_response(client, 6)
+            assert response["error"]["code"] == -32601, response
+        finally:
+            stop_client(process)
+
+        # ACP v2
+        process, client = start_client(binary, agent, workspace)
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                         "params": {"protocolVersion": 2,
+                                    "info": {"name": "test", "version": "1.0"}}})
+            response, _ = wait_response(client, 1)
+            assert response["result"]["protocolVersion"] == 2, response
+            client.send({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+                         "params": {"cwd": str(workspace), "mcpServers": []}})
+            response, _ = wait_response(client, 2)
+            session_id = response["result"]["sessionId"]
+            client.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                         "params": {"sessionId": session_id,
+                                    "prompt": [{"type": "text", "text": "hello"}]}})
+            response, _ = wait_response(client, 3)
+            assert response["result"]["messageId"], response
+            update = wait_for_update(client, "state_update")
+            assert update["state"] in ["running", "idle"], update
+            while update.get("state") != "idle":
+                update = wait_for_update(client, "state_update")
+            assert update.get("stopReason") == "end_turn", update
+
+            client.send({"jsonrpc": "2.0", "id": 4, "method": "session/resume",
+                         "params": {"sessionId": session_id, "cwd": str(workspace)}})
+            response, _ = wait_response(client, 4)
+            assert "result" in response, response
+
+            client.send({"jsonrpc": "2.0", "id": 5, "method": "session/close",
+                         "params": {"sessionId": session_id}})
+            response, _ = wait_response(client, 5)
+            assert "result" in response, response
+        finally:
+            stop_client(process)
+
+        # Version negotiation failure
+        process, client = start_client(binary, agent, workspace)
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                         "params": {"protocolVersion": 0}})
+            response, _ = wait_response(client, 1)
+            assert response["error"]["code"] == -32022, response
+            assert response["error"]["data"]["supported"] == [1, 2], response
+        finally:
+            stop_client(process)
+
+        assert not server.errors, server.errors
+        print("ACP v1/v2 checks OK")
+
+
+if __name__ == "__main__":
+    main()

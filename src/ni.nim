@@ -1,7 +1,7 @@
 # CLI entry point for `ni` coding agent (`ni`, `ni mcp ...`, `ni auth ...`).
 
 import std/[json, options, os, strutils, tables]
-import ./ni/[types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, sandbox, subagents, subagent_profiles, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info]
+import ./ni/[types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, acp, serve, sandbox, subagents, subagent_profiles, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info]
 
 type CliArgumentError = object of ValueError
 
@@ -24,6 +24,8 @@ ni v""" & NiVersion & """ — Minimal, extensible coding agent in Nim (Pi config
 
 Usage:
   ni [options] [--] [@files...] [prompt...]
+  ni --acp                         ACP v1/v2 over stdio for editors
+  ni serve [--host <addr>] [--port <n>] [--token <token>]  Local HTTP API + SSE
   ni log [--session <id|path>] [--json]
   ni rewind <entry-id> [--session <id|path>] [--no-files] [--force] [--dry-run]
   ni checkpoint export <session> <dir>
@@ -624,6 +626,10 @@ proc main(): int =
   let rawArgs = commandLineParams()
   if rawArgs == @[SubagentWorkerArg]:
     return runSubagentWorker()
+  if "--acp" in rawArgs:
+    return runAcpMode(rawArgs)
+  if rawArgs.len > 0 and rawArgs[0] == "serve":
+    return runServeSubcommand(rawArgs[1 .. ^1])
   initTerminal()
   defer:
     when defined(windows):

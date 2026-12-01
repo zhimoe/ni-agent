@@ -1,0 +1,644 @@
+# ACP (Agent Client Protocol) stdio adapter with v1/v2 negotiation.
+# One connection speaks exactly one negotiated version; business logic is shared.
+
+import std/[json, options, os, strutils]
+import ./[types, config, trust, provider, session, agent, runtime_factory, tools, release_info, utf8]
+
+const
+  AcpProtocols = [1, 2]
+  AcpUsage = """
+Usage: ni --acp [--agent-dir <dir>] [--model <provider/model>] [--provider <name>]
+                 [--api-key <key>] [--thinking <level>] [--security <mode>]
+                 [--sandbox <mode>] [--tools <list>] [--no-mcp] [--subagents]
+  """
+
+type
+  AcpOptions = object
+    agentDir, modelPattern, providerOverride, cliApiKey: string
+    thinking: Option[ThinkingLevel]
+    security: Option[SecurityMode]
+    sandboxMode: SandboxMode
+    tools: seq[string]
+    noMcp, subagentsEnabled: bool
+    maxTurns: int
+
+  AcpState = ref object
+    opts: AcpOptions
+    inputBuffer: string
+    version: int
+    initialized: bool
+    inputClosed: bool
+    session: RuntimeBundle
+    cwd: string
+    busy: bool
+    activeAbort: AbortFlag
+    nextRequestId: int
+    deferred: seq[string]
+
+proc optionValue(args: openArray[string], index: var int): string =
+  if index + 1 >= args.len:
+    raise newException(ValueError, "Missing value for " & args[index])
+  inc index
+  args[index]
+
+proc parseAcpOptions(args: seq[string], ok: var bool): AcpOptions =
+  ok = true
+  result.agentDir = getAgentDir("")
+  result.maxTurns = 0
+  var i = 0
+  while i < args.len:
+    case args[i]
+    of "--acp": discard
+    of "--agent-dir": result.agentDir = optionValue(args, i)
+    of "--model", "-m": result.modelPattern = optionValue(args, i)
+    of "--provider": result.providerOverride = optionValue(args, i)
+    of "--api-key": result.cliApiKey = optionValue(args, i)
+    of "--thinking":
+      let raw = optionValue(args, i).toLowerAscii()
+      if raw in ["off", "minimal", "low", "medium", "high", "xhigh", "max"]:
+        result.thinking = some(parseThinkingLevel(raw))
+    of "--security":
+      case optionValue(args, i).toLowerAscii()
+      of "strict": result.security = some(smStrict)
+      of "balanced": result.security = some(smBalanced)
+      of "permissive": result.security = some(smPermissive)
+      else: discard
+    of "--sandbox":
+      case optionValue(args, i).toLowerAscii()
+      of "read-only": result.sandboxMode = sandboxReadOnly
+      of "workspace-write": result.sandboxMode = sandboxWorkspaceWrite
+      else: result.sandboxMode = sandboxOff
+    of "--tools":
+      for part in optionValue(args, i).split(','):
+        if part.strip().len > 0:
+          result.tools.add(part.strip())
+    of "--no-mcp": result.noMcp = true
+    of "--subagents": result.subagentsEnabled = true
+    of "--max-turns":
+      let parsed = try: parseInt(optionValue(args, i))
+        except ValueError: 0
+      if parsed > 0: result.maxTurns = parsed
+    of "-h", "--help":
+      stderr.writeLine(AcpUsage)
+      ok = false
+      return
+    else:
+      if args[i].startsWith("-"):
+        stderr.writeLine("Unknown ACP option: " & args[i])
+        ok = false
+        return
+    inc i
+
+proc writeFrame(node: JsonNode) =
+  stdout.writeLine(encodeJsonUtf8(node))
+  stdout.flushFile()
+
+proc sendResult(id: JsonNode, result: JsonNode) =
+  var frame = %*{"jsonrpc": "2.0", "result": result}
+  if not id.isNil and id.kind != JNull:
+    frame["id"] = id
+  writeFrame(frame)
+
+proc sendError(id: JsonNode, code: int, message: string, data: JsonNode = nil) =
+  var error = %*{"code": code, "message": message}
+  if not data.isNil:
+    error["data"] = data
+  var frame = %*{"jsonrpc": "2.0", "error": error}
+  if not id.isNil and id.kind != JNull:
+    frame["id"] = id
+  writeFrame(frame)
+
+proc sendNotification(methodName: string, params: JsonNode) =
+  writeFrame(%*{"jsonrpc": "2.0", "method": methodName, "params": params})
+
+proc sendUpdate(state: AcpState, update: JsonNode) =
+  if state.session.isNil:
+    return
+  sendNotification("session/update", %*{
+    "sessionId": state.session.rt.session.id,
+    "update": update
+  })
+
+proc stopReasonAcp(reason: StopReason): string =
+  case reason
+  of srStop: "end_turn"
+  of srLength: "max_tokens"
+  of srTurnLimit: "max_turn_requests"
+  of srAborted: "cancelled"
+  of srError: "error"
+  of srToolUse: "error"
+
+proc toolKind(name: string): string =
+  case name
+  of "read", "ls": "read"
+  of "grep", "find": "search"
+  of "write", "edit": "edit"
+  of "bash", "powershell": "execute"
+  else: "other"
+
+proc readAvailableInput(state: AcpState) =
+  if state.inputClosed:
+    return
+  let (chunk, eof) = readAvailableFd(stdin.getFileHandle())
+  if chunk.len > 0:
+    state.inputBuffer.add(chunk)
+  if eof:
+    state.inputClosed = true
+
+proc takeBufferedLine(state: AcpState): string =
+  let newline = state.inputBuffer.find('\n')
+  if newline < 0:
+    return ""
+  result = state.inputBuffer[0 ..< newline]
+  state.inputBuffer = state.inputBuffer[newline + 1 .. ^1]
+  if result.endsWith("\r"):
+    result.setLen(result.len - 1)
+
+proc tryNextLine(state: AcpState): string =
+  while true:
+    result = state.takeBufferedLine()
+    if result.len > 0:
+      return
+    if state.inputClosed:
+      return ""
+    state.readAvailableInput()
+    if not state.inputClosed and state.inputBuffer.find('\n') < 0:
+      return ""
+
+proc nextLine(state: AcpState): string =
+  while true:
+    result = state.takeBufferedLine()
+    if result.len > 0:
+      return
+    if state.inputClosed:
+      return ""
+    state.readAvailableInput()
+    if state.inputBuffer.len == 0:
+      sleep(5)
+
+proc closeSession(state: AcpState) =
+  if not state.session.isNil:
+    state.session.close()
+    state.session = nil
+
+proc promptBlocks(params: JsonNode): tuple[text: string, images: seq[ContentBlock], error: string] =
+  let prompt = params{"prompt"}
+  if prompt.isNil or prompt.kind != JArray:
+    return ("", @[], "prompt must be an array")
+  for promptItem in prompt.items:
+    case promptItem{"type"}.getStr()
+    of "text":
+      result.text.add(promptItem{"text"}.getStr())
+    of "image":
+      let data = promptItem{"data"}.getStr()
+      if data.len > 0:
+        result.images.add(imageBlock(data, promptItem{"mimeType"}.getStr("image/png")))
+    of "resource":
+      let resource = promptItem{"resource"}
+      if not resource.isNil:
+        result.text.add(resource{"text"}.getStr())
+    else:
+      discard
+  if result.text.strip().len == 0 and result.images.len == 0:
+    result.error = "prompt contains no text or images"
+
+proc permissionOptions(): JsonNode
+proc askPermission(state: AcpState, action: PermissionAction, target, reason: string): PermissionDecision
+
+proc buildSession(state: AcpState, cwd: string, existing: SessionManager = nil): RuntimeBundle =
+  if cwd.len == 0 or not dirExists(cwd):
+    raise newException(IOError, "Working directory does not exist: " & cwd)
+  let preCfg = loadConfigBundle(cwd, state.opts.agentDir, projectTrusted = false, loadContext = false)
+  let trusted = resolveProjectTrust(cwd, state.opts.agentDir, preCfg.settings.defaultProjectTrust)
+  let cfg = loadConfigBundle(cwd, state.opts.agentDir, projectTrusted = trusted, loadContext = true)
+  let sessionsRoot = resolveSessionsRoot(cfg, "")
+  let session = if existing.isNil:
+      newSessionManager(cwd, sessionsRoot, persist = true)
+    else:
+      existing
+  let overrides = RuntimeConfigOverrides(securityMode: state.opts.security)
+  let buildOptions = RuntimeBuildOptions(
+    cwd: cwd,
+    agentDir: state.opts.agentDir,
+    projectTrusted: trusted,
+    overrides: overrides,
+    securityPrompt: proc(action: PermissionAction, target, reason: string): PermissionDecision =
+      state.askPermission(action, target, reason),
+    sandboxMode: state.opts.sandboxMode,
+    modelPattern: state.opts.modelPattern,
+    providerOverride: state.opts.providerOverride,
+    cliApiKey: state.opts.cliApiKey,
+    thinking: state.opts.thinking,
+    toolOverrides: (if state.opts.tools.len > 0: @[state.opts.tools] else: @[]),
+    noMcp: state.opts.noMcp,
+    subagentsEnabled: state.opts.subagentsEnabled,
+    maxTurns: state.opts.maxTurns
+  )
+  try:
+    result = buildRuntimeBundle(buildOptions, session, cfg)
+  except CatchableError:
+    session.close()
+    raise
+
+proc openSessionById(state: AcpState, sessionId, cwd: string): RuntimeBundle =
+  let preCfg = loadConfigBundle(cwd, state.opts.agentDir, projectTrusted = false, loadContext = false)
+  let sessionsRoot = resolveSessionsRoot(preCfg, "")
+  let found = findSessionByIdOrPath(sessionsRoot, cwd, sessionId)
+  if found.isNone:
+    raise newException(IOError, "Session not found: " & sessionId)
+  let loaded = loadSessionFile(found.get, persist = true)
+  buildSession(state, cwd, loaded)
+
+proc versionResponse(state: AcpState): JsonNode =
+  if state.version == 1:
+    %*{
+      "protocolVersion": 1,
+      "agentCapabilities": {
+        "loadSession": false,
+        "promptCapabilities": {"image": true},
+        "mcpCapabilities": {}
+      },
+      "agentInfo": {"name": "ni", "title": "Ni", "version": NiVersion},
+      "authMethods": []
+    }
+  else:
+    %*{
+      "protocolVersion": 2,
+      "capabilities": {
+        "session": {
+          "prompt": {"image": {}},
+          "mcp": {}
+        }
+      },
+      "info": {"name": "ni", "title": "Ni", "version": NiVersion},
+      "authMethods": []
+    }
+
+proc permissionOptions(): JsonNode =
+  %*[
+    {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+    {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+  ]
+
+proc askPermission(state: AcpState, action: PermissionAction, target, reason: string): PermissionDecision =
+  ## Called synchronously on the prompt thread; waits for a client response.
+  if state.version == 0 or state.session.isNil:
+    return pdDeny
+  let requestId = %state.nextRequestId
+  inc state.nextRequestId
+  let title = if reason.len > 0: reason else: target
+  let params =
+    if state.version == 1:
+      %*{
+        "sessionId": state.session.rt.session.id,
+        "toolCall": {"toolCallId": "ni-tool", "title": title},
+        "options": permissionOptions()
+      }
+    else:
+      %*{
+        "sessionId": state.session.rt.session.id,
+        "title": title,
+        "description": target,
+        "subject": {"type": "tool_call", "toolCall": {"toolCallId": "ni-tool"}},
+        "options": permissionOptions()
+      }
+  if state.version == 2:
+    state.sendUpdate(%*{"sessionUpdate": "state_update", "state": "requires_action"})
+  # This is an Agent-to-Client request, so it carries a JSON-RPC id.
+  let request = %*{"jsonrpc": "2.0", "id": requestId, "method": "session/request_permission", "params": params}
+  writeFrame(request)
+  while true:
+    let line = state.nextLine()
+    if line.len == 0:
+      return pdDeny
+    let node = try: parseJson(line)
+      except CatchableError: continue
+    if node{"id"} != nil and node{"id"} == requestId:
+      if node.hasKey("error"):
+        return pdDeny
+      let outcome = node{"result", "outcome"}
+      if outcome.kind == JObject:
+        let optionId = outcome{"optionId"}.getStr()
+        if optionId in ["allow", "allow_once"]:
+          return pdAllow
+        return pdDeny
+      if outcome.kind == JString and outcome.getStr() == "allow":
+        return pdAllow
+      return pdDeny
+    if node{"method"}.getStr() == "session/cancel":
+      if not state.activeAbort.isNil:
+        state.activeAbort.aborted = true
+      return pdDeny
+    # Keep other traffic for the main loop.
+    state.deferred.add(line)
+
+proc drainDuringPrompt(state: AcpState) =
+  while true:
+    let line = state.tryNextLine()
+    if line.len == 0:
+      if state.inputClosed and not state.activeAbort.isNil:
+        state.activeAbort.aborted = true
+      break
+    let node = try: parseJson(line)
+      except CatchableError: continue
+    if node{"method"}.getStr() == "session/cancel":
+      if not state.activeAbort.isNil:
+        state.activeAbort.aborted = true
+    elif node{"method"}.getStr() == "$/cancel_request":
+      if not state.activeAbort.isNil:
+        state.activeAbort.aborted = true
+      if node.hasKey("id"):
+        sendResult(node{"id"}, newJObject())
+    else:
+      state.deferred.add(line)
+
+proc handlePrompt(state: AcpState, id: JsonNode, params: JsonNode) =
+  if state.session.isNil:
+    sendError(id, -32002, "No active session")
+    return
+  if state.busy:
+    sendError(id, -32000, "A prompt is already running")
+    return
+  let blocks = promptBlocks(params)
+  if blocks.error.len > 0:
+    sendError(id, -32602, blocks.error)
+    return
+
+  state.busy = true
+  state.activeAbort = newAbortFlag()
+  state.activeAbort.onIdle = proc() = drainDuringPrompt(state)
+  var acknowledged = state.version == 1
+  var messageId = ""
+  var agentMessageId = "msg_agent_" & $nowUnixMs()
+  var thoughtMessageId = "msg_thought_" & $nowUnixMs()
+  var toolTitles: seq[string] = @[]
+
+  proc acknowledgeUser(entryId: string) =
+    if acknowledged:
+      return
+    acknowledged = true
+    messageId = entryId
+    sendResult(id, %*{"messageId": messageId})
+    if state.version == 2:
+      state.sendUpdate(%*{
+        "sessionUpdate": "user_message",
+        "messageId": messageId,
+        "content": [{"type": "text", "text": blocks.text}]
+      })
+      state.sendUpdate(%*{"sessionUpdate": "state_update", "state": "running"})
+
+  let onEvent = proc(ev: AgentEvent) =
+    case ev.kind
+    of aekRunStart:
+      discard
+    of aekMessage:
+      if ev.observedMessage.role == mrUser:
+        acknowledgeUser(ev.observedEntryId)
+    of aekStream:
+      case ev.streamEvent.kind
+      of sekTextDelta:
+        state.sendUpdate(%*{
+          "sessionUpdate": "agent_message_chunk",
+          "messageId": agentMessageId,
+          "content": {"type": "text", "text": ev.streamEvent.textDelta}
+        })
+      of sekThinkingDelta:
+        state.sendUpdate(%*{
+          "sessionUpdate": "agent_thought_chunk",
+          "messageId": thoughtMessageId,
+          "content": {"type": "text", "text": ev.streamEvent.thinkingDelta}
+        })
+      of sekError:
+        if state.version == 1:
+          sendError(id, -32603, ev.streamEvent.errorMsg)
+      else:
+        discard
+    of aekToolStart:
+      toolTitles.add(ev.toolName)
+      state.sendUpdate(%*{
+        "sessionUpdate": (if state.version == 1: "tool_call" else: "tool_call_update"),
+        "toolCallId": ev.toolCallId,
+        "title": ev.toolName,
+        "kind": toolKind(ev.toolName),
+        "status": "in_progress",
+        "rawInput": ev.toolArgs
+      })
+    of aekToolEnd:
+      state.sendUpdate(%*{
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": ev.endToolCallId,
+        "status": (if ev.toolOutput.isError: "failed" else: "completed"),
+        "rawOutput": collectText(ev.toolOutput.content)
+      })
+    of aekRunEnd:
+      acknowledgeUser(state.session.rt.session.leafId)
+      if state.version == 1:
+        sendResult(id, %*{"stopReason": stopReasonAcp(ev.finalMessage.stopReason)})
+      else:
+        state.sendUpdate(%*{
+          "sessionUpdate": "state_update",
+          "state": "idle",
+          "stopReason": stopReasonAcp(ev.finalMessage.stopReason)
+        })
+    else:
+      discard
+
+  try:
+    let reply = state.session.rt.runPrompt(blocks.text, extraImages = blocks.images,
+      onEvent = onEvent, abort = state.activeAbort, literalPrompt = true)
+    if not acknowledged:
+      # Fallback for an early failure before the user message was observed.
+      if state.version == 1:
+        sendResult(id, %*{"stopReason": stopReasonAcp(reply.stopReason)})
+      else:
+        sendResult(id, %*{"messageId": state.session.rt.session.leafId})
+        state.sendUpdate(%*{"sessionUpdate": "state_update", "state": "idle",
+          "stopReason": stopReasonAcp(reply.stopReason)})
+  except CatchableError as e:
+    if not acknowledged:
+      sendError(id, -32603, e.msg)
+    elif state.version == 2:
+      state.sendUpdate(%*{"sessionUpdate": "state_update", "state": "idle", "stopReason": "error"})
+  finally:
+    state.busy = false
+    state.activeAbort = nil
+
+proc handleInitialize(state: AcpState, id: JsonNode, params: JsonNode) =
+  if state.initialized:
+    sendError(id, -32600, "Already initialized")
+    return
+  let versionNode = params{"protocolVersion"}
+  if versionNode.isNil or versionNode.kind != JInt or
+      versionNode.getInt() < 0 or versionNode.getInt() > 65535:
+    sendError(id, -32602, "Invalid params")
+    return
+  let requested = versionNode.getInt()
+  let selected = if requested >= 2: 2 elif requested == 1: 1 else: 0
+  if selected == 0:
+    sendError(id, -32022, "Unsupported protocol version",
+      %*{"requested": requested, "supported": AcpProtocols})
+    return
+  state.version = selected
+  state.initialized = true
+  sendResult(id, state.versionResponse)
+
+proc handleSessionNew(state: AcpState, id: JsonNode, params: JsonNode) =
+  let cwd = params{"cwd"}.getStr("")
+  if cwd.len == 0:
+    sendError(id, -32602, "cwd is required")
+    return
+  try:
+    state.closeSession()
+    state.session = buildSession(state, cwd)
+    state.cwd = cwd
+    sendResult(id, %*{"sessionId": state.session.rt.session.id})
+  except CatchableError as e:
+    sendError(id, -32603, e.msg)
+
+proc handleSessionResume(state: AcpState, id: JsonNode, params: JsonNode) =
+  let sessionId = params{"sessionId"}.getStr("")
+  if sessionId.len == 0:
+    sendError(id, -32602, "sessionId is required")
+    return
+  var cwd = params{"cwd"}.getStr("")
+  if cwd.len == 0:
+    cwd = state.cwd
+  if cwd.len == 0:
+    cwd = getCurrentDir()
+  try:
+    if state.session.isNil or state.session.rt.session.id != sessionId:
+      state.closeSession()
+      state.session = openSessionById(state, sessionId, cwd)
+      state.cwd = cwd
+    if state.version == 2:
+      state.sendUpdate(%*{"sessionUpdate": "state_update", "state": "idle"})
+    sendResult(id, newJObject())
+  except CatchableError as e:
+    sendError(id, -32002, e.msg, %*{"sessionId": sessionId})
+
+proc handleSessionLoad(state: AcpState, id: JsonNode, params: JsonNode) =
+  handleSessionResume(state, id, params)
+
+proc handleSessionClose(state: AcpState, id: JsonNode, params: JsonNode) =
+  if state.version == 2:
+    state.sendUpdate(%*{"sessionUpdate": "state_update", "state": "idle", "stopReason": "cancelled"})
+  state.closeSession()
+  sendResult(id, newJObject())
+
+proc handleSessionList(state: AcpState, id: JsonNode, params: JsonNode) =
+  var cwd = params{"cwd"}.getStr("")
+  if cwd.len == 0:
+    cwd = state.cwd
+  if cwd.len == 0:
+    cwd = getCurrentDir()
+  let preCfg = loadConfigBundle(cwd, state.opts.agentDir, projectTrusted = false, loadContext = false)
+  let sessionsRoot = resolveSessionsRoot(preCfg, "")
+  var sessions = newJArray()
+  if not state.session.isNil:
+    sessions.add(%*{"sessionId": state.session.rt.session.id, "cwd": state.session.rt.session.cwd,
+      "title": state.session.rt.session.displayName})
+  for info in listSessions(sessionsRoot, cwd):
+    sessions.add(%*{"sessionId": info.id, "cwd": info.cwd, "title": info.displayName,
+      "updatedAt": info.timestamp})
+  sendResult(id, %*{"sessions": sessions})
+
+proc handleSetConfigOption(state: AcpState, id: JsonNode, params: JsonNode) =
+  if state.session.isNil:
+    sendError(id, -32002, "No active session")
+    return
+  let option = params{"optionId"}.getStr(params{"configId"}.getStr("")).toLowerAscii()
+  let value = params{"value"}
+  try:
+    if option in ["model", "modelId"] and value.kind == JString:
+      let (model, _) = state.session.providerRegistry.resolveModel(
+        state.session.cfg, value.getStr(), "", state.session.rt.cliApiKey)
+      state.session.rt.switchModel(model)
+    elif option in ["thinking", "effort"] and value.kind == JString:
+      state.session.rt.switchThinkingLevel(parseThinkingLevel(value.getStr()))
+    sendResult(id, newJObject())
+  except CatchableError as e:
+    sendError(id, -32602, e.msg)
+
+proc handleRequest(state: AcpState, id: JsonNode, methodName: string, params: JsonNode) =
+  if methodName == "initialize":
+    handleInitialize(state, id, params)
+    return
+  if not state.initialized:
+    sendError(id, -32600, "initialize must be called first")
+    return
+  case methodName
+  of "session/new":
+    handleSessionNew(state, id, params)
+  of "session/resume":
+    handleSessionResume(state, id, params)
+  of "session/load":
+    if state.version == 1: handleSessionLoad(state, id, params)
+    else: sendError(id, -32601, "Method not found")
+  of "session/close":
+    handleSessionClose(state, id, params)
+  of "session/list":
+    if state.version == 2: handleSessionList(state, id, params)
+    else: sendError(id, -32601, "Method not found")
+  of "session/prompt":
+    handlePrompt(state, id, params)
+  of "session/set_config_option":
+    if state.version == 2: handleSetConfigOption(state, id, params)
+    else: sendError(id, -32601, "Method not found")
+  of "session/cancel":
+    if not state.activeAbort.isNil:
+      state.activeAbort.aborted = true
+    sendResult(id, newJObject())
+  of "$/cancel_request":
+    if not state.activeAbort.isNil:
+      state.activeAbort.aborted = true
+    sendResult(id, newJObject())
+  of "authenticate", "auth/login", "auth/logout":
+    sendError(id, -32601, "Authentication is not supported")
+  else:
+    sendError(id, -32601, "Method not found: " & methodName)
+
+proc handleLine(state: AcpState, line: string) =
+  if line.strip().len == 0:
+    return
+  let node = try: parseJson(line)
+    except CatchableError:
+      sendError(newJNull(), -32700, "Parse error")
+      return
+  if node.kind != JObject:
+    sendError(newJNull(), -32600, "Invalid Request")
+    return
+  let methodName = node{"method"}.getStr("")
+  let id = node{"id"}
+  if methodName.len == 0:
+    # A response in the main loop (permission responses are consumed elsewhere).
+    return
+  if id.isNil or id.kind == JNull:
+    # Notifications.
+    if methodName in ["session/cancel", "$/cancel_request"]:
+      if not state.activeAbort.isNil:
+        state.activeAbort.aborted = true
+    return
+  let params = if node{"params"}.isNil: newJObject() else: node{"params"}
+  handleRequest(state, id, methodName, params)
+
+proc runAcpMode*(rawArgs: seq[string]): int =
+  ## Entry point for `ni --acp`; stdout is protocol-only.
+  var ok = true
+  let opts = parseAcpOptions(rawArgs, ok)
+  if not ok:
+    return 0
+  let state = AcpState(opts: opts, version: 0)
+  try:
+    while true:
+      var line: string
+      if state.deferred.len > 0:
+        line = state.deferred[0]
+        state.deferred.delete(0)
+      else:
+        line = state.nextLine()
+        if line.len == 0:
+          break
+      handleLine(state, line)
+  finally:
+    state.closeSession()
+  0
