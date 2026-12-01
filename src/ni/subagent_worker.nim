@@ -48,7 +48,6 @@ proc resultFrame(request: SubagentRequest, stopReason, output, error, schemaErro
                  sessionId, sessionPath: string): JsonNode =
   %*{
     "type": "result",
-    "protocol": SubagentProtocol,
     "profile": request.profile,
     "turns": turns,
     "usage": toJson(usage),
@@ -119,7 +118,6 @@ proc runSubagentWorker*(): int =
 
   sendFrame(%*{
     "type": "ready",
-    "protocol": SubagentProtocol,
     "profile": request.profile,
     "sessionId": sm.id,
     "sessionPath": sm.filePath
@@ -245,8 +243,5 @@ proc runSubagentWorker*(): int =
       usage = sm.totalUsage,
       sessionId = sm.id,
       sessionPath = sm.filePath))
-    if request.protocol < 3:
-      # An older parent expects the worker to exit after its single result.
-      break
   # Keep stdout/stderr pipes open until the parent closes them or exits.
   0

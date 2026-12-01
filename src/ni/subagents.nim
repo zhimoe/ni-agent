@@ -7,9 +7,6 @@ import ./[config, provider, tools, types, trust, subagent_profiles, worktree, ut
 
 const
   SubagentWorkerArg* = "--internal-subagent-worker"
-  # v3 keeps the worker alive for follow-up frames. A v3 worker exits after
-  # one result when the parent still speaks v2, so an in-place upgrade is safe.
-  SubagentProtocol* = 3
   SubagentReadTools* = ["read", "grep", "find", "ls"]
   SubagentMaxTurns* = 8
   SubagentMaxOutputTokens* = 4096
@@ -26,7 +23,6 @@ const
 
 type
   SubagentRequest* = object
-    protocol*: int
     task*, agentDir*: string
     profile*, profileBody*: string
     cwd*, sessionsRoot*, parentSessionPath*: string
@@ -74,7 +70,6 @@ type
     task: string
     description: string
     profile: string
-    protocol: int
     state: SubagentState
     background: bool
     child: Process
@@ -250,7 +245,6 @@ proc readWorkerOutput(m: SubagentManager, job: SubagentJob) =
       case frame{"type"}.getStr()
       of "ready":
         job.ready = true
-        job.protocol = frame{"protocol"}.getInt(job.protocol)
         job.profile = frame{"profile"}.getStr(job.profile)
         job.childSessionId = frame{"sessionId"}.getStr()
         job.childSessionPath = frame{"sessionPath"}.getStr()
@@ -386,7 +380,6 @@ proc spawn*(m: SubagentManager, profile: AgentProfile, task, description: string
   request.profileBody = profile.body
   request.outputSchema = outputSchema
   request.contextMode = $contextMode
-  request.protocol = SubagentProtocol
   if request.timeoutSeconds <= 0:
     request.timeoutSeconds = SubagentRunSeconds
 
@@ -418,7 +411,6 @@ proc spawn*(m: SubagentManager, profile: AgentProfile, task, description: string
     task: preview,
     description: description,
     profile: profile.name,
-    protocol: SubagentProtocol,
     child: child,
     started: getMonoTime(),
     timeoutSeconds: request.timeoutSeconds,
@@ -453,8 +445,6 @@ proc sendFollowup*(m: SubagentManager, id, task: string): ToolOutput =
     return subagentToolError("Subagent " & id & " is no longer running.")
   if job.state == saCancelled:
     return subagentToolError("Subagent " & id & " was cancelled.")
-  if job.protocol < 3:
-    return subagentToolError("Subagent " & id & " does not support follow-ups.")
   if job.followupCount >= SubagentMaxFollowups:
     return subagentToolError("Subagent " & id & " reached its follow-up limit.")
   if job.state == saRunning:

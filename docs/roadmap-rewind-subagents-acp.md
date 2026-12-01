@@ -455,24 +455,22 @@ AgentRuntime
 - **进程退出**：当前 worker 通过监视父 stdin 退出；后台任务默认不跨 Ni 进程退出。若要做“退出后继续”，需要独立守护进程/持久化 job 状态，建议不在第一阶段。
 - TUI/readline 模式通过 `onIdleTick`/事件循环 poll manager；JSONL/RPC 需要显式事件。
 
-#### 2.5.3 Worker 协议扩展
+#### 2.5.3 Worker 通信
 
-现有帧：`usage`、`result`、`error`。建议版本化：
+父进程通过 stdin 写入一条 `SubagentRequest` JSON。worker 通过 stdout 返回帧，每个进程可接收后续 `followup` 帧：
 
 ```json
-{"type":"ready","protocol":2,"profile":"explore"}
+{"type":"ready","profile":"explore","sessionId":"child-session-id","sessionPath":"..."}
 {"type":"usage","turns":3,"usage":{...}}
-{"type":"result","stopReason":"stop","turns":5,"usage":{...},
- "output":"...","structured":{...},
- "worktree":{"path":"...","branch":"ni/...","commits":["..."],"diffStat":"..."},
- "sessionId":"child-session-id"}
+{"type":"result","profile":"explore","turns":5,"usage":{...},
+ "stopReason":"stop","output":"...","error":"","schemaError":"",
+ "structured":{...},"sessionId":"child-session-id","sessionPath":"..."}
 ```
 
-请求增加：
+请求包含任务、profile、cwd、模型与访问信息、thinking、安全模式、工具白名单、轮数/超时、输出 schema、会话位置、context 模式和嵌套深度：
 
 ```json
 {
-  "protocol": 2,
   "task": "...",
   "profile": "explore",
   "cwd": "...",
@@ -481,14 +479,15 @@ AgentRuntime
   "security": "readOnly",
   "tools": ["read","grep"],
   "maxTurns": 8,
-  "context": "fresh",
+  "timeoutSeconds": 120,
+  "contextMode": "fresh",
   "outputSchema": {...},
-  "parentSession": "...",
+  "parentSessionPath": "...",
   "depth": 1
 }
 ```
 
-父进程必须校验帧大小、协议版本、工具白名单、结果 schema；worker 不能自行扩大权限。
+父进程还必须校验帧大小、工具白名单和结果 schema；worker 不能自行扩大权限。
 
 #### 2.5.4 权限收窄
 
