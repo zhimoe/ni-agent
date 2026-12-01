@@ -2,6 +2,8 @@
 
 import std/[json, options, tables, times, strutils]
 
+const MaxFileSnapshotBytes* = 8 * 1024 * 1024
+
 type
   ThinkingLevel* = enum
     tlOff = "off"
@@ -90,12 +92,23 @@ type
     teCodemode = "codemode"
     teHidden = "hidden"
 
+  FileMutation* = object
+    ## Raw before/after bytes captured by a file-mutating tool.
+    ## `before`/`after` are nil when the file did not exist on that side.
+    path*: string
+    displayPath*: string
+    before*: Option[string]
+    after*: Option[string]
+    mode*: int
+    skippedReason*: string
+
   ToolOutput* = object
     content*: seq[ContentBlock]
     isError*: bool
     diff*: string
     fullOutputPath*: string
     activatedTools*: seq[string]
+    mutations*: seq[FileMutation]
 
   QuestionOption* = object
     label*: string

@@ -592,6 +592,28 @@ proc activeBranchEntries*(sm: SessionManager): seq[SessionEntry] =
   for i in countdown(rev.high, 0):
     result.add(rev[i])
 
+proc pathTo*(sm: SessionManager, entryId: string): seq[SessionEntry] =
+  ## Root-to-entry path. A missing id or a cycle stops at the last valid entry.
+  var rev: seq[SessionEntry] = @[]
+  var cur = entryId
+  var guard = 0
+  while cur.len > 0 and sm.indexById.hasKey(cur) and guard <= sm.entries.len:
+    inc guard
+    let e = sm.entries[sm.indexById[cur]]
+    rev.add(e)
+    cur = e.parentId
+  for i in countdown(rev.high, 0):
+    result.add(rev[i])
+
+proc commonAncestor*(sm: SessionManager, a, b: string): string =
+  ## Deepest entry id shared by the root paths of `a` and `b`.
+  let pathA = sm.pathTo(a)
+  let pathB = sm.pathTo(b)
+  var i = 0
+  while i < pathA.len and i < pathB.len and pathA[i].id == pathB[i].id:
+    result = pathA[i].id
+    inc i
+
 proc buildActiveContext*(sm: SessionManager): tuple[
   messages: seq[AgentMessage],
   lastModel: Option[tuple[provider, modelId: string]],

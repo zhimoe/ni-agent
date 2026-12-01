@@ -70,6 +70,22 @@ JSON mode emits a Pi v3 session header before the first agent event. RPC `get_se
 
 Print and JSON modes return `0` on completion, `1` on failure, `2` for truncated model output, `3` at the agent turn limit, and `130` on cancellation. JSONL and RPC `agent_end` events report the corresponding `stopReason` and `exitCode` for each run.
 
+### Rewind and checkpoints
+
+Ni records the before/after contents of every file changed by the `write` and `edit` tools. `ni rewind <entry-id>` moves the conversation branch back and restores those files; the next prompt starts a new branch. Shell commands, MCP tools, and external editors are not tracked.
+
+```sh
+ni log                                  # show the session tree
+ni rewind <entry-id>                    # conversation + tracked files
+ni rewind <entry-id> --dry-run          # preview restored/deleted files
+ni rewind <entry-id> --no-files         # move the conversation only
+ni rewind <entry-id> --force            # also overwrite files you changed since
+ni checkpoint export <session> <dir>    # session + file snapshots
+ni checkpoint import <dir>              # resume on another machine/workspace
+```
+
+Inside the TUI, `/rewind [entry-id]` opens the same flow and asks for confirmation. Files changed by you after Ni wrote them are skipped and reported; `--force` overrides that. Snapshots live beside the JSONL in `<session>.jsonl.files/`, so the Pi session format stays unchanged. RPC clients can use `rewind` and `get_rewind_plan`.
+
 ### Tool permissions and process sandbox
 
 Use `--tools read,grep,find,ls` to limit which tools the model can execute or `--no-tools` to disable all model tools. `--sandbox read-only` prohibits project file edits and `--sandbox workspace-write` allows edits inside the workspace. Both modes constrain built-in file tools to the workspace and isolate Shell and stdio MCP processes. Sandboxed subprocesses can write to private scratch space, read system files subject to the platform policy, and cannot make IP connections through the host network. Configured HTTP MCP servers and model providers still connect through Ni.

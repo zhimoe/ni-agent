@@ -48,7 +48,7 @@ proc canonicalKey*(p: string): string =
     norm = norm.replace('/', '\\').toLowerAscii()
   norm
 
-proc safeCanonicalPath(p: string, linkDepth = 0): string =
+proc safeCanonicalPath*(p: string, linkDepth = 0): string =
   let absP = if p.isAbsolute: normalizedPath(p) else: normalizedPath(getCurrentDir() / p)
   var cur = absP
   var tailParts: seq[string] = @[]

@@ -1,0 +1,326 @@
+# Unit and integration tests for content-addressed file snapshots, rewind, and checkpoints.
+
+import std/[json, options, os, osproc, strutils, unittest]
+import ../src/ni/[sha256, types, trust, session, file_snapshots, rewind, checkpoint]
+
+proc workspace(prefix: string): tuple[root, cwd, sessions: string] =
+  let root = getTempDir() / (prefix & "_" & $nowUnixMs())
+  result.root = root
+  result.cwd = root / "workspace"
+  result.sessions = root / "sessions"
+  createDir(result.cwd)
+  createDir(result.sessions)
+
+proc newTestSession(cwd, sessionsRoot: string): SessionManager =
+  newSessionManager(cwd, sessionsRoot, persist = true)
+
+proc recordChange(sm: SessionManager, store: FileSnapshotStore, policy: SecurityPolicy,
+                  callId, relPath: string, before, after: Option[string]): string =
+  let abs = sm.cwd / relPath
+  let dir = parentDir(abs)
+  if dir.len > 0:
+    createDir(dir)
+  if after.isSome:
+    writeFile(abs, after.get)
+  elif fileExists(abs):
+    removeFile(abs)
+  let prepared = store.prepare(callId, "write", sm.cwd, policy, @[FileMutation(
+    path: abs,
+    displayPath: relPath,
+    before: before,
+    after: after
+  )])
+  let entryId = sm.appendMessage(newToolResultMessage(callId, "write",
+    ToolOutput(content: @[textBlock("ok")])))
+  store.commit(entryId, prepared)
+  entryId
+
+proc firstUserId(sm: SessionManager): string =
+  for entry in sm.entries:
+    if entry.kind == sekMessage and entry.message.role == mrUser:
+      return entry.id
+  ""
+
+proc fileStatuses(res: RewindResult): seq[string] =
+  for file in res.files:
+    result.add($file.status & ":" & file.displayPath)
+
+suite "SHA-256":
+  test "FIPS 180-4 test vectors":
+    check sha256Hex("") ==
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    check sha256Hex("abc") ==
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    check sha256Hex("The quick brown fox jumps over the lazy dog") ==
+      "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
+    check sha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+      "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+suite "File snapshots and rewind":
+  test "write new file is deleted when rewinding to before it":
+    let ws = workspace("ni_rewind_new")
+    defer: removeDir(ws.root)
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    defer: sm.close()
+    let startId = sm.appendMessage(newUserMessage("start"))
+    let store = openFileSnapshotStore(sm).get()
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    discard recordChange(sm, store, policy, "call_1", "new.txt", none(string), some("hello"))
+
+    let plan = planRewind(sm, store, startId)
+    check plan.actions.len == 1
+    check plan.actions[0].kind == raDelete
+    let res = applyRewind(sm, store, plan)
+    check res.branchMoved
+    check not fileExists(ws.cwd / "new.txt")
+    check sm.leafId == startId
+
+  test "overwrite restores previous contents and preserves blobs":
+    let ws = workspace("ni_rewind_overwrite")
+    defer: removeDir(ws.root)
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    defer: sm.close()
+    let startId = sm.appendMessage(newUserMessage("start"))
+    writeFile(ws.cwd / "a.txt", "old")
+    let store = openFileSnapshotStore(sm).get()
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let toolId = recordChange(sm, store, policy, "call_1", "a.txt", some("old"), some("new"))
+    check fileExists(store.blobsDir / sha256Hex("old"))
+    check fileExists(store.blobsDir / sha256Hex("new"))
+
+    let plan = planRewind(sm, store, startId)
+    let res = applyRewind(sm, store, plan)
+    check res.branchMoved
+    check readFile(ws.cwd / "a.txt") == "old"
+    check sm.leafId == startId
+    check toolId.len > 0
+
+  test "multiple changes on one path fold to the oldest before":
+    let ws = workspace("ni_rewind_fold")
+    defer: removeDir(ws.root)
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    defer: sm.close()
+    let startId = sm.appendMessage(newUserMessage("start"))
+    writeFile(ws.cwd / "a.txt", "v1")
+    let store = openFileSnapshotStore(sm).get()
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    discard recordChange(sm, store, policy, "call_1", "a.txt", some("v1"), some("v2"))
+    discard recordChange(sm, store, policy, "call_2", "a.txt", some("v2"), some("v3"))
+    let plan = planRewind(sm, store, startId)
+    check plan.actions.len == 1
+    let res = applyRewind(sm, store, plan)
+    check res.branchMoved
+    check readFile(ws.cwd / "a.txt") == "v1"
+
+  test "sibling branch redo restores the target branch state":
+    let ws = workspace("ni_rewind_branch")
+    defer: removeDir(ws.root)
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    defer: sm.close()
+    let startId = sm.appendMessage(newUserMessage("start"))
+    writeFile(ws.cwd / "a.txt", "base")
+    let store = openFileSnapshotStore(sm).get()
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let branchB = recordChange(sm, store, policy, "call_b", "a.txt", some("base"), some("branch-b"))
+
+    check sm.branchTo(startId)
+    writeFile(ws.cwd / "a.txt", "base")
+    discard recordChange(sm, store, policy, "call_c", "a.txt", some("base"), some("branch-c"))
+
+    let plan = planRewind(sm, store, branchB)
+    check plan.actions.len == 1
+    let res = applyRewind(sm, store, plan)
+    check res.branchMoved
+    check readFile(ws.cwd / "a.txt") == "branch-b"
+    check sm.leafId == branchB
+
+  test "user-modified files are skipped unless forced":
+    let ws = workspace("ni_rewind_conflict")
+    defer: removeDir(ws.root)
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    defer: sm.close()
+    let startId = sm.appendMessage(newUserMessage("start"))
+    writeFile(ws.cwd / "a.txt", "base")
+    let store = openFileSnapshotStore(sm).get()
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    discard recordChange(sm, store, policy, "call_1", "a.txt", some("base"), some("ni"))
+    writeFile(ws.cwd / "a.txt", "user")
+
+    let plan = planRewind(sm, store, startId)
+    let skipped = applyRewind(sm, store, plan)
+    check skipped.branchMoved
+    check readFile(ws.cwd / "a.txt") == "user"
+    check "skipped:a.txt" in fileStatuses(skipped)
+
+  test "force overwrites a user-modified file":
+    let ws = workspace("ni_rewind_force")
+    defer: removeDir(ws.root)
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    defer: sm.close()
+    let startId = sm.appendMessage(newUserMessage("start"))
+    writeFile(ws.cwd / "a.txt", "base")
+    let store = openFileSnapshotStore(sm).get()
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    discard recordChange(sm, store, policy, "call_1", "a.txt", some("base"), some("ni"))
+    writeFile(ws.cwd / "a.txt", "user")
+
+    let plan = planRewind(sm, store, startId)
+    let res = applyRewind(sm, store, plan, force = true)
+    check res.branchMoved
+    check readFile(ws.cwd / "a.txt") == "base"
+
+  test "paths outside the session workspace are not tracked":
+    let ws = workspace("ni_rewind_outside")
+    defer: removeDir(ws.root)
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    defer: sm.close()
+    discard sm.appendMessage(newUserMessage("start"))
+    let store = openFileSnapshotStore(sm).get()
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let outside = ws.root / "outside.txt"
+    writeFile(outside, "outside")
+    let prepared = store.prepare("call_1", "write", sm.cwd, policy, @[FileMutation(
+      path: outside, displayPath: "../outside.txt", before: none(string), after: some("outside"))])
+    check prepared.changes.len == 0
+    check prepared.skipped.len == 1
+
+  test "in-memory sessions do not create a snapshot sidecar":
+    let ws = workspace("ni_rewind_memory")
+    defer: removeDir(ws.root)
+    let sm = newSessionManager(ws.cwd, ws.sessions, persist = false)
+    defer: sm.close()
+    discard sm.appendMessage(newUserMessage("start"))
+    check openFileSnapshotStore(sm).isNone
+
+suite "Rewind CLI":
+  test "log, rewind, export, and import work end to end":
+    let niBin = getCurrentDir() / addFileExt("ni", ExeExt)
+    if not fileExists(niBin):
+      skip()
+    else:
+      let ws = workspace("ni_rewind_cli")
+      defer: removeDir(ws.root)
+      let agentDir = ws.root / "agent"
+      createDir(agentDir)
+      let sm = newTestSession(ws.cwd, ws.sessions)
+      let startId = sm.appendMessage(newUserMessage("start"))
+      writeFile(ws.cwd / "a.txt", "base")
+      let store = openFileSnapshotStore(sm).get()
+      let policy = newSecurityPolicy(ws.cwd, agentDir, smPermissive)
+      discard recordChange(sm, store, policy, "call_1", "a.txt", some("base"), some("after"))
+      let sessionPath = sm.filePath
+      sm.close()
+
+      let logCmd = quoteShellCommand([niBin, "log", "--session", sessionPath,
+        "--agent-dir", agentDir, "--json"])
+      let (logOut, logCode) = execCmdEx(logCmd, workingDir = ws.cwd)
+      check logCode == 0
+      check parseJson(logOut.strip()).kind == JArray
+
+      let dryCmd = quoteShellCommand([niBin, "rewind", startId, "--session", sessionPath,
+        "--agent-dir", agentDir, "--dry-run"])
+      let (dryOut, dryCode) = execCmdEx(dryCmd, workingDir = ws.cwd)
+      check dryCode == 0
+      check "Rewind plan" in dryOut
+      check "restore" in dryOut
+
+      let bundle = ws.root / "bundle"
+      let exportCmd = quoteShellCommand([niBin, "checkpoint", "export", sessionPath,
+        bundle, "--agent-dir", agentDir])
+      let (exportOut, exportCode) = execCmdEx(exportCmd, workingDir = ws.cwd)
+      check exportCode == 0
+      check "Exported session" in exportOut
+      check fileExists(bundle / "manifest.json")
+
+      let rewindCmd = quoteShellCommand([niBin, "rewind", startId, "--session", sessionPath,
+        "--agent-dir", agentDir])
+      let (rewindOut, rewindCode) = execCmdEx(rewindCmd, workingDir = ws.cwd)
+      check rewindCode == 0
+      check "restored" in rewindOut
+      check readFile(ws.cwd / "a.txt") == "base"
+
+      let importRoot = ws.root / "imported-sessions"
+      let importCmd = quoteShellCommand([niBin, "checkpoint", "import", bundle,
+        "--cwd", ws.cwd, "--session-dir", importRoot, "--agent-dir", agentDir])
+      let (importOut, importCode) = execCmdEx(importCmd, workingDir = ws.cwd)
+      check importCode == 0
+      check "Imported session" in importOut
+
+suite "Checkpoints":
+  test "export and import preserve the session tree and snapshots":
+    let ws = workspace("ni_checkpoint_roundtrip")
+    defer: removeDir(ws.root)
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    let startId = sm.appendMessage(newUserMessage("start"))
+    writeFile(ws.cwd / "a.txt", "base")
+    let store = openFileSnapshotStore(sm).get()
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    discard recordChange(sm, store, policy, "call_1", "a.txt", some("base"), some("after"))
+    discard sm.appendMessage(newUserMessage("next"))
+    let bundle = ws.root / "bundle"
+    let exported = exportCheckpoint(sm, some(store), bundle)
+    sm.close()
+
+    check exported.sessionId.len > 0
+    check fileExists(bundle / "manifest.json")
+    check fileExists(bundle / "session.jsonl")
+    check fileExists(bundle / "files" / "index.jsonl")
+
+    let targetCwd = ws.root / "restored"
+    createDir(targetCwd)
+    let imported = importCheckpoint(bundle, ws.root / "imported-sessions", targetCwd)
+    check imported.originalSessionId == exported.sessionId
+    check fileExists(imported.sessionPath)
+
+    let restored = loadSessionFile(imported.sessionPath, persist = true)
+    defer: restored.close()
+    check restored.cwd == targetCwd
+    check restored.id == imported.sessionId
+    let restoredStore = openFileSnapshotStore(restored).get()
+    check restoredStore.loadIndex().len == 1
+
+    writeFile(targetCwd / "a.txt", "after")
+    let plan = planRewind(restored, restoredStore, startId)
+    check plan.actions.len == 1
+    let res = applyRewind(restored, restoredStore, plan)
+    check res.branchMoved
+    check readFile(targetCwd / "a.txt") == "base"
+
+  test "snapshots containing known secrets are left out":
+    let ws = workspace("ni_checkpoint_secret")
+    defer: removeDir(ws.root)
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    defer: sm.close()
+    discard sm.appendMessage(newUserMessage("start"))
+    let store = openFileSnapshotStore(sm).get()
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    discard recordChange(sm, store, policy, "call_1", "a.txt", none(string),
+      some("token sk-ant-verysecretvalue"))
+    let bundle = ws.root / "bundle"
+    let exported = exportCheckpoint(sm, some(store), bundle)
+    check exported.skippedSecrets.len == 1
+    let manifest = checkpointEntries(bundle)
+    check manifest{"skippedBlobs"}.elems.len == 1
+    check not fileExists(bundle / "files" / "blobs" / exported.skippedSecrets[0])
+
+  test "duplicate imports are refused unless forced and renamed":
+    let ws = workspace("ni_checkpoint_duplicate")
+    defer: removeDir(ws.root)
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    defer: sm.close()
+    discard sm.appendMessage(newUserMessage("start"))
+    let bundle = ws.root / "bundle"
+    discard exportCheckpoint(sm, openFileSnapshotStore(sm), bundle)
+    let sessionsRoot = ws.root / "imported-sessions"
+    let first = importCheckpoint(bundle, sessionsRoot, ws.cwd)
+    expect CheckpointError:
+      discard importCheckpoint(bundle, sessionsRoot, ws.cwd)
+    let second = importCheckpoint(bundle, sessionsRoot, ws.cwd, force = true)
+    check second.renamed
+    check second.sessionId != first.sessionId
+
+  test "known secret patterns are redacted from exported session text":
+    let redacted = redactKnownSecrets("a ghp_abcdefghijklmnopqrstuvwxyz b")
+    check redacted.changed
+    check "ghp_" notin redacted.text
+    check "[REDACTED:" in redacted.text

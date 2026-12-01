@@ -1,7 +1,7 @@
 # Unit and integration tests for LLM providers (SSE streaming, DeepSeek reasoning_content, OpenAI Responses), sessions, and Agent loop.
 
-import std/[json, os, strutils, tables, unittest]
-import ../src/ni/[types, config, trust, provider, tools, mcp, session, agent, loopguard]
+import std/[json, options, os, strutils, tables, unittest]
+import ../src/ni/[types, config, trust, provider, tools, mcp, session, agent, loopguard, file_snapshots, rewind, sha256]
 
 suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
   test "OpenAI Completions SSE streaming with DeepSeek reasoning_content & multi-chunk tool_calls":
@@ -104,8 +104,24 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     let (forkMsgs, _, _) = forked.buildActiveContext()
     check forkMsgs.len == 6
 
-    # Test branching back to first entry
+    # The agent loop recorded the write's before/after snapshots.
+    let snapStore = openFileSnapshotStore(reloaded).get()
+    let snapIndex = snapStore.loadIndex()
+    check snapIndex.len == 1
+    check snapIndex[0].tool == "write"
+    check snapIndex[0].rel == "hello.txt"
+    check snapIndex[0].existedBefore == false
+    check snapIndex[0].afterHash == sha256Hex("Hello from ni!\n")
+
+    # Rewinding to before the write deletes the created file.
     let firstId = reloaded.entries[1].id # first message after session_info
+    let plan = planRewind(reloaded, snapStore, firstId)
+    check plan.actions.len == 1
+    let rw = applyRewind(reloaded, snapStore, plan)
+    check rw.branchMoved
+    check not fileExists(ws / "hello.txt")
+
+    # Test branching back to first entry
     check reloaded.branchTo(firstId) == true
     let (branchedMsgs, _, _) = reloaded.buildActiveContext()
     check branchedMsgs.len == 1

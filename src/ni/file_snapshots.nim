@@ -1,0 +1,340 @@
+# Content-addressed before/after snapshots stored beside a Pi JSONL session.
+# The JSONL stays Pi-compatible; snapshots live under <session>.jsonl.files/.
+
+import std/[json, options, os, sets, strutils, tempfiles]
+import ./[types, session, trust, sha256, utf8]
+
+const
+  FileSnapshotFormatVersion* = 1
+  SnapshotBlobDir = "blobs"
+  SnapshotIndexName = "index.jsonl"
+
+type
+  FileChangeRecord* = object
+    entryId*: string
+    toolCallId*: string
+    tool*: string
+    path*: string
+    rel*: string
+    beforeHash*: string
+    afterHash*: string
+    existedBefore*: bool
+    existedAfter*: bool
+    mode*: int
+    bytes*: int
+    outside*: bool
+    timestamp*: string
+
+  PreparedFileChange* = object
+    path*: string
+    rel*: string
+    beforeHash*: string
+    afterHash*: string
+    existedBefore*: bool
+    existedAfter*: bool
+    mode*: int
+    bytes*: int
+    outside*: bool
+
+  PreparedChanges* = ref object
+    toolCallId*: string
+    tool*: string
+    cwd*: string
+    changes*: seq[PreparedFileChange]
+    skipped*: seq[string]
+
+  FileSnapshotStore* = ref object
+    sessionFile*: string
+    root*: string
+    indexFile*: string
+    blobsDir*: string
+    diagnostics*: seq[string]
+    writable*: bool
+
+proc permissionBits(perms: set[FilePermission]): int =
+  ## Encode a portable POSIX-like permission mask.
+  if fpUserRead in perms: result = result or 0o400
+  if fpUserWrite in perms: result = result or 0o200
+  if fpUserExec in perms: result = result or 0o100
+  if fpGroupRead in perms: result = result or 0o040
+  if fpGroupWrite in perms: result = result or 0o020
+  if fpGroupExec in perms: result = result or 0o010
+  if fpOthersRead in perms: result = result or 0o004
+  if fpOthersWrite in perms: result = result or 0o002
+  if fpOthersExec in perms: result = result or 0o001
+
+proc bitsToPermissions(bits: int): set[FilePermission] =
+  if (bits and 0o400) != 0: result.incl(fpUserRead)
+  if (bits and 0o200) != 0: result.incl(fpUserWrite)
+  if (bits and 0o100) != 0: result.incl(fpUserExec)
+  if (bits and 0o040) != 0: result.incl(fpGroupRead)
+  if (bits and 0o020) != 0: result.incl(fpGroupWrite)
+  if (bits and 0o010) != 0: result.incl(fpGroupExec)
+  if (bits and 0o004) != 0: result.incl(fpOthersRead)
+  if (bits and 0o002) != 0: result.incl(fpOthersWrite)
+  if (bits and 0o001) != 0: result.incl(fpOthersExec)
+
+proc fileModeBits(path: string): int =
+  try:
+    permissionBits(getFilePermissions(path))
+  except CatchableError:
+    0
+
+proc isGitInternalPath(path: string): bool =
+  let p = path.replace('\\', '/')
+  "/.git/" in p or p.endsWith("/.git") or p.endsWith("/.git/config") or p.endsWith("/.git/hooks")
+
+proc relToCwd(cwd, path: string): string =
+  ## Relative POSIX path when `path` is inside `cwd`, otherwise "".
+  if cwd.len == 0 or path.len == 0:
+    return ""
+  let base = safeCanonicalPath(cwd)
+  let target = safeCanonicalPath(path)
+  if base.len == 0 or target.len == 0 or target == base:
+    return ""
+  let prefix = base & (if base.endsWith($DirSep): "" else: $DirSep)
+  if not target.startsWith(prefix):
+    return ""
+  target[prefix.len .. ^1].replace('\\', '/')
+
+proc openFileSnapshotStore*(sm: SessionManager): Option[FileSnapshotStore] =
+  ## Open the sidecar for a session with an on-disk JSONL. Read-only loads
+  ## (persist=false) may export snapshots; only the writer records new ones.
+  if sm.isNil or sm.filePath.len == 0:
+    return none(FileSnapshotStore)
+  if not sm.persist and not fileExists(sm.filePath):
+    return none(FileSnapshotStore)
+  let root = sm.filePath & ".files"
+  some(FileSnapshotStore(
+    sessionFile: sm.filePath,
+    root: root,
+    indexFile: root / SnapshotIndexName,
+    blobsDir: root / SnapshotBlobDir,
+    writable: sm.persist
+  ))
+
+proc ensureDirs(store: FileSnapshotStore) =
+  createDir(store.blobsDir)
+
+proc putBlob*(store: FileSnapshotStore, data: string): string =
+  ## Store bytes by SHA-256 and return the hex hash.
+  result = sha256Hex(data)
+  let path = store.blobsDir / result
+  if fileExists(path):
+    return
+  store.ensureDirs()
+  let (f, temporary) = createTempFile(".ni-blob-", "", store.blobsDir)
+  try:
+    try:
+      f.write(data)
+      f.flushFile()
+    finally:
+      f.close()
+    if fileExists(path):
+      removeFile(temporary)
+    else:
+      moveFile(temporary, path)
+  finally:
+    if fileExists(temporary):
+      removeFile(temporary)
+
+proc loadBlob*(store: FileSnapshotStore, hash: string): Option[string] =
+  if hash.len == 0:
+    return none(string)
+  let path = store.blobsDir / hash
+  if not fileExists(path):
+    return none(string)
+  try:
+    some(readFile(path))
+  except CatchableError:
+    none(string)
+
+proc prepare*(store: FileSnapshotStore, toolCallId, tool, cwd: string,
+              security: SecurityPolicy, mutations: openArray[FileMutation]): PreparedChanges =
+  ## Write before/after blobs for one tool call. The caller must append the
+  ## session entry before calling `commit`.
+  result = PreparedChanges(toolCallId: toolCallId, tool: tool, cwd: cwd)
+  if not store.writable:
+    for mutation in mutations:
+      result.skipped.add(mutation.displayPath & ": session is not persisted")
+    return
+  for mutation in mutations:
+    if mutation.skippedReason.len > 0:
+      result.skipped.add(mutation.displayPath & ": " & mutation.skippedReason)
+      continue
+    let abs = safeCanonicalPath(mutation.path)
+    if abs.len == 0:
+      result.skipped.add(mutation.displayPath & ": invalid path")
+      continue
+    if abs == store.root or abs.startsWith(store.root & $DirSep):
+      result.skipped.add(mutation.displayPath & ": snapshot metadata")
+      continue
+    if isGitInternalPath(abs):
+      result.skipped.add(mutation.displayPath & ": inside .git")
+      continue
+    if not security.isNil:
+      let (sensitive, reason) = security.isSensitivePath(abs)
+      if sensitive:
+        result.skipped.add(mutation.displayPath & ": " & reason)
+        continue
+    let rel = relToCwd(cwd, abs)
+    if rel.len == 0:
+      result.skipped.add(mutation.displayPath & ": outside the session workspace")
+      continue
+    if mutation.before.isSome and mutation.before.get.len > MaxFileSnapshotBytes:
+      result.skipped.add(mutation.displayPath & ": previous contents exceed the snapshot limit")
+      continue
+    if mutation.after.isSome and mutation.after.get.len > MaxFileSnapshotBytes:
+      result.skipped.add(mutation.displayPath & ": new contents exceed the snapshot limit")
+      continue
+
+    var change = PreparedFileChange(path: abs, rel: rel)
+    if mutation.before.isSome:
+      change.existedBefore = true
+      change.beforeHash = store.putBlob(mutation.before.get)
+    if mutation.after.isSome:
+      change.existedAfter = true
+      change.afterHash = store.putBlob(mutation.after.get)
+    change.mode = fileModeBits(abs)
+    change.bytes = if mutation.after.isSome: mutation.after.get.len
+                   elif mutation.before.isSome: mutation.before.get.len
+                   else: 0
+    if change.existedBefore == change.existedAfter and change.beforeHash == change.afterHash:
+      continue
+    result.changes.add(change)
+
+proc changeToJson*(entryId: string, toolCallId, tool: string,
+                   change: PreparedFileChange, timestamp: string): JsonNode =
+  result = %*{
+    "version": FileSnapshotFormatVersion,
+    "entryId": entryId,
+    "toolCallId": toolCallId,
+    "tool": tool,
+    "path": change.path,
+    "rel": change.rel,
+    "before": (if change.existedBefore: %change.beforeHash else: newJNull()),
+    "after": (if change.existedAfter: %change.afterHash else: newJNull()),
+    "existedBefore": change.existedBefore,
+    "existedAfter": change.existedAfter,
+    "mode": change.mode,
+    "bytes": change.bytes,
+    "outside": change.outside,
+    "ts": timestamp
+  }
+
+proc commit*(store: FileSnapshotStore, entryId: string, prepared: PreparedChanges) =
+  ## Append the prepared changes to the sidecar index after the session entry exists.
+  if prepared.isNil or prepared.changes.len == 0:
+    return
+  try:
+    createDir(store.root)
+    let timestamp = nowIsoUtc()
+    var f: File
+    try:
+      f = open(store.indexFile, fmAppend)
+    except CatchableError as e:
+      store.diagnostics.add("Cannot open snapshot index: " & e.msg)
+      return
+    try:
+      for change in prepared.changes:
+        f.writeLine(encodeJsonUtf8(changeToJson(entryId, prepared.toolCallId, prepared.tool, change, timestamp)))
+      f.flushFile()
+    finally:
+      f.close()
+  except CatchableError as e:
+    store.diagnostics.add("Cannot write snapshot index: " & e.msg)
+
+proc parseRecord(node: JsonNode): Option[FileChangeRecord] =
+  if node.kind != JObject:
+    return none(FileChangeRecord)
+  let entryId = node{"entryId"}.getStr("")
+  let path = node{"path"}.getStr("")
+  if entryId.len == 0 or path.len == 0:
+    return none(FileChangeRecord)
+  some(FileChangeRecord(
+    entryId: entryId,
+    toolCallId: node{"toolCallId"}.getStr(""),
+    tool: node{"tool"}.getStr(""),
+    path: path,
+    rel: node{"rel"}.getStr(""),
+    beforeHash: node{"before"}.getStr(""),
+    afterHash: node{"after"}.getStr(""),
+    existedBefore: node{"existedBefore"}.getBool(false),
+    existedAfter: node{"existedAfter"}.getBool(false),
+    mode: node{"mode"}.getInt(0),
+    bytes: node{"bytes"}.getInt(0),
+    outside: node{"outside"}.getBool(false),
+    timestamp: node{"ts"}.getStr("")
+  ))
+
+proc loadIndex*(store: FileSnapshotStore): seq[FileChangeRecord] =
+  if not fileExists(store.indexFile):
+    return @[]
+  try:
+    for line in lines(store.indexFile):
+      let trimmed = line.strip()
+      if trimmed.len == 0:
+        continue
+      let node = try: parseJson(trimmed) except CatchableError: continue
+      let parsed = parseRecord(node)
+      if parsed.isSome:
+        result.add(parsed.get)
+  except CatchableError as e:
+    store.diagnostics.add("Cannot read snapshot index: " & e.msg)
+
+proc recordsForEntries*(store: FileSnapshotStore, entryIds: HashSet[string]): seq[FileChangeRecord] =
+  for record in store.loadIndex():
+    if record.entryId in entryIds:
+      result.add(record)
+
+proc resolveRecordPath*(record: FileChangeRecord, cwd: string): string =
+  ## Prefer the relative path so checkpoints remain valid in another workspace.
+  if record.rel.len > 0:
+    return safeCanonicalPath(cwd / record.rel)
+  safeCanonicalPath(record.path)
+
+proc restoreFile*(path, contents: string, mode: int): bool =
+  ## Atomically replace a file, preserving the recorded mode when possible.
+  let dir = parentDir(path)
+  if dir.len > 0:
+    createDir(dir)
+  let (f, temporary) = createTempFile(".ni-rewind-", "", (if dir.len > 0: dir else: getCurrentDir()))
+  try:
+    try:
+      f.write(contents)
+      f.flushFile()
+    finally:
+      f.close()
+    if mode > 0:
+      try:
+        setFilePermissions(temporary, bitsToPermissions(mode))
+      except CatchableError:
+        discard
+    moveFile(temporary, path)
+    result = true
+  except CatchableError:
+    result = false
+  finally:
+    if fileExists(temporary):
+      removeFile(temporary)
+
+proc journalPath*(store: FileSnapshotStore): string =
+  store.root / "rewind-journal.json"
+
+proc hasRewindJournal*(store: FileSnapshotStore): bool =
+  fileExists(store.journalPath)
+
+proc readRewindJournal*(store: FileSnapshotStore): Option[JsonNode] =
+  if not store.hasRewindJournal:
+    return none(JsonNode)
+  try:
+    some(parseFile(store.journalPath))
+  except CatchableError:
+    none(JsonNode)
+
+proc clearRewindJournal*(store: FileSnapshotStore) =
+  try:
+    if store.hasRewindJournal:
+      removeFile(store.journalPath)
+  except CatchableError:
+    discard

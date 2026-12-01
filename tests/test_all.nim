@@ -5,5 +5,6 @@ include ./test_provider_agent
 include ./test_tools_skills_mcp
 include ./test_cli_e2e
 include ./test_tui_markdown_rpc
+include ./test_rewind_checkpoint
 
 echo "\nAll ni test suites passed!"

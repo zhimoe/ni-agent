@@ -2,7 +2,7 @@
 
 import std/[algorithm, json, monotimes, options, os, sequtils, sets, strutils, tables, times]
 from std/unicode import toLower
-import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, workspace_diff, subagents]
+import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, workspace_diff, subagents, file_snapshots, rewind]
 
 type
   DockViewport* = ref object
@@ -100,6 +100,7 @@ proc buildSlashCommandDefs*(rt: AgentRuntime): seq[SlashCommandDef] =
     SlashCommandDef(name: "new", description: "Start a brand-new session", source: "builtin"),
     SlashCommandDef(name: "resume", description: "Select and resume a saved session", source: "builtin"),
     SlashCommandDef(name: "tree", description: "Navigate session tree and switch branches", source: "builtin"),
+    SlashCommandDef(name: "rewind", argumentHint: "[entryId]", description: "Rewind conversation and tracked files", source: "builtin"),
     SlashCommandDef(name: "fork", argumentHint: "[entryId]", description: "Fork conversation into a new session", source: "builtin"),
     SlashCommandDef(name: "export", argumentHint: "[path.html|path.md|path.jsonl]", description: "Export active session transcript", source: "builtin"),
     SlashCommandDef(name: "compact", description: "Summarize older turns to free context tokens", source: "builtin"),
@@ -1264,7 +1265,7 @@ proc helpMarkdown(): string =
 | `/diff` | Show the staged, unstaged, and untracked changes in this Git workspace |
 | `/search [query]` | Find text in the current conversation, including older saved messages |
 | `/new` · `/resume` · `/clear` | Start new session, resume saved session, or reset root branch |
-| `/tree` · `/fork` · `/export` | Switch session tree branch, fork session, or export HTML/MD/JSONL |
+| `/tree` · `/rewind` · `/fork` · `/export` | Switch conversation branch, rewind conversation + tracked files, fork session, or export HTML/MD/JSONL |
 | `/compact` · `/session` · `/name` | Compact context history, inspect token/cost stats, or rename session |
 | `/skills` · `/prompts` · `/mcp` | List Agent Skills, Markdown prompt templates, or MCP servers |
 | `/tools` · `/trust` · `/reload` | Toggle tools, manage project trust, or reload `~/.pi/agent` config |
@@ -2025,6 +2026,76 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
                 vp.printAboveDock("  " & styleGreen("✓ Switched branch leaf to ") & styleBold(items[chosen].entryId))
             except CatchableError as e:
               vp.printAboveDock("  " & styleRed(e.msg))
+      of "/rewind":
+        var targetId = arg.strip()
+        if targetId.len == 0:
+          let treeItems = rt.session.buildSessionTreeItems()
+          if treeItems.len == 0:
+            vp.printAboveDock("  " & styleDim("Session tree is empty."))
+            continue
+          suspendEditor()
+          var opts: seq[QuestionOption] = @[]
+          for item in treeItems:
+            let indent = "  ".repeat(min(6, item.depth))
+            let leafTag = if item.isCurrentLeaf: " ← current" elif item.isActivePath: " ●" else: ""
+            opts.add(QuestionOption(
+              label: indent & "[" & item.entryId & "] " & item.roleLabel & leafTag,
+              description: item.preview))
+          let chosen = selectSearchableOption("Rewind conversation and files", opts)
+          resumeEditor()
+          if chosen < 0:
+            continue
+          targetId = treeItems[chosen].entryId
+        if not rt.session.indexById.hasKey(targetId):
+          vp.printAboveDock("  " & styleRed("Unknown session entry: " & targetId))
+          continue
+        let storeOpt = openFileSnapshotStore(rt.session)
+        if storeOpt.isSome and storeOpt.get.hasRewindJournal:
+          vp.printAboveDock("  " & styleYellow(
+            "! A previous rewind did not finish: " & storeOpt.get.journalPath))
+        var plan = RewindPlan(targetEntryId: targetId)
+        if storeOpt.isSome:
+          plan = planRewind(rt.session, storeOpt.get, targetId)
+        vp.printAboveDock("  " & styleBold("Rewind to [" & targetId & "]") &
+          " — " & planSummary(plan))
+        for action in plan.actions:
+          vp.printAboveDock("  " & $action.kind & "  " & action.displayPath &
+            (if action.reason.len > 0: " — " & action.reason else: ""))
+        for skipped in plan.skipped:
+          vp.printAboveDock("  " & styleYellow("skip  " & skipped))
+        suspendEditor()
+        let confirm = promptQuestionWidget(AskQuestionItem(
+          id: "rewind_confirm",
+          header: "Rewind",
+          question: "Move the conversation branch and restore tracked files? " &
+            "Files changed outside Ni are left alone.",
+          options: @[
+            QuestionOption(label: "Rewind", description: "Apply this rewind"),
+            QuestionOption(label: "Cancel", description: "Do nothing")
+          ],
+          multiSelect: false,
+          allowOther: false
+        ))
+        resumeEditor()
+        if confirm.cancelled or confirm.selected.len == 0 or confirm.selected[0] != "Rewind":
+          continue
+        var res: RewindResult
+        if storeOpt.isNone:
+          res = RewindResult(targetEntryId: targetId)
+          res.branchMoved = rt.session.branchTo(targetId)
+          if not res.branchMoved:
+            res.errorMessage = "Could not move the session branch."
+        else:
+          res = applyRewind(rt.session, storeOpt.get, plan, moveFiles = true)
+        for file in res.files:
+          vp.printAboveDock("  " & $file.status & "  " & file.displayPath &
+            (if file.reason.len > 0: " — " & file.reason else: ""))
+        if res.errorMessage.len > 0:
+          vp.printAboveDock("  " & styleRed("✗ " & res.errorMessage))
+        elif res.branchMoved:
+          rt.restoreSessionState()
+          vp.restoreTranscript()
+          vp.printAboveDock("  " & styleGreen("✓ Rewound to ") & styleBold(targetId))
       of "/fork":
         var targetId = arg.strip()
         if targetId.len == 0:

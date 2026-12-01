@@ -1,7 +1,7 @@
 # Headless JSONL RPC mode (`ni --mode rpc`) compatible with Pi's stdin/stdout embedding protocol.
 
 import std/[deques, json, options, strutils, tables]
-import ./[types, config, provider, tools, skills, session, agent, tui, utf8]
+import ./[types, config, provider, tools, skills, session, agent, tui, file_snapshots, rewind, utf8]
 
 type
   RpcInputKind = enum
@@ -469,6 +469,70 @@ proc runRpcMode*(rt: AgentRuntime): int =
         writeRpcLine(rpcOk(reqId, cmdType, %*{"cancelled": false, "sessionId": rt.session.id}))
       except IOError, OSError:
         writeRpcLine(rpcErr(reqId, cmdType, getCurrentExceptionMsg()))
+
+    of "rewind":
+      let entryId = cmdNode{"entryId"}.getStr("")
+      if entryId.len == 0:
+        writeRpcLine(rpcErr(reqId, cmdType, "entryId is required"))
+      elif not rt.session.indexById.hasKey(entryId):
+        writeRpcLine(rpcErr(reqId, cmdType, "Unknown session entry: " & entryId))
+      else:
+        let moveFiles = cmdNode{"files"}.getBool(true)
+        let force = cmdNode{"force"}.getBool(false)
+        let dryRun = cmdNode{"dryRun"}.getBool(false)
+        try:
+          if not moveFiles:
+            let moved = if dryRun: false else: rt.session.branchTo(entryId)
+            var data = %*{
+              "entryId": entryId, "dryRun": dryRun, "filesMoved": false,
+              "branchMoved": moved, "error": "", "files": newJArray()
+            }
+            if not dryRun and not moved:
+              data["error"] = %"Could not move the session branch."
+            if moved:
+              rt.restoreSessionState()
+            writeRpcLine(rpcOk(reqId, cmdType, data))
+          else:
+            let storeOpt = openFileSnapshotStore(rt.session)
+            if storeOpt.isNone:
+              let moved = if dryRun: false else: rt.session.branchTo(entryId)
+              var data = %*{
+                "entryId": entryId, "dryRun": dryRun, "filesMoved": false,
+                "branchMoved": moved, "error": "", "files": newJArray()
+              }
+              if not dryRun and not moved:
+                data["error"] = %"Could not move the session branch."
+              if moved:
+                rt.restoreSessionState()
+              writeRpcLine(rpcOk(reqId, cmdType, data))
+            else:
+              let plan = planRewind(rt.session, storeOpt.get, entryId)
+              let res = applyRewind(rt.session, storeOpt.get, plan,
+                force = force, dryRun = dryRun, moveFiles = true)
+              if res.branchMoved:
+                rt.restoreSessionState()
+              writeRpcLine(rpcOk(reqId, cmdType, resultToJson(res)))
+        except CatchableError as e:
+          writeRpcLine(rpcErr(reqId, cmdType, e.msg))
+
+    of "get_rewind_plan":
+      let entryId = cmdNode{"entryId"}.getStr("")
+      if entryId.len == 0:
+        writeRpcLine(rpcErr(reqId, cmdType, "entryId is required"))
+      elif not rt.session.indexById.hasKey(entryId):
+        writeRpcLine(rpcErr(reqId, cmdType, "Unknown session entry: " & entryId))
+      else:
+        let storeOpt = openFileSnapshotStore(rt.session)
+        if storeOpt.isNone:
+          writeRpcLine(rpcOk(reqId, cmdType, %*{
+            "entryId": entryId, "actions": newJArray(), "skipped": newJArray()
+          }))
+        else:
+          try:
+            let plan = planRewind(rt.session, storeOpt.get, entryId)
+            writeRpcLine(rpcOk(reqId, cmdType, planToJson(plan)))
+          except CatchableError as e:
+            writeRpcLine(rpcErr(reqId, cmdType, e.msg))
 
     of "get_fork_messages":
       let messages = newJArray()

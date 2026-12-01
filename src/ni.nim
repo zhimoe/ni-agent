@@ -1,7 +1,7 @@
 # CLI entry point for `ni` coding agent (`ni`, `ni mcp ...`, `ni auth ...`).
 
 import std/[json, options, os, strutils, tables]
-import ./ni/[types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, sandbox, subagents, subagent_worker, utf8, release_info]
+import ./ni/[types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, sandbox, subagents, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info]
 
 type CliArgumentError = object of ValueError
 
@@ -24,6 +24,10 @@ ni v""" & NiVersion & """ — Minimal, extensible coding agent in Nim (Pi config
 
 Usage:
   ni [options] [--] [@files...] [prompt...]
+  ni log [--session <id|path>] [--json]
+  ni rewind <entry-id> [--session <id|path>] [--no-files] [--force] [--dry-run]
+  ni checkpoint export <session> <dir>
+  ni checkpoint import <dir> [--force]
   ni mcp <list|add|remove> [options]
   ni auth <login|logout|check> [options]
 
@@ -380,6 +384,240 @@ proc runMcpSubcommand(args: seq[string]): int =
     stderr.writeLine("Unknown mcp command: " & action)
     return 1
 
+# Subcommands: session log, file rewind, checkpoints
+
+proc cliSessionsRoot(cwd, agentDirOv, sessionDirOv: string): string =
+  let agentDir = getAgentDir(agentDirOv)
+  let cfg = loadConfigBundle(cwd, agentDir, projectTrusted = false, loadContext = false)
+  resolveSessionsRoot(cfg, sessionDirOv)
+
+proc cliSessionPath(sessionsRoot, cwd, spec: string): string =
+  if spec.strip().len > 0:
+    let found = findSessionByIdOrPath(sessionsRoot, cwd, spec.strip())
+    if found.isNone:
+      raise newException(IOError, "Session not found: " & spec)
+    return found.get
+  let sessions = listSessions(sessionsRoot, cwd)
+  if sessions.len == 0:
+    raise newException(IOError, "No saved sessions for this workspace.")
+  sessions[0].filePath
+
+proc runLogSubcommand(args: seq[string]): int =
+  var sessionSpec, agentDirOv, sessionDirOv = ""
+  var asJson = false
+  var i = 0
+  while i < args.len:
+    case args[i]
+    of "--session": sessionSpec = optionValue(args, i)
+    of "--session-dir": sessionDirOv = optionValue(args, i)
+    of "--agent-dir": agentDirOv = optionValue(args, i)
+    of "--json": asJson = true
+    of "-h", "--help":
+      printCliHelp()
+      return 0
+    else:
+      stderr.writeLine("Unknown log option: " & args[i])
+      return 1
+    inc i
+  let cwd = normalizedPath(getCurrentDir())
+  try:
+    let sessionsRoot = cliSessionsRoot(cwd, agentDirOv, sessionDirOv)
+    let path = cliSessionPath(sessionsRoot, cwd, sessionSpec)
+    let sm = loadSessionFile(path, persist = false)
+    defer: sm.close()
+    if asJson:
+      stdout.writeLine(encodeJsonUtf8(sessionTreeToJson(sm)))
+    else:
+      stdout.writeLine("Session " & sm.id)
+      stdout.writeLine("File    " & sm.filePath)
+      stdout.writeLine("Cwd     " & sm.cwd)
+      let items = sm.buildSessionTreeItems()
+      if items.len == 0:
+        stdout.writeLine("(empty)")
+      for item in items:
+        var line = "  ".repeat(min(8, item.depth)) & "[" & item.entryId & "] " &
+          item.roleLabel & "  " & item.preview
+        if item.isActivePath:
+          line.add("  ●")
+        if item.isCurrentLeaf:
+          line.add("  ← leaf")
+        stdout.writeLine(line)
+    return 0
+  except CatchableError as e:
+    stderr.writeLine("Error: " & e.msg)
+    return 1
+
+proc runRewindSubcommand(args: seq[string]): int =
+  var sessionSpec, agentDirOv, sessionDirOv, entryId = ""
+  var noFiles, force, dryRun, asJson = false
+  var i = 0
+  while i < args.len:
+    case args[i]
+    of "--session": sessionSpec = optionValue(args, i)
+    of "--session-dir": sessionDirOv = optionValue(args, i)
+    of "--agent-dir": agentDirOv = optionValue(args, i)
+    of "--no-files": noFiles = true
+    of "--force": force = true
+    of "--dry-run": dryRun = true
+    of "--json": asJson = true
+    of "-h", "--help":
+      printCliHelp()
+      return 0
+    else:
+      if args[i].startsWith("-"):
+        stderr.writeLine("Unknown rewind option: " & args[i])
+        return 1
+      if entryId.len == 0:
+        entryId = args[i].strip()
+      else:
+        stderr.writeLine("Unexpected rewind argument: " & args[i])
+        return 1
+    inc i
+  if entryId.len == 0:
+    stderr.writeLine("Usage: ni rewind <entry-id> [--session <id|path>] [--no-files] [--force] [--dry-run]")
+    return 1
+  let cwd = normalizedPath(getCurrentDir())
+  try:
+    let sessionsRoot = cliSessionsRoot(cwd, agentDirOv, sessionDirOv)
+    let path = cliSessionPath(sessionsRoot, cwd, sessionSpec)
+    let sm = loadSessionFile(path, persist = true)
+    defer: sm.close()
+    if not sm.indexById.hasKey(entryId):
+      stderr.writeLine("Unknown session entry: " & entryId)
+      return 1
+
+    var rw: RewindResult
+    var plan: RewindPlan
+    var hasPlan = false
+    if noFiles:
+      rw = RewindResult(targetEntryId: entryId, dryRun: dryRun)
+      if not dryRun:
+        rw.branchMoved = sm.branchTo(entryId)
+        if not rw.branchMoved:
+          rw.errorMessage = "Could not move the session branch."
+    else:
+      let storeOpt = openFileSnapshotStore(sm)
+      if storeOpt.isSome and storeOpt.get.hasRewindJournal:
+        stderr.writeLine("Warning: a previous rewind did not finish. Journal: " &
+          storeOpt.get.journalPath)
+      if storeOpt.isNone:
+        rw = RewindResult(targetEntryId: entryId, dryRun: dryRun)
+        if not dryRun:
+          rw.branchMoved = sm.branchTo(entryId)
+          if not rw.branchMoved:
+            rw.errorMessage = "Could not move the session branch."
+      else:
+        plan = planRewind(sm, storeOpt.get, entryId)
+        hasPlan = true
+        rw = applyRewind(sm, storeOpt.get, plan, force = force, dryRun = dryRun, moveFiles = true)
+
+    if asJson:
+      stdout.writeLine(encodeJsonUtf8(resultToJson(rw)))
+    else:
+      let prefix = if dryRun: "Rewind plan for " else: "Rewind to "
+      var suffix = ""
+      if hasPlan:
+        suffix = " (" & planSummary(plan) & ")"
+      stdout.writeLine(prefix & entryId & suffix)
+      for file in rw.files:
+        stdout.writeLine("  " & $file.status & "  " & file.displayPath &
+          (if file.reason.len > 0: " — " & file.reason else: ""))
+      if not dryRun:
+        stdout.writeLine(if rw.branchMoved: "Branch moved to " & entryId
+                         else: "Branch was not moved.")
+      if rw.errorMessage.len > 0:
+        stderr.writeLine("Error: " & rw.errorMessage)
+        return 1
+    for file in rw.files:
+      if file.status == rfsFailed:
+        return 1
+    return 0
+  except CatchableError as e:
+    stderr.writeLine("Error: " & e.msg)
+    return 1
+
+proc runCheckpointSubcommand(args: seq[string]): int =
+  if args.len == 0 or args[0] in ["-h", "--help"]:
+    printCliHelp()
+    return 0
+  let action = args[0].toLowerAscii()
+  var agentDirOv, sessionDirOv, cwdOv = ""
+  var force, asJson = false
+  var positional: seq[string] = @[]
+  var i = 1
+  while i < args.len:
+    case args[i]
+    of "--agent-dir": agentDirOv = optionValue(args, i)
+    of "--session-dir": sessionDirOv = optionValue(args, i)
+    of "--cwd": cwdOv = optionValue(args, i)
+    of "--force": force = true
+    of "--json": asJson = true
+    of "-h", "--help":
+      printCliHelp()
+      return 0
+    else:
+      if args[i].startsWith("-"):
+        stderr.writeLine("Unknown checkpoint option: " & args[i])
+        return 1
+      positional.add(args[i])
+    inc i
+
+  let baseCwd = normalizedPath(getCurrentDir())
+  let cwd = if cwdOv.len > 0: normalizedPath(resolvePathFrom(cwdOv, baseCwd)) else: baseCwd
+  try:
+    let sessionsRoot = cliSessionsRoot(cwd, agentDirOv, sessionDirOv)
+    case action
+    of "export":
+      if positional.len < 2:
+        stderr.writeLine("Usage: ni checkpoint export <session> <dir>")
+        return 1
+      let path = cliSessionPath(sessionsRoot, cwd, positional[0])
+      let outDir = resolvePathFrom(positional[1], cwd)
+      let sm = loadSessionFile(path, persist = false)
+      defer: sm.close()
+      let res = exportCheckpoint(sm, openFileSnapshotStore(sm), outDir)
+      if asJson:
+        stdout.writeLine(encodeJsonUtf8(%*{
+          "sessionId": res.sessionId,
+          "path": res.path,
+          "bytes": res.sessionBytes,
+          "blobs": res.blobs,
+          "redactedSession": res.redactedSession,
+          "skippedSecrets": res.skippedSecrets
+        }))
+      else:
+        stdout.writeLine("Exported session " & res.sessionId & " to " & res.path)
+        stdout.writeLine("  " & $res.sessionBytes & " session bytes, " & $res.blobs & " snapshot blob(s)")
+        if res.redactedSession:
+          stdout.writeLine("  Session text was redacted for known secret patterns.")
+        if res.skippedSecrets.len > 0:
+          stdout.writeLine("  Skipped " & $res.skippedSecrets.len & " snapshot blob(s) containing secrets.")
+      return 0
+    of "import":
+      if positional.len < 1:
+        stderr.writeLine("Usage: ni checkpoint import <dir> [--force]")
+        return 1
+      let dir = resolvePathFrom(positional[0], cwd)
+      let res = importCheckpoint(dir, sessionsRoot, cwd, force)
+      if asJson:
+        stdout.writeLine(encodeJsonUtf8(%*{
+          "sessionId": res.sessionId,
+          "originalSessionId": res.originalSessionId,
+          "sessionPath": res.sessionPath,
+          "renamed": res.renamed
+        }))
+      else:
+        stdout.writeLine("Imported session " & res.sessionId & " into " & res.sessionPath)
+        if res.renamed:
+          stdout.writeLine("  Renamed from " & res.originalSessionId & " because that ID already exists.")
+      return 0
+    else:
+      stderr.writeLine("Unknown checkpoint command: " & action)
+      return 1
+  except CatchableError as e:
+    stderr.writeLine("Error: " & e.msg)
+    return 1
+
 # Main CLI entry
 
 proc main(): int =
@@ -398,6 +636,12 @@ proc main(): int =
       return runMcpSubcommand(rawArgs[1 .. ^1])
     of "auth":
       return runAuthSubcommand(rawArgs[1 .. ^1])
+    of "log":
+      return runLogSubcommand(rawArgs[1 .. ^1])
+    of "rewind":
+      return runRewindSubcommand(rawArgs[1 .. ^1])
+    of "checkpoint":
+      return runCheckpointSubcommand(rawArgs[1 .. ^1])
     else:
       discard
 

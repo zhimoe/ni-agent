@@ -19,7 +19,11 @@ RPC reads stdin on a dedicated thread. The agent thread processes prompt control
 | `src/ni/trust.nim` | Resolve project trust and enforce workspace and command permissions. |
 | `src/ni/types.nim` | Define messages, content blocks, stream events, and Pi v3 JSON codecs. |
 | `src/ni/provider.nim` | Register provider adapters, stream SSE responses, resolve credentials, and retry eligible requests. |
-| `src/ni/tools.nim` | Register workspace tools and handle file edits, shell execution, search, and deferred tool discovery. |
+| `src/ni/tools.nim` | Register workspace tools and handle file edits, shell execution, search, and deferred tool discovery. `write`/`edit` return raw before/after mutations for snapshots. |
+| `src/ni/file_snapshots.nim` | Store content-addressed before/after file snapshots beside a session JSONL; maintain the change index and rewind journal. |
+| `src/ni/rewind.nim` | Compute LCA undo/redo plans and restore/delete tracked files before moving the session branch. |
+| `src/ni/checkpoint.nim` | Export and import session + snapshot bundles, redacting known secret patterns. |
+| `src/ni/sha256.nim` | Pure Nim SHA-256 for content addressing. |
 | `src/ni/mcp.nim` | Connect to stdio and Streamable HTTP MCP servers and expose their tools and resources. |
 | `src/ni/skills.nim` | Discover skills and prompt templates and expand their arguments. |
 | `src/ni/prompt.nim` | Assemble tools, instructions, project context, skills, and MCP metadata into the system prompt. |

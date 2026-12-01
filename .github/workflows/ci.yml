@@ -69,6 +69,10 @@ jobs:
         if: runner.os != 'Windows'
         run: python3 tests/check_tui_scroll.py "$PWD/ni"
 
+      - name: PTY rewind regression
+        if: runner.os != 'Windows'
+        run: python3 tests/check_tui_rewind.py "$PWD/ni"
+
       - name: Native Windows console regression
         if: runner.os == 'Windows'
         shell: pwsh

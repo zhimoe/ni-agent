@@ -1,7 +1,7 @@
 # Core multi-turn Agent runtime: @file expansion, context compaction, streaming LLM turns, and tool execution loop.
 
 import std/[algorithm, base64, hashes, json, monotimes, options, os, sets, strutils, tables, times]
-import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, subagents, loopguard, utf8]
+import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, subagents, loopguard, file_snapshots, utf8]
 
 const MaxAgentTurnsPerRun* = 64
 const EmptyReplyNudge* = "Continue the task. Your previous reply was empty; if the work is complete, briefly confirm what changed."
@@ -33,6 +33,7 @@ type
       streamEvent*: StreamEvent
     of aekMessage:
       observedMessage*: AgentMessage
+      observedEntryId*: string
     of aekToolStart:
       toolCallId*: string
       toolName*: string
@@ -488,10 +489,10 @@ proc emitQueueUpdate*(rt: AgentRuntime, onEvent: AgentEventCallback) =
     for prompt in rt.followUpQueue: ev.queuedFollowUps.add(prompt.text)
     onEvent(ev)
 
-proc appendObservedMessage(rt: AgentRuntime, msg: AgentMessage, onEvent: AgentEventCallback) =
-  discard rt.session.appendMessage(msg)
+proc appendObservedMessage(rt: AgentRuntime, msg: AgentMessage, onEvent: AgentEventCallback): string =
+  result = rt.session.appendMessage(msg)
   if not onEvent.isNil:
-    onEvent(AgentEvent(kind: aekMessage, observedMessage: msg))
+    onEvent(AgentEvent(kind: aekMessage, observedMessage: msg, observedEntryId: result))
 
 proc appendQueuedPrompts(rt: AgentRuntime, queue: var seq[QueuedPrompt], mode: QueueMode,
                          onEvent: AgentEventCallback): bool =
@@ -500,7 +501,7 @@ proc appendQueuedPrompts(rt: AgentRuntime, queue: var seq[QueuedPrompt], mode: Q
   let count = if mode == qmAll: queue.len else: 1
   for i in 0 ..< count:
     let prompt = queue[i]
-    rt.appendObservedMessage(rt.buildUserPromptMessage(prompt.text, extraImages = prompt.images), onEvent)
+    discard rt.appendObservedMessage(rt.buildUserPromptMessage(prompt.text, extraImages = prompt.images), onEvent)
   if mode == qmAll:
     queue.setLen(0)
   else:
@@ -564,7 +565,8 @@ proc runPrompt*(
   discard rt.session.writePromptIdentity(promptIdentity)
   let userMsg = if literalPrompt: newUserMessage(rawPrompt)
     else: rt.buildUserPromptMessage(rawPrompt, explicitFiles, extraImages)
-  rt.appendObservedMessage(userMsg, onEvent)
+  discard rt.appendObservedMessage(userMsg, onEvent)
+  let snapshotStore = openFileSnapshotStore(rt.session)
 
   var turns = 0
   var emptyReplyRetries = 0
@@ -645,7 +647,7 @@ proc runPrompt*(
         onEvent(AgentEvent(kind: aekNotice,
           text: "Model returned an empty reply; asking it to continue (" &
             $emptyReplyRetries & "/" & $rt.cfg.settings.emptyReply.maxRetries & ")."))
-      rt.appendObservedMessage(newUserMessage(EmptyReplyNudge), onEvent)
+      discard rt.appendObservedMessage(newUserMessage(EmptyReplyNudge), onEvent)
       continue
     if assistantMsg.stopReason == srStop and not hasVisibleText and not hasToolCalls and
         emptyReplyRetries > 0 and not turnAbort.aborted and not onEvent.isNil:
@@ -698,7 +700,7 @@ proc runPrompt*(
         let abortedOut = ToolOutput(content: @[textBlock("Tool execution cancelled by user")], isError: true)
         let toolMessage = newToolResultMessage(tc.id, tc.name, abortedOut)
         toolResults.add(toolMessage)
-        rt.appendObservedMessage(toolMessage, onEvent)
+        discard rt.appendObservedMessage(toolMessage, onEvent)
         continue
 
       if not onEvent.isNil:
@@ -731,9 +733,18 @@ proc runPrompt*(
         onEvent(AgentEvent(kind: aekToolEnd, endToolCallId: tc.id, endToolName: tc.name, toolOutput: outp,
           toolDurationMs: (getMonoTime() - toolStarted).inMilliseconds))
 
+      var prepared: PreparedChanges = nil
+      if snapshotStore.isSome and rt.session.persist and outp.mutations.len > 0:
+        try:
+          prepared = snapshotStore.get.prepare(tc.id, tc.name, rt.session.cwd, rt.security, outp.mutations)
+        except CatchableError as e:
+          snapshotStore.get.diagnostics.add("Snapshot capture failed: " & e.msg)
+
       let toolMessage = newToolResultMessage(tc.id, tc.name, outp)
       toolResults.add(toolMessage)
-      rt.appendObservedMessage(toolMessage, onEvent)
+      let toolEntryId = rt.appendObservedMessage(toolMessage, onEvent)
+      if prepared != nil:
+        snapshotStore.get.commit(toolEntryId, prepared)
 
       if loopAborted:
         for skippedIndex in toolIndex + 1 ..< toolCalls.len:
@@ -743,7 +754,7 @@ proc runPrompt*(
             isError: true)
           let skippedMessage = newToolResultMessage(skipped.id, skipped.name, skippedOut)
           toolResults.add(skippedMessage)
-          rt.appendObservedMessage(skippedMessage, onEvent)
+          discard rt.appendObservedMessage(skippedMessage, onEvent)
         break
 
     if not onEvent.isNil:

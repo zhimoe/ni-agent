@@ -1,6 +1,6 @@
 # Built-in coding agent tools (read, write, edit, bash, powershell, grep, find, ls, ask_question, tool_search).
 
-import std/[algorithm, base64, json, monotimes, os, osproc, sets, streams, strtabs, strutils, tables, times]
+import std/[algorithm, base64, json, monotimes, options, os, osproc, sets, streams, strtabs, strutils, tables, times]
 when defined(windows):
   import std/winlean
 else:
@@ -412,12 +412,33 @@ proc execWriteTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   if deny.len > 0:
     return errorOutput(deny)
 
+  var before: Option[string] = none(string)
+  var skipped = ""
+  if fileExists(fullPath):
+    try:
+      if getFileSize(fullPath) > MaxFileSnapshotBytes:
+        skipped = "file exceeds the snapshot size limit"
+      else:
+        before = some(readFile(fullPath))
+    except CatchableError:
+      skipped = "could not read the previous file contents"
+  if skipped.len == 0 and content.len > MaxFileSnapshotBytes:
+    skipped = "new contents exceed the snapshot size limit"
+
   try:
     let dir = parentDir(fullPath)
     if dir.len > 0 and not dirExists(dir):
       createDir(dir)
     writeFile(fullPath, content)
-    return okTextOutput("Successfully wrote " & $content.len & " bytes to " & rawPath)
+    var outp = okTextOutput("Successfully wrote " & $content.len & " bytes to " & rawPath)
+    outp.mutations = @[FileMutation(
+      path: fullPath,
+      displayPath: rawPath,
+      before: before,
+      after: (if skipped.len == 0: some(content) else: none(string)),
+      skippedReason: skipped
+    )]
+    return outp
   except CatchableError as e:
     return errorOutput("Failed to write " & rawPath & ": " & e.msg)
 
@@ -622,7 +643,19 @@ proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   except CatchableError as e:
     return errorOutput("Failed to write edited file " & rawPath & ": " & e.msg)
 
-  okTextOutput("Successfully replaced " & $edits.len & " block(s) in " & rawPath & ".", diff = diffText)
+  var outp = okTextOutput("Successfully replaced " & $edits.len & " block(s) in " & rawPath & ".", diff = diffText)
+  let skipped = if rawFile.len > MaxFileSnapshotBytes or finalText.len > MaxFileSnapshotBytes:
+      "file exceeds the snapshot size limit"
+    else:
+      ""
+  outp.mutations = @[FileMutation(
+    path: fullPath,
+    displayPath: rawPath,
+    before: (if skipped.len == 0: some(rawFile) else: none(string)),
+    after: (if skipped.len == 0: some(finalText) else: none(string)),
+    skippedReason: skipped
+  )]
+  outp
 
 # 4. `bash` & `powershell` tools (cross-platform POSIX + native Windows Git Bash & PowerShell)
 
