@@ -1,0 +1,109 @@
+# Goal sidecar and verifier loop tests.
+
+import std/[json, os, sequtils, strutils, tables, unittest]
+import ../src/ni/[types, config, trust, provider, tools, mcp, session, agent, goal]
+
+suite "Goal state":
+  test "goal sidecar saves, reloads, and cancels without touching JSONL":
+    let tmp = getTempDir() / ("ni_goal_state_" & $nowUnixMs())
+    createDir(tmp)
+    defer: removeDir(tmp)
+    let ws = tmp / "ws"
+    let sessions = tmp / "sessions"
+    createDir(ws)
+    let sess = newSessionManager(ws, sessions, persist = true)
+    let start = sess.appendMessage(newUserMessage("start"))
+    let sessionPath = sess.filePath
+    let jsonlBefore = readFile(sessionPath)
+    var store = openGoalStore(sess)
+    store.setGoal("tests pass", start)
+    check store.isArmed()
+    let sidecar = goalSidecarPath(sess)
+    check fileExists(sidecar)
+    check readFile(sess.filePath) == jsonlBefore
+    sess.close()
+
+    let reopened = loadSessionFile(sessionPath, persist = false)
+    var loaded = openGoalStore(reopened)
+    check loaded.state.goal == "tests pass"
+    check loaded.state.startEntryId == start
+    loaded.cancelGoal()
+    check loaded.state.status == gsCancelled
+    reopened.close()
+
+  test "in-memory goal has no sidecar":
+    let tmp = getTempDir() / ("ni_goal_memory_" & $nowUnixMs())
+    createDir(tmp)
+    defer: removeDir(tmp)
+    let sess = newSessionManager(tmp, "", persist = false)
+    defer: sess.close()
+    let store = openGoalStore(sess)
+    store.setGoal("memory goal", sess.appendMessage(newUserMessage("start")))
+    check store.isArmed()
+    check goalSidecarPath(sess).len == 0
+
+suite "Goal verifier loop":
+  test "failed checks feed back and a satisfying check retires the goal":
+    let tmp = getTempDir() / ("ni_goal_loop_" & $nowUnixMs())
+    createDir(tmp)
+    defer: removeDir(tmp)
+    let agentDir = tmp / "agent"
+    let ws = tmp / "ws"
+    createDir(agentDir)
+    createDir(ws)
+    saveApiKeyCredential(agentDir, "deepseek", "sk-mock-goal")
+
+    var verifierCalls = 0
+    var mainCalls = 0
+    var bodies: seq[JsonNode] = @[]
+    let transport: HttpStreamTransport = proc(
+      url, httpMethod: string,
+      headers: Table[string, string],
+      body, proxyUrl: string,
+      timeoutMs: int,
+      abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      let payload = parseJson(body)
+      bodies.add(payload)
+      let system = payload{"messages"}[0]{"content"}.getStr("")
+      if "strict completion verifier" in system:
+        inc verifierCalls
+        let satisfied = verifierCalls >= 2
+        let verdict = %*{"satisfied": satisfied, "confidence": 0.9,
+          "feedback": (if satisfied: "" else: "the tests have not run yet")}
+        let content = $verdict
+        onLine("data: " & $(%*{"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]}))
+      else:
+        inc mainCalls
+        let content = if mainCalls == 1: "claimed done" else: "fixed and verified"
+        onLine("data: " & $(%*{"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]}))
+      onLine("data: [DONE]")
+      HttpStreamResponse(statusCode: 200)
+
+    let cfg = loadConfigBundle(ws, agentDir)
+    let provReg = newProviderRegistry(cfg, transport)
+    let toolReg = newToolRegistry(@[])
+    let mcpMgr = McpManager(servers: initOrderedTable[string, McpServerSession](),
+      diagnostics: @[], workspaceRoot: ws)
+    let sess = newSessionManager(ws, tmp / "sessions", persist = true)
+    defer: sess.close()
+    let sec = newSecurityPolicy(ws, agentDir, smBalanced)
+    let (model, _) = provReg.resolveModel(cfg, "deepseek/deepseek-reasoner")
+    let rt = newAgentRuntime(cfg = cfg, providerRegistry = provReg, toolRegistry = toolReg,
+      mcpManager = mcpMgr, skills = @[], security = sec, session = sess,
+      initialModel = model, thinkingLevel = tlOff)
+    check rt.setGoal("make the tests pass")
+    var notices: seq[string]
+    let finalMsg = rt.runPrompt(goalKickoffPrompt("make the tests pass"),
+      onEvent = proc(ev: AgentEvent) =
+        if ev.kind == aekNotice: notices.add(ev.text))
+    check finalMsg.stopReason == srStop
+    check collectText(finalMsg.assistantBlocks) == "fixed and verified"
+    check mainCalls == 2
+    check verifierCalls == 2
+    check rt.goalStore.state.status == gsSatisfied
+    check notices.anyIt("not yet satisfied" in it)
+    check notices.anyIt("satisfied" in it)
+    check rt.goalStore.state.checks.len == 2
+    check bodies.len == 4

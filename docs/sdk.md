@@ -65,6 +65,19 @@ let result = agent.rewind(entryId, files = true, force = false)
 
 `rewind` uses the same file-snapshot sidecar as the CLI/TUI. `prompt` uses literal text; it does not expand `@file` references. Read or attach files explicitly.
 
+## Goals
+
+```nim
+discard agent.setGoal("make the test suite pass")
+let state = agent.goal()          # JSON null when none is set
+# After prompt(), an armed goal runs its verifier and may continue the turn.
+agent.pauseGoal()
+agent.resumeGoal()
+agent.cancelGoal()
+```
+
+The verifier is a zero-tool model call. Goal state is stored in `<session>.jsonl.goal`; `persist = false` keeps it in memory. Tool output and verifier evidence use the same taint and redaction policy as normal prompts.
+
 ## Relationship to ACP and HTTP
 
 `ni --acp` and `ni serve` use the same runtime factory underneath. They are separate transports; the SDK is the in-process facade. Do not import adapter modules from an embedded program.

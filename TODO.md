@@ -7,6 +7,9 @@
 - [x] **文件级 Rewind 与 Checkpoint**。`write`/`edit` 记录 before/after 快照，`ni rewind` 按 LCA 撤销/重放文件改动，默认跳过用户后改的文件；支持 `ni log`、`ni checkpoint export/import`、TUI `/rewind` 和 RPC `rewind`。
 - [x] **进阶子 Agent**。Markdown profiles（`general`/`explore` 内置，用户与项目目录可扩展）、background 报告、Git worktree 隔离、JSON Schema 结构化报告、context fork，以及权限/工具收紧。子会话持久化并链接父会话。
 - [x] **子 Agent 续跑与嵌套**。`send_agent` 可向运行中或已完成的 worker 追加任务；worker 复用原会话和工作区，运行中的任务按顺序续跑。带 `spawn: true` 的 profile 可再派发一层子 Agent，总深度上限为 2，权限和工具继续逐层收紧。
+- [x] **不可信内容 taint 与密钥脱敏**。文件、Shell、MCP、子 Agent 和 hook 输出在模型请求中包入 `<untrusted-data>`；常见 token、Bearer 和私钥块在写入会话/事件前替换。实现见 `redaction.nim`、`taint.nim`。
+- [x] **Shell hooks v1**。用户级 `user_prompt` / `before_tool` / `after_tool` / `stop` hooks，支持拒绝、结果追加/替换和 stop 继续；受 sandbox、超时、环境白名单和项目信任约束。
+- [x] **Goal Mode 与 verifier**。`/goal`、`--goal`、RPC/HTTP/SDK/ACP 入口；goal 状态放 sidecar，零工具 verifier 基于工具、文件和 diff 证据判定，不满足时带反馈继续。
 - [ ] **Windows ACP/HTTP 实机验收**。`check_acp.py` 与 `check_http.py` 已去掉 POSIX 专用等待方式，并在 CI 的 Windows runner 中加入入口；仍需在原生 Windows 上确认 ACP 管道、HTTP 端口发现和权限对话框，并记录结果。
 - [x] **嵌入 SDK、ACP 与 HTTP**。`src/ni/sdk.nim` 提供无 TTY 的 `NiAgent` facade 和示例；`ni --acp` 同进程协商 ACP v1/v2（Zed 1.30.2 实机验收通过，见 `docs/acp-acceptance.md`）；`ni serve` 提供 loopback HTTP API、SSE 事件 ID/`Last-Event-ID` 重放、每会话 worker、Bearer token、409 busy、权限对话框和优雅关闭。
 - [x] **`Ctrl+R` 输入历史搜索**。按内容搜索过去的提示或 `!` 命令。再次按 `Ctrl+R` 查看更早的结果，`Enter` 将选中项带回编辑器，`Esc` 恢复原草稿。

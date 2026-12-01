@@ -1,7 +1,7 @@
 # Portable session + file-snapshot checkpoints (directory bundles).
 
 import std/[json, options, os, sets, strutils, tempfiles, times]
-import ./[types, config, session, file_snapshots, sha256, release_info, utf8]
+import ./[types, config, session, file_snapshots, sha256, release_info, utf8, redaction]
 
 const
   CheckpointFormat* = "ni-checkpoint"
@@ -24,22 +24,11 @@ type
     originalSessionId*: string
     renamed*: bool
 
-const SecretPatterns = [
-  "sk-ant-", "sk-proj-", "sk_live_", "ghp_", "gho_", "ghs_", "ghu_",
-  "github_pat_", "glpat-", "xoxb-", "xoxp-", "AKIA", "AIza", "-----BEGIN "
-]
-
 proc looksLikeSecret*(text: string): bool =
-  for pattern in SecretPatterns:
-    if pattern in text:
-      return true
+  containsKnownSecret(text)
 
 proc redactKnownSecrets*(text: string): tuple[text: string, changed: bool] =
-  var redacted = text
-  for pattern in SecretPatterns:
-    if pattern in redacted:
-      redacted = redacted.replace(pattern, "[REDACTED:" & pattern.strip(chars = {'-', ' ', '_'}) & "]")
-  (redacted, redacted != text)
+  redactSecrets(text)
 
 proc writeJsonAtomic(path: string, node: JsonNode) =
   let dir = parentDir(path)

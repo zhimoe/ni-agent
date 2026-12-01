@@ -35,6 +35,10 @@ RPC reads stdin on a dedicated thread. The agent thread processes prompt control
 | `src/ni/subagent_worker.nim` | Private child entry point: profile tools, optional persisted session, sandbox, context fork, structured report validation, and follow-up frames. |
 | `src/ni/jsonschema.nim` | Validate structured sub-agent reports against a JSON Schema subset. |
 | `src/ni/worktree.nim` | Create, summarize, keep, and remove isolated Git worktrees. |
+| `src/ni/redaction.nim` | Detect known token formats and redact complete credentials from external text and structured reports. |
+| `src/ni/taint.nim` | Frame external tool output for provider requests without changing stored session text. |
+| `src/ni/hooks.nim` | Run user-scoped shell hooks for prompts, tool calls, and run-stop decisions. |
+| `src/ni/goal.nim` | Persist goal state beside the Pi JSONL file and expose the goal JSON codec. |
 | `src/ni/mcp.nim` | Connect to stdio and Streamable HTTP MCP servers and expose their tools and resources. |
 | `src/ni/skills.nim` | Discover skills and prompt templates and expand their arguments. |
 | `src/ni/prompt.nim` | Assemble tools, instructions, project context, skills, and MCP metadata into the system prompt. |

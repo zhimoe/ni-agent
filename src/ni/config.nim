@@ -42,6 +42,30 @@ type
     mode*: string
     inlineBudget*: int
 
+  SafetySettings* = object
+    taintData*: bool
+    redactSecrets*: bool
+
+  HookSpec* = object
+    matcher*: string
+    command*: string
+    timeoutMs*: int
+
+  HookSettings* = object
+    enabled*: bool
+    allowProject*: bool
+    userPrompt*: seq[HookSpec]
+    beforeTool*: seq[HookSpec]
+    afterTool*: seq[HookSpec]
+    stop*: seq[HookSpec]
+
+  GoalSettings* = object
+    enabled*: bool
+    maxChecksPerRun*: int
+    verifierModel*: string
+    evidenceBytes*: int
+    diffBytes*: int
+
   NiSettings* = object
     defaultProvider*: string
     defaultModel*: string
@@ -51,6 +75,9 @@ type
     defaultProjectTrust*: ProjectTrustMode
     defaultTools*: seq[string]
     codemode*: CodemodeSettings
+    safety*: SafetySettings
+    hooks*: HookSettings
+    goal*: GoalSettings
     sessionDir*: string
     compaction*: CompactionSettings
     httpProxy*: string
@@ -314,6 +341,10 @@ proc defaultSettings*(): NiSettings =
     defaultProjectTrust: ptmAsk,
     defaultTools: DefaultBuiltInTools,
     codemode: CodemodeSettings(mode: "on", inlineBudget: 3000),
+    safety: SafetySettings(taintData: true, redactSecrets: true),
+    hooks: HookSettings(enabled: true, allowProject: false),
+    goal: GoalSettings(enabled: true, maxChecksPerRun: 4, verifierModel: "",
+      evidenceBytes: 32 * 1024, diffBytes: 12 * 1024),
     sessionDir: "",
     compaction: CompactionSettings(enabled: true, reserveTokens: 16384, keepRecentTokens: 20000),
     httpProxy: "",
@@ -342,6 +373,19 @@ proc readJsonFileSafe*(path: string, diagnostics: var seq[string]): Option[JsonN
   except CatchableError as e:
     diagnostics.add("Failed to parse JSON file " & path & ": " & e.msg)
     return none(JsonNode)
+
+proc parseHookSpecs(node: JsonNode): seq[HookSpec] =
+  if node.isNil or node.kind != JArray:
+    return @[]
+  for item in node.items:
+    if item.kind != JObject:
+      continue
+    let command = item{"command"}.getStr("").strip()
+    if command.len == 0:
+      continue
+    let timeout = clamp(item{"timeout_ms"}.getInt(60_000), 100, 600_000)
+    result.add(HookSpec(matcher: item{"matcher"}.getStr("*"), command: command,
+      timeoutMs: timeout))
 
 proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUserScope: bool) =
   ## Merge one settings.json object into s; security-sensitive global settings apply only in user scope.
@@ -383,6 +427,41 @@ proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUs
       s.codemode.mode = cm["mode"].getStr()
     if cm.hasKey("inlineBudget") and cm["inlineBudget"].kind in {JInt, JFloat}:
       s.codemode.inlineBudget = cm["inlineBudget"].getInt(3000)
+
+  if isUserScope and node.hasKey("safety") and node["safety"].kind == JObject:
+    let safety = node["safety"]
+    if safety.hasKey("taintData") and safety["taintData"].kind == JBool:
+      s.safety.taintData = safety["taintData"].getBool()
+    if safety.hasKey("redactSecrets") and safety["redactSecrets"].kind == JBool:
+      s.safety.redactSecrets = safety["redactSecrets"].getBool()
+
+  if node.hasKey("hooks") and node["hooks"].kind == JObject:
+    let hooks = node["hooks"]
+    let loadHooks = isUserScope or (s.hooks.enabled and s.hooks.allowProject)
+    if loadHooks:
+      if isUserScope:
+        if hooks.hasKey("enabled") and hooks["enabled"].kind == JBool:
+          s.hooks.enabled = hooks["enabled"].getBool()
+        if hooks.hasKey("allowProject") and hooks["allowProject"].kind == JBool:
+          s.hooks.allowProject = hooks["allowProject"].getBool()
+      if s.hooks.enabled:
+        s.hooks.userPrompt.add(parseHookSpecs(hooks{"user_prompt"}))
+        s.hooks.beforeTool.add(parseHookSpecs(hooks{"before_tool"}))
+        s.hooks.afterTool.add(parseHookSpecs(hooks{"after_tool"}))
+        s.hooks.stop.add(parseHookSpecs(hooks{"stop"}))
+
+  if isUserScope and node.hasKey("goal") and node["goal"].kind == JObject:
+    let goal = node["goal"]
+    if goal.hasKey("enabled") and goal["enabled"].kind == JBool:
+      s.goal.enabled = goal["enabled"].getBool()
+    if goal.hasKey("maxChecksPerRun") and goal["maxChecksPerRun"].kind == JInt:
+      s.goal.maxChecksPerRun = clamp(goal["maxChecksPerRun"].getInt(), 1, 12)
+    if goal.hasKey("verifierModel") and goal["verifierModel"].kind == JString:
+      s.goal.verifierModel = goal["verifierModel"].getStr()
+    if goal.hasKey("evidenceBytes") and goal["evidenceBytes"].kind == JInt:
+      s.goal.evidenceBytes = clamp(goal["evidenceBytes"].getInt(), 4096, 256 * 1024)
+    if goal.hasKey("diffBytes") and goal["diffBytes"].kind == JInt:
+      s.goal.diffBytes = clamp(goal["diffBytes"].getInt(), 0, 128 * 1024)
 
   if node.hasKey("sessionDir") and node["sessionDir"].kind == JString:
     let rawDir = node["sessionDir"].getStr()

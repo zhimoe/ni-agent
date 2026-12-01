@@ -3,7 +3,7 @@
 import std/[asynchttpserver, asyncdispatch, asyncnet, atomics, httpcore, json, locks,
             net, options, os, strutils, sysrand, tables, times]
 import ./[types, config, trust, provider, session, agent, runtime_factory, event_json,
-          state_json, release_info, rewind, file_snapshots, utf8]
+          state_json, release_info, rewind, file_snapshots, utf8, goal]
 
 type
   ServeOptions = object
@@ -513,6 +513,42 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
           respondError(req, Http404, "Unknown dialog")
       else:
         respondError(req, Http404, "Not found")
+    of "goal":
+      let rt = session.bundle.rt
+      if parts.len == 5:
+        if req.reqMethod == HttpGet:
+          if rt.goalStore.isNil or not rt.goalStore.hasGoal():
+            respondJson(req, Http200, %*{"goal": newJNull()})
+          else:
+            respondJson(req, Http200, %*{"goal": rt.goalStore.state.goalToJson()})
+        elif req.reqMethod == HttpPost:
+          let body = try: parseJson(req.body)
+            except CatchableError:
+              respondError(req, Http400, "Invalid JSON body")
+              return
+          let text = body{"goal"}.getStr(body{"text"}.getStr("")).strip()
+          if text.len == 0:
+            respondError(req, Http400, "goal is required")
+          elif not rt.setGoal(text, body{"verifierModel"}.getStr("")):
+            respondError(req, Http400, "Goal mode is disabled in settings.")
+          else:
+            respondJson(req, Http200, %*{"goal": rt.goalStore.state.goalToJson()})
+        else:
+          respondError(req, Http405, "Method not allowed")
+      elif parts.len == 6 and req.reqMethod == HttpPost:
+        if rt.goalStore.isNil or not rt.goalStore.hasGoal():
+          respondError(req, Http404, "No goal is set")
+        else:
+          case parts[5].toLowerAscii()
+          of "cancel": rt.goalStore.cancelGoal()
+          of "pause": rt.goalStore.pauseGoal()
+          of "resume": rt.goalStore.resumeGoal()
+          else:
+            respondError(req, Http404, "Unknown goal action")
+            return
+          respondJson(req, Http200, %*{"goal": rt.goalStore.state.goalToJson()})
+      else:
+        respondError(req, (if parts.len == 6: Http405 else: Http404), "Not found")
     of "messages":
       if req.reqMethod != HttpGet:
         respondError(req, Http405, "Method not allowed")

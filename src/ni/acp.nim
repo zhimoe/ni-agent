@@ -2,7 +2,7 @@
 # One connection speaks exactly one negotiated version; business logic is shared.
 
 import std/[json, options, os, strutils]
-import ./[types, config, trust, provider, session, agent, runtime_factory, tools, release_info, utf8]
+import ./[types, config, trust, provider, session, agent, runtime_factory, tools, release_info, utf8, goal]
 
 const
   AcpProtocols = [1, 2]
@@ -559,6 +559,40 @@ proc handleSetConfigOption(state: AcpState, id: JsonNode, params: JsonNode) =
   except CatchableError as e:
     sendError(id, -32602, e.msg)
 
+proc handleGoal(state: AcpState, id: JsonNode, params: JsonNode) =
+  if state.session.isNil:
+    sendError(id, -32002, "No active session")
+    return
+  let rt = state.session.rt
+  if rt.goalStore.isNil:
+    sendError(id, -32603, "Goal store is unavailable")
+    return
+  let action = params{"action"}.getStr("get").toLowerAscii()
+  let text = params{"goal"}.getStr(params{"text"}.getStr(""))
+  case action
+  of "get":
+    discard
+  of "set", "arm":
+    if text.strip().len == 0:
+      sendError(id, -32602, "goal is required")
+      return
+    if not rt.setGoal(text, params{"verifierModel"}.getStr("")):
+      sendError(id, -32602, "Goal mode is disabled")
+      return
+  of "cancel":
+    rt.goalStore.cancelGoal()
+  of "pause":
+    rt.goalStore.pauseGoal()
+  of "resume":
+    rt.goalStore.resumeGoal()
+  else:
+    sendError(id, -32602, "Unknown goal action: " & action)
+    return
+  if rt.goalStore.hasGoal():
+    sendResult(id, %*{"goal": rt.goalStore.state.goalToJson()})
+  else:
+    sendResult(id, %*{"goal": newJNull()})
+
 proc handleRequest(state: AcpState, id: JsonNode, methodName: string, params: JsonNode) =
   if methodName == "initialize":
     handleInitialize(state, id, params)
@@ -592,6 +626,8 @@ proc handleRequest(state: AcpState, id: JsonNode, methodName: string, params: Js
     if not state.activeAbort.isNil:
       state.activeAbort.aborted = true
     sendResult(id, newJObject())
+  of "_ni/goal":
+    handleGoal(state, id, params)
   of "authenticate", "auth/login", "auth/logout":
     sendError(id, -32601, "Authentication is not supported")
   else:

@@ -111,6 +111,59 @@ Use `--tools read,grep,find,ls` to limit which tools the model can execute or `-
 
 The process sandbox uses Seatbelt on macOS and bubblewrap on Linux. Requests for a restricted mode fail when its platform backend is unavailable. The default `off` mode uses the existing tool approval policy.
 
+### Transcript safety
+
+Tool, file, Shell, MCP, sub-agent, and hook output is treated as external data. Before a provider request, Ni frames it as `<untrusted-data source="...">` and appends a system-prompt rule that says the contents are evidence, not instructions. Known token formats, `Bearer` tokens, and private-key blocks are redacted before they reach the session, events, hooks, or model; the session format stays Pi v3 JSONL. `ni checkpoint export` reuses the same redaction.
+
+```json
+{
+  "safety": {
+    "taintData": true,
+    "redactSecrets": true
+  }
+}
+```
+
+These settings are user-scoped; project settings cannot disable them. See [Transcript safety](docs/transcript-safety.md).
+
+### Hooks
+
+Hooks run a local shell command at lifecycle points without loading a plugin VM:
+
+```json
+{
+  "hooks": {
+    "before_tool": [
+      {"matcher": "bash,powershell", "command": "~/.pi/hooks/check-command.sh"}
+    ],
+    "after_tool": [
+      {"matcher": "write,edit", "command": "~/.pi/hooks/format.sh"}
+    ],
+    "stop": [
+      {"command": "~/.pi/hooks/test.sh", "timeout_ms": 300000}
+    ]
+  }
+}
+```
+
+`before_tool` can deny, `after_tool` can append or replace text, and a `stop` hook exiting with code 2 sends its stderr back to the agent. Hooks receive event JSON on stdin and `NI_HOOK_*` environment variables, run under the active sandbox, do not inherit API keys, and are covered by the same redaction and taint rules. Project hooks are ignored unless user settings set `hooks.allowProject`. See [Hooks](docs/hooks.md).
+
+### Goal mode
+
+`ni --goal "<completion condition>"` or `/goal <condition>` arms a goal. When the model finishes a turn without tool calls, a zero-tool verifier receives the goal, recent tool/file evidence, and the workspace diff, and returns a JSON verdict. A failed check is fed back into the run; a pass retires the goal. Goal state lives in `<session>.jsonl.goal`, so Pi JSONL stays unchanged, and is available through RPC (`get_goal`, `set_goal`), HTTP (`/v1/sessions/<id>/goal`), the SDK (`setGoal`, `goal`), and ACP (`_ni/goal`).
+
+```json
+{
+  "goal": {
+    "enabled": true,
+    "maxChecksPerRun": 4,
+    "verifierModel": ""
+  }
+}
+```
+
+`/goal` with no argument shows the current goal; `cancel`, `pause`, and `resume` manage it. See [Goal mode](docs/goal-mode.md).
+
 ### Subagents
 
 Start Ni with `./ni --subagents` and ask it to investigate or implement independent parts of the workspace in parallel. `spawn_agent` starts a worker, `send_agent` adds a follow-up task to a live worker, `list_agents` shows status, `wait_agent` returns results and usage, and `cancel_agent` stops a worker. In the TUI, `/agents` lists workers and `/agents send <id> <task>`, `/agents stop <id>`, or `/agents report <id>` manages them.
@@ -156,6 +209,10 @@ OAuth discovery supports dynamic client registration and a preconfigured `oauth.
 nimble test
 ```
 
-The test task rebuilds Ni and runs unit and integration tests. The integration tests use local mock servers and require Python 3.
+The test task rebuilds Ni and runs unit and integration tests. The integration tests use local mock servers and require Python 3. Safety, hooks, and goal-mode smoke tests can be run directly:
+
+```sh
+python3 tests/check_goal_hooks.py "$PWD/ni"
+```
 
 See the [0.5.0 feature checklist](docs/feature-checklist.md) for everyday workflows, verified behavior, and remaining gaps. The [CLI agent comparison](docs/cli-agent-comparison.md) covers the earlier audit and [TODO](TODO.md) tracks follow-up work. [Architecture](docs/architecture.md) describes the runtime and module layout. Ni is distributed under the [MIT License](LICENSE).

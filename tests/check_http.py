@@ -290,6 +290,16 @@ def main():
                 time.sleep(0.05)
             assert not (root / "denied-http.txt").exists()
 
+            status, goal = request(port, "POST", f"/v1/sessions/{session_id}/goal",
+                                   token="test-token", body={"goal": "all checks pass"})
+            assert status == 200 and goal["goal"]["status"] == "armed", goal
+            status, goal = request(port, "GET", f"/v1/sessions/{session_id}/goal",
+                                   token="test-token")
+            assert status == 200 and goal["goal"]["goal"] == "all checks pass", goal
+            status, goal = request(port, "POST", f"/v1/sessions/{session_id}/goal/cancel",
+                                   token="test-token")
+            assert status == 200 and goal["goal"]["status"] == "cancelled", goal
+
             status, messages = request(port, "GET", f"/v1/sessions/{session_id}/messages",
                                        token="test-token")
             assert status == 200 and messages["messages"], messages

@@ -101,7 +101,9 @@ proc runSubagentWorker*(): int =
     compaction: request.compaction,
     loopDetection: request.loopDetection,
     emptyReply: request.emptyReply,
-    securityMode: request.security
+    securityMode: request.security,
+    safety: SafetySettings(taintData: request.taintData,
+      redactSecrets: request.redactSecrets)
   )
   let cfg = ConfigBundle(cwd: cwd, agentDir: request.agentDir, settings: settings,
     customSystemPrompt: systemPrompt)

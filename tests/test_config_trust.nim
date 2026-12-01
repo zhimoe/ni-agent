@@ -1,6 +1,6 @@
 # Unit tests for Pi configuration loading, value interpolation, project trust, and runtime security policy.
 
-import std/[options, os, tables, unittest]
+import std/[json, options, os, tables, unittest]
 import ../src/ni/[types, config, trust, agent]
 
 proc makeTempTestDir(prefix: string): string =
@@ -28,6 +28,32 @@ suite "Config, Auth, Models, and Trust Security":
     check applyToolListSpec(defaults, ["+grep", "-bash"]) == @["read", "edit", "write", "grep"]
     check applyToolListSpec(defaults, ["read", "ls", "+find"]) == @["read", "ls", "find"]
     check applyToolListSpec(defaults, []) == newSeq[string]()
+
+  test "safety, goal, and hooks settings respect user/project scope":
+    var settings = defaultSettings()
+    let user = parseJson("""{
+      "safety": {"taintData": false, "redactSecrets": false},
+      "goal": {"maxChecksPerRun": 7, "verifierModel": "local/verifier"},
+      "hooks": {"allowProject": false, "before_tool": [
+        {"matcher": "read", "command": "echo allow"}]}
+    }""")
+    mergeSettingsNode(settings, user, getTempDir(), isUserScope = true)
+    check not settings.safety.taintData
+    check not settings.safety.redactSecrets
+    check settings.goal.maxChecksPerRun == 7
+    check settings.goal.verifierModel == "local/verifier"
+    check settings.hooks.beforeTool.len == 1
+
+    let project = parseJson("""{
+      "safety": {"taintData": false},
+      "hooks": {"before_tool": [{"matcher": "write", "command": "echo project"}]}
+    }""")
+    mergeSettingsNode(settings, project, getTempDir(), isUserScope = false)
+    check settings.hooks.beforeTool.len == 1
+    settings.hooks.allowProject = true
+    mergeSettingsNode(settings, project, getTempDir(), isUserScope = false)
+    check settings.hooks.beforeTool.len == 2
+    check not settings.safety.taintData  # still from the user test above
 
   test "settings.json, auth.json, models.json, and AGENTS.md discovery":
     let root = makeTempTestDir("cfg")

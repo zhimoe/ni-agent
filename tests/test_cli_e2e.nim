@@ -191,7 +191,8 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
         " \"Read note.txt and report its content\""
       )
       check pCode == 0
-      check "Found: NIM_SECRET_NUMBER=777" in pOut
+      check "NIM_SECRET_NUMBER=777" in pOut
+      check "untrusted-data" in pOut
       let (disabledOut, disabledCode) = execInWorkspace(
         quoteShell(niBin) &
         " -p --no-tools --no-session --model mocklocal/local-coder --agent-dir " & quoteShell(agentDir) &

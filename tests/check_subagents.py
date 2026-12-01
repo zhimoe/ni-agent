@@ -26,6 +26,12 @@ def wait_for(*ids):
     return call("wait_agent", {"ids": ids})
 
 
+def unwrap(text):
+    if "<untrusted-data" in text:
+        return text.split(">\n", 1)[1].rsplit("\n</untrusted-data>", 1)[0]
+    return text
+
+
 class Server(http.server.ThreadingHTTPServer):
     def __init__(self, address, handler):
         super().__init__(address, handler)
@@ -67,7 +73,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         users = [m["content"] for m in messages if m["role"] == "user"]
         tools = {t["function"]["name"] for t in request.get("tools", [])}
         prompt = users[-1]
-        results = [m["content"] for m in messages if m["role"] == "tool"]
+        results = [unwrap(m["content"]) for m in messages if m["role"] == "tool"]
         assert "outside-secret" not in json.dumps(messages) and "dotenv-secret" not in json.dumps(messages)
         if prompt.startswith("worker "):
             assert tools == {"read", "grep"} or tools == {"read", "grep", "spawn_agent",

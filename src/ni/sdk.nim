@@ -2,7 +2,7 @@
 
 import std/[json, options, os, strutils]
 import ./[types, config, trust, provider, session, agent, runtime_factory,
-          state_json, file_snapshots, rewind]
+          state_json, file_snapshots, rewind, goal]
 
 type
   NiAgentOptions* = object
@@ -194,6 +194,31 @@ proc setThinking*(a: NiAgent, level: ThinkingLevel) =
   if a.isNil or a.closed:
     raise newException(IOError, "NiAgent is closed.")
   a.bundle.rt.switchThinkingLevel(level)
+
+proc setGoal*(a: NiAgent, text: string, verifierModel = ""): bool =
+  ## Arm a verified goal; the next prompt and later turns run the verifier.
+  if a.isNil or a.closed:
+    raise newException(IOError, "NiAgent is closed.")
+  a.bundle.rt.setGoal(text, verifierModel)
+
+proc goal*(a: NiAgent): JsonNode =
+  ## Return the current goal state, or JSON null when none is set.
+  if a.isNil or a.closed or a.bundle.rt.goalStore.isNil or
+      not a.bundle.rt.goalStore.hasGoal():
+    return newJNull()
+  a.bundle.rt.goalStore.state.goalToJson()
+
+proc cancelGoal*(a: NiAgent) =
+  if not a.isNil and not a.closed and not a.bundle.rt.goalStore.isNil:
+    a.bundle.rt.goalStore.cancelGoal()
+
+proc pauseGoal*(a: NiAgent) =
+  if not a.isNil and not a.closed and not a.bundle.rt.goalStore.isNil:
+    a.bundle.rt.goalStore.pauseGoal()
+
+proc resumeGoal*(a: NiAgent) =
+  if not a.isNil and not a.closed and not a.bundle.rt.goalStore.isNil:
+    a.bundle.rt.goalStore.resumeGoal()
 
 proc listModels*(a: NiAgent): JsonNode =
   ## Return configured models in the same shape as the RPC model list.

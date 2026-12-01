@@ -167,7 +167,7 @@ with tempfile.TemporaryDirectory(prefix="ni-mcp-oauth-") as tmp, http.server.Thr
     credentials.write_text(json.dumps(stored))
     assert "Connected" in ni("mcp", "reconnect", "secure")
     assert state["refreshes"] == 2
-    assert ni("-p", "--no-session", "--model", "mock/mock", "--api-key", "fake", "Call the MCP tool").strip() == "mcp-result"
+    assert "mcp-result" in ni("-p", "--no-session", "--model", "mock/mock", "--api-key", "fake", "Call the MCP tool")
     assert not state["expire_session"]
 
     ni("mcp", "disable", "secure", "--tool", "lookup")

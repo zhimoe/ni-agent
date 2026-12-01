@@ -2,7 +2,7 @@
 
 import std/[algorithm, json, monotimes, options, os, sequtils, sets, strutils, tables, times]
 from std/unicode import toLower
-import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, workspace_diff, subagents, subagent_profiles, file_snapshots, rewind]
+import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, workspace_diff, subagents, subagent_profiles, file_snapshots, rewind, taint, goal]
 
 type
   DockViewport* = ref object
@@ -101,7 +101,8 @@ proc buildSlashCommandDefs*(rt: AgentRuntime): seq[SlashCommandDef] =
     SlashCommandDef(name: "resume", description: "Select and resume a saved session", source: "builtin"),
     SlashCommandDef(name: "tree", description: "Navigate session tree and switch branches", source: "builtin"),
     SlashCommandDef(name: "rewind", argumentHint: "[entryId]", description: "Rewind conversation and tracked files", source: "builtin"),
-    SlashCommandDef(name: "agents", argumentHint: "[list|stop <id>|report <id>]", description: "List, stop, or inspect subagents", source: "builtin"),
+    SlashCommandDef(name: "goal", argumentHint: "[condition|cancel|pause|resume]", description: "Arm a verified completion goal", source: "builtin"),
+    SlashCommandDef(name: "agents", argumentHint: "[list|send <id> <task>|stop <id>|report <id>]", description: "List, send to, stop, or inspect subagents", source: "builtin"),
     SlashCommandDef(name: "fork", argumentHint: "[entryId]", description: "Fork conversation into a new session", source: "builtin"),
     SlashCommandDef(name: "export", argumentHint: "[path.html|path.md|path.jsonl]", description: "Export active session transcript", source: "builtin"),
     SlashCommandDef(name: "compact", description: "Summarize older turns to free context tokens", source: "builtin"),
@@ -1128,7 +1129,7 @@ proc helpMarkdown(): string =
 | `/diff` | Show the staged, unstaged, and untracked changes in this Git workspace |
 | `/search [query]` | Find text in the current conversation, including older saved messages |
 | `/new` · `/resume` · `/clear` | Start new session, resume saved session, or reset root branch |
-| `/tree` · `/rewind` · `/agents` · `/fork` · `/export` | Switch conversation branch, rewind files, manage subagents, fork session, or export HTML/MD/JSONL |
+| `/tree` · `/rewind` · `/goal` · `/agents` · `/fork` · `/export` | Switch conversation branch, rewind files, run a verified goal, manage subagents, fork session, or export HTML/MD/JSONL |
 | `/compact` · `/session` · `/name` | Compact context history, inspect token/cost stats, or rename session |
 | `/skills` · `/prompts` · `/mcp` | List Agent Skills, Markdown prompt templates, or MCP servers |
 | `/tools` · `/trust` · `/reload` | Toggle tools, manage project trust, or reload `~/.pi/agent` config |
@@ -1523,8 +1524,11 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
     lines.add("")
     if prefix == 1:
       let trunc = truncateHead(res.output.replace("\r\n", "\n"))
+      let shellText = "<user_shell command=\"" & command & "\" exit_code=\"" & $res.exitCode & "\">\n" &
+        redactToolText(trunc.content, rt.cfg.settings.safety) & "\n</user_shell>"
       let entryId = rt.session.appendMessage(newUserMessage(
-        "<user_shell command=\"" & command & "\" exit_code=\"" & $res.exitCode & "\">\n" & trunc.content & "\n</user_shell>"
+        if rt.cfg.settings.safety.taintData: taintUntrusted("shell:user", shellText)
+        else: shellText
       ))
       if shellSegment >= 0: vp.transcript.segments[shellSegment].entryId = entryId
     vp.redrawDock(lines)
@@ -1962,6 +1966,40 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           rt.restoreSessionState()
           vp.restoreTranscript()
           vp.printAboveDock("  " & styleGreen("✓ Rewound to ") & styleBold(targetId))
+      of "/goal":
+        if rt.goalStore.isNil or not rt.cfg.settings.goal.enabled:
+          vp.printAboveDock("  " & styleYellow("Goal mode is disabled in settings."))
+          continue
+        let goalAction = arg.strip()
+        if goalAction.toLowerAscii() == "cancel":
+          rt.goalStore.cancelGoal()
+          vp.printAboveDock("  " & styleGreen("✓ Goal cancelled."))
+        elif goalAction.toLowerAscii() == "pause":
+          rt.goalStore.pauseGoal()
+          vp.printAboveDock("  " & styleGreen("✓ Goal paused."))
+        elif goalAction.toLowerAscii() == "resume":
+          rt.goalStore.resumeGoal()
+          vp.printAboveDock("  " & styleGreen("✓ Goal resumed."))
+        elif goalAction.len == 0:
+          if not rt.goalStore.hasGoal():
+            vp.printAboveDock("  " & styleDim("No active goal. Use /goal <completion condition>."))
+          else:
+            let state = rt.goalStore.state
+            vp.printAboveDock("  " & styleBold("Goal") & " · " & $state.status)
+            for line in state.goal.splitLines():
+              vp.printAboveDock("  " & line)
+            if state.checks.len > 0:
+              let last = state.checks[^1]
+              vp.printAboveDock("  " & styleDim("last check: " &
+                (if last.satisfied: "satisfied" else: "not satisfied") &
+                (if last.feedback.len > 0: " — " & last.feedback else: "")))
+        else:
+          if not rt.setGoal(goalAction):
+            vp.printAboveDock("  " & styleRed("Could not set the goal."))
+          else:
+            if vp.fullScreen:
+              vp.beginUserTurn("⚑ " & goalAction, cols)
+            runTurn(goalKickoffPrompt(goalAction))
       of "/agents":
         if rt.subagentManager.isNil:
           vp.printAboveDock("  " & styleDim("No subagents have been started in this session."))

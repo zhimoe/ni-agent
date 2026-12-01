@@ -3,7 +3,7 @@
 import std/[json, jsonutils, monotimes, options, os, osproc, streams, strtabs, strutils, tables, times]
 when defined(posix):
   import std/posix
-import ./[config, provider, tools, types, trust, subagent_profiles, worktree, utf8]
+import ./[config, provider, tools, types, trust, subagent_profiles, worktree, utf8, redaction]
 
 const
   SubagentWorkerArg* = "--internal-subagent-worker"
@@ -37,6 +37,8 @@ type
     readOnly*: bool
     network*: bool
     sandboxMode*: SandboxMode
+    taintData*: bool
+    redactSecrets*: bool
     tools*: seq[string]
     maxTurns*: int
     timeoutSeconds*: int
@@ -107,13 +109,15 @@ type
     cwd*: string
     agentDir*: string
     sessionId*: string
+    safety*: SafetySettings
     jobs*: OrderedTable[string, SubagentJob]
     nextId*: int
     runSpawnCount*: int
     pendingReports*: seq[SubagentReport]
 
-proc newSubagentManager*(cwd, agentDir, sessionId: string): SubagentManager =
-  SubagentManager(cwd: cwd, agentDir: agentDir, sessionId: sessionId,
+proc newSubagentManager*(cwd, agentDir, sessionId: string,
+                         safety = SafetySettings(taintData: true, redactSecrets: true)): SubagentManager =
+  SubagentManager(cwd: cwd, agentDir: agentDir, sessionId: sessionId, safety: safety,
     jobs: initOrderedTable[string, SubagentJob](), nextId: 0)
 
 proc toolReply(node: JsonNode): ToolOutput =
@@ -251,13 +255,22 @@ proc readWorkerOutput(m: SubagentManager, job: SubagentJob) =
       of "usage":
         discard
       of "result":
+        var outputText = frame{"output"}.getStr()
+        var errorText = frame{"error"}.getStr()
+        var schemaError = frame{"schemaError"}.getStr()
+        var structured = (if frame.hasKey("structured") and frame{"structured"}.kind != JNull:
+          frame{"structured"} else: newJNull())
+        if m.safety.redactSecrets:
+          outputText = redactSecrets(outputText).text
+          errorText = redactSecrets(errorText).text
+          schemaError = redactSecrets(schemaError).text
+          structured = redactJsonStrings(structured)
         job.results.add(PendingSubagentResult(
-          output: frame{"output"}.getStr(),
+          output: outputText,
           stopReason: frame{"stopReason"}.getStr(),
-          error: frame{"error"}.getStr(),
-          schemaError: frame{"schemaError"}.getStr(),
-          structured: (if frame.hasKey("structured") and frame{"structured"}.kind != JNull:
-            frame{"structured"} else: newJNull()),
+          error: errorText,
+          schemaError: schemaError,
+          structured: structured,
           turns: frame{"turns"}.getInt(0),
           usage: (if frame.hasKey("usage"): parseUsage(frame{"usage"}) else: job.usage),
           sessionId: frame{"sessionId"}.getStr(),

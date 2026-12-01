@@ -1,7 +1,7 @@
 # Headless JSONL RPC mode (`ni --mode rpc`) compatible with Pi's stdin/stdout embedding protocol.
 
 import std/[deques, json, options, strutils, tables]
-import ./[types, config, provider, tools, skills, session, agent, event_json, state_json, file_snapshots, rewind, utf8]
+import ./[types, config, provider, tools, skills, session, agent, event_json, state_json, file_snapshots, rewind, utf8, taint, goal]
 
 type
   RpcInputKind = enum
@@ -329,6 +329,31 @@ proc runRpcMode*(rt: AgentRuntime): int =
       rt.cfg.settings.retry.enabled = cmdNode{"enabled"}.getBool(true)
       writeRpcLine(rpcOk(reqId, "set_auto_retry"))
 
+    of "get_goal":
+      if rt.goalStore.isNil or not rt.goalStore.hasGoal():
+        writeRpcLine(rpcOk(reqId, "get_goal", newJNull()))
+      else:
+        writeRpcLine(rpcOk(reqId, "get_goal", rt.goalStore.state.goalToJson()))
+
+    of "set_goal":
+      let text = cmdNode{"goal"}.getStr(cmdNode{"text"}.getStr("")).strip()
+      if text.len == 0:
+        writeRpcLine(rpcErr(reqId, "set_goal", "Missing `goal`"))
+      elif not rt.setGoal(text, cmdNode{"verifierModel"}.getStr("")):
+        writeRpcLine(rpcErr(reqId, "set_goal", "Goal mode is disabled in settings."))
+      else:
+        writeRpcLine(rpcOk(reqId, "set_goal", rt.goalStore.state.goalToJson()))
+
+    of "cancel_goal", "pause_goal", "resume_goal":
+      if rt.goalStore.isNil or not rt.goalStore.hasGoal():
+        writeRpcLine(rpcErr(reqId, cmdType, "No goal is set."))
+      else:
+        case cmdType
+        of "cancel_goal": rt.goalStore.cancelGoal()
+        of "pause_goal": rt.goalStore.pauseGoal()
+        else: rt.goalStore.resumeGoal()
+        writeRpcLine(rpcOk(reqId, cmdType, rt.goalStore.state.goalToJson()))
+
     of "bash":
       let cmdStr = cmdNode{"command"}.getStr("")
       let excludeCtx = cmdNode{"excludeFromContext"}.getBool(false)
@@ -347,8 +372,11 @@ proc runRpcMode*(rt: AgentRuntime): int =
               writeRpcLine(update))
           let trunc = truncateHead(res.output.replace("\r\n", "\n"))
           if not excludeCtx:
+            let shellText = "<user_shell command=\"" & cmdStr & "\" exit_code=\"" & $res.exitCode & "\">\n" &
+              redactToolText(trunc.content, rt.cfg.settings.safety) & "\n</user_shell>"
             discard rt.session.appendMessage(newUserMessage(
-              "<user_shell command=\"" & cmdStr & "\" exit_code=\"" & $res.exitCode & "\">\n" & trunc.content & "\n</user_shell>"
+              if rt.cfg.settings.safety.taintData: taintUntrusted("shell:user", shellText)
+              else: shellText
             ))
           let data = %*{"output": trunc.content, "exitCode": (if res.aborted: newJNull() else: %res.exitCode),
             "cancelled": res.aborted, "truncated": trunc.truncated}

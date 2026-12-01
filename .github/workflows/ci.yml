@@ -88,6 +88,10 @@ jobs:
         if: runner.os != 'Windows'
         run: python3 tests/check_http.py "$PWD/ni"
 
+      - name: Goal mode and shell hooks regression
+        if: runner.os != 'Windows'
+        run: python3 tests/check_goal_hooks.py "$PWD/ni"
+
       - name: ACP v1/v2 regression (Windows)
         if: runner.os == 'Windows'
         run: python3 tests/check_acp.py .\ni.exe

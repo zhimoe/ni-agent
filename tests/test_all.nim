@@ -6,6 +6,9 @@ include ./test_tools_skills_mcp
 include ./test_cli_e2e
 include ./test_tui_markdown_rpc
 include ./test_rewind_checkpoint
+include ./test_safety
+include ./test_hooks
+include ./test_goal
 include ./test_subagents
 include ./test_sdk
 

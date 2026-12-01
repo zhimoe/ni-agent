@@ -38,6 +38,7 @@ Options:
       --mode <text|json|rpc>       Output interface (`text` default, `json` JSONL events, `rpc` headless JSONL RPC)
       --no-alt-screen              Use the terminal's regular scrollback in interactive mode
       --max-turns <N>              Limit agent turns per run (default: 64)
+      --goal <condition>           Arm a verified completion goal for this run
   -m, --model <pattern>            Select model (`provider/id` or pattern, optional `:thinking` suffix)
       --provider <name>            Select provider (`deepseek`, `anthropic`, `openai`, `google`, or custom ID)
       --api-key <key>              Runtime API key override (not written to disk)
@@ -655,6 +656,7 @@ proc main(): int =
   var outputMode = "text"
   var noAltScreen = false
   var maxTurns: Positive = MaxAgentTurnsPerRun
+  var goalText = ""
   var modelPat = ""
   var providerOv = ""
   var cliApiKey = ""
@@ -722,6 +724,8 @@ proc main(): int =
       if parsed <= 0:
         raise newException(CliArgumentError, "--max-turns expects a positive integer")
       maxTurns = parsed
+    of "--goal":
+      goalText = optionValue(rawArgs, i)
     of "-m", "--model":
       modelPat = optionValue(rawArgs, i)
     of "--provider":
@@ -863,7 +867,7 @@ proc main(): int =
   if not isInteractiveTerminal() and outputMode == "text":
     printMode = true
 
-  if initialPrompt.strip().len == 0 and explicitFiles.len == 0:
+  if initialPrompt.strip().len == 0 and explicitFiles.len == 0 and goalText.strip().len == 0:
     if outputMode == "json":
       raise newException(CliArgumentError, "--mode json requires a prompt argument or piped stdin")
     if outputMode == "text" and printMode:
@@ -953,6 +957,11 @@ proc main(): int =
   rt.noMcp = noMcp
   rt.subagentsEnabled = subagentsEnabled and not noTools
   rt.sessionsRoot = sessionsRoot
+  if goalText.strip().len > 0:
+    if not rt.setGoal(goalText):
+      raise newException(CliArgumentError, "Goal mode is disabled in settings.")
+    if outputMode != "rpc" and initialPrompt.strip().len == 0:
+      initialPrompt = goalKickoffPrompt(goalText)
   defer: rt.session.close()
   defer:
     if not rt.subagentManager.isNil:
