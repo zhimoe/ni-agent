@@ -12,7 +12,12 @@
 | Linux | Ubuntu 24.04 ARM64 容器启用 bubblewrap 后，`nimble test` 通过 98 个用例。两种架构的发行包均通过 PTY、rewind、进阶子 Agent、ACP、HTTP/SSE 和 Goal/hooks 回归。 |
 | Windows | 两种架构均校验了归档、PE 机器类型、OpenSSL DLL 与 CA 证书。x64 在 Wine 11.0 下通过启动、参数校验和模拟模型往返。ARM64 包运行、原生控制台的 IME 和剪贴板仍待实测。 |
 
-远端 CI 运行源码矩阵。Windows 运行器的测试覆盖工作流构建的 x64 二进制。 [main 的 CI 记录](https://github.com/zhimoe/ni-agent/actions/workflows/ci.yml?query=branch%3Amain) · [Windows 控制台复测](windows-console.md)
+## 推送后的源码 CI
+
+提交 `f0ea2c2` 的 GitHub Actions 在 Linux x64 和 Windows x64 的 Nim 套件中报告失败。这里的工作流从源码构建测试二进制。 [本次 CI](https://github.com/zhimoe/ni-agent/actions/runs/46821380413)
+
+- Linux x64 的 bubblewrap 工作区可写测试返回非零，且工作区内没有生成预期文件。运行日志未记录该命令的 stderr。 [Linux 作业](https://github.com/zhimoe/ni-agent/actions/runs/46821380413/job/143255676665)
+- Windows x64 的 rewind 和 checkpoint 在较长的快照路径上出现文件系统错误，子 Agent 结果和 Shell hook 的 stderr 回执也有断言失败。ACP、HTTP 与原生控制台步骤未运行。 [Windows 作业](https://github.com/zhimoe/ni-agent/actions/runs/46821380413/job/143255676221) · [Windows 控制台复测](windows-console.md)
 
 ## 归档校验
 

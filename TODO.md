@@ -26,7 +26,7 @@
 | macOS ARM64 · Nim 2.4.2 | `nimble test` 通过 98 个用例，SDK 示例与六组独立回归通过。ARM64 与 x64 发行版启动、ACP 与 HTTP/SSE 通过，x64 通过 Rosetta 运行。 |
 | Ubuntu 24.04 ARM64 容器 · Nim 2.4.2 | 使用真实 bubblewrap 的 `nimble test` 通过 98 个用例，SDK 示例通过。Linux ARM64 和 x64 发行二进制均通过 PTY、rewind、进阶子 Agent、ACP、HTTP/SSE、Goal/hooks 回归。 |
 | Windows x64 / ARM64 | 两包的 PE 位宽、机器类型、OpenSSL DLL 与证书包已检查。x64 在 Wine 11.0 下通过启动、帮助、无效沙箱参数拒绝及本地模拟模型往返。Windows ARM64 运行和两种架构的原生控制台仍待复测。 |
-| GitHub Actions | CI 独立验证 macOS ARM64、Linux x64 和 Windows x64 的源码构建。 [main 的 CI 记录](https://github.com/zhimoe/ni-agent/actions/workflows/ci.yml?query=branch%3Amain) |
+| GitHub Actions · `f0ea2c2` | Linux x64 与 Windows x64 的 Nim 套件失败。 [失败详情](docs/lessons/package-validation.md#推送后的源码-ci) · [CI 记录](https://github.com/zhimoe/ni-agent/actions/runs/46821380413) |
 | 真实编辑器 · `e8e7f83` | 已有 Zed 1.30.2 对话、流式更新、权限批准实测。Neovim 与真实编辑器中的取消、恢复需要补测。 [ACP 验收](docs/lessons/acp-acceptance.md) |
 
 ## P0 · 正确性与发布门槛
@@ -36,6 +36,7 @@
 | 会话异常恢复 | 补充不完整工具事务、损坏父链和扩展条目跨协议对照。 [会话存储](src/ni/session.nim) |
 | 回退中断与部分失败恢复 | 代码已写 journal，但 CLI/TUI 发现未完成 journal 时只提示，单文件失败后仍可移动会话游标。用多文件中断或 I/O 失败用例明确恢复流程，核对文件与游标可对账，并保留冲突文件的用户改动。 [回退执行](src/ni/rewind.nim) |
 | 权限边界覆盖 | 进一步覆盖网络、凭据及模型工具、TUI `!`、RPC Bash、附件、配置命令、MCP 和 hooks 的权限路径。验证强制停止子 Agent 时沙箱临时目录的回收。 [沙箱](src/ni/sandbox.nim) |
+| 远端 CI 回归 | 补采 Linux x64 上 bubblewrap 的 stderr，确认工作区可写测试失败原因。复核 Windows x64 的长路径快照、子 Agent 输出与 hook stderr，随后跑完整源码矩阵。 [失败详情](docs/lessons/package-validation.md#推送后的源码-ci) |
 | Windows 原生验收 | 用待发布包核对受限模式的错误、ACP 管道、HTTP 端口发现、SSE 和权限卡，并记录原生 CMD/Windows Terminal 的 IME、剪贴板与退出恢复。 [发布验收](docs/lessons/release-checks.md) |
 
 ## P1 · 编程与自动化
