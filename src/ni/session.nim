@@ -5,7 +5,7 @@ when defined(windows):
   import std/winlean
 else:
   from std/posix import EINTR, EAGAIN, EWOULDBLOCK
-import ./[types, config, utf8]
+import ./[types, config, utf8, storage_paths]
 
 const SessionFormatVersion* = 3
 
@@ -91,13 +91,13 @@ when not defined(windows):
 proc lockFile(path, busyMessage: string, waitMs = 0): SessionLock =
   # Keep the sidecar so waiters always contend on the same file. The OS
   # releases the lock even if the writer is killed.
-  createDir(parentDir(path))
+  createStorageDir(parentDir(path))
   when not defined(windows):
     result.file = open(path, fmAppend)
   let deadline = getMonoTime() + initDuration(milliseconds = waitMs)
   while true:
     when defined(windows):
-      let handle = createFileW(newWideCString(path), GENERIC_WRITE, 0, nil,
+      let handle = createFileW(newWideCString(storagePath(path)), GENERIC_WRITE, 0, nil,
                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
       if handle != INVALID_HANDLE_VALUE:
         result.handle = handle
@@ -292,7 +292,7 @@ proc promptIdentityPath*(sm: SessionManager): string =
 
 proc readPromptIdentity*(sm: SessionManager): string =
   ## Last recorded system-prompt/tool identity for this session, or "".
-  let path = sm.promptIdentityPath()
+  let path = storagePath(sm.promptIdentityPath())
   if path.len == 0 or not fileExists(path):
     return ""
   try:
@@ -310,7 +310,7 @@ proc writePromptIdentity*(sm: SessionManager, identity: string): bool =
   if path.len == 0 or identity.len == 0:
     return false
   try:
-    writeFile(path, $ %*{"version": 1, "hash": identity})
+    writeFile(storagePath(path), $ %*{"version": 1, "hash": identity})
     true
   except CatchableError:
     false
@@ -321,16 +321,17 @@ proc flushSessionFile(file: File, path: string) =
     raise newException(IOError, "Could not flush session data: " & path)
 
 proc writeHeaderIfNeeded(sm: SessionManager) =
-  if not sm.persist or sm.filePath.len == 0 or fileExists(sm.filePath):
+  let path = storagePath(sm.filePath)
+  if not sm.persist or path.len == 0 or fileExists(path):
     return
-  let (f, temporary) = createTempFile(".ni-session-", "", parentDir(sm.filePath))
+  let (f, temporary) = createTempFile(".ni-session-", "", storagePath(parentDir(sm.filePath)))
   try:
     try:
       f.writeLine(encodeJsonUtf8(sm.sessionHeaderToJson()))
       flushSessionFile(f, sm.filePath)
     finally:
       f.close()
-    moveFile(temporary, sm.filePath)
+    moveFile(temporary, path)
   finally:
     if fileExists(temporary): removeFile(temporary)
 
@@ -341,7 +342,7 @@ proc appendRawEntry(sm: SessionManager, entry: SessionEntry) =
   if sm.persist:
     sm.acquireWriter()
     sm.writeHeaderIfNeeded()
-    let f = open(sm.filePath, fmAppend)
+    let f = open(storagePath(sm.filePath), fmAppend)
     defer: f.close()
     let separator = if sm.needsLineBreak: "\n" else: ""
     # If this write fails partway, the next append still starts on a fresh line.
@@ -384,7 +385,7 @@ proc createSessionManager(
   var fpath = ""
   if persist:
     fpath = bucketDir / (fileStamp & "_" & sid & ".jsonl")
-    while fileExists(fpath):
+    while fileExists(storagePath(fpath)):
       fpath = bucketDir / (fileStamp & "-" & genShortId() & "_" & sid & ".jsonl")
 
   result = SessionManager(
@@ -425,12 +426,12 @@ proc newSessionManager*(cwd, sessionsRoot: string, persist = true, customSession
 
 proc loadSessionFile*(path: string, persist = true): SessionManager =
   ## Load an existing Pi v3 JSONL session file and reconstruct its tree and leaf state.
-  let expanded = expandFilename(path)
+  let expanded = expandStoragePath(path)
   var writer: SessionLock
   if persist:
     writer = lockFile(expanded & ".lock", "Session is already open for writing: " & expanded)
   # Older versions could write raw bytes from files or command output into JSONL.
-  let bytes = readFile(expanded)
+  let bytes = readFile(storagePath(expanded))
   let raw = replaceInvalidUtf8(stripUtf8Bom(bytes))
   let lines = raw.replace("\r\n", "\n").split('\n')
 
@@ -488,9 +489,10 @@ proc loadSessionFile*(path: string, persist = true): SessionManager =
   if malformed > 0:
     result.diagnostics.add("Skipped " & $malformed & " malformed session record(s) in " & expanded &
       " (first at line " & $firstMalformed & ")")
-  if result.entries.len > 0 and fileExists(expanded & ".leaf"):
+  let cursorPath = storagePath(expanded & ".leaf")
+  if result.entries.len > 0 and fileExists(cursorPath):
     try:
-      let cursor = parseFile(expanded & ".leaf")
+      let cursor = parseFile(cursorPath)
       let selected = cursor{"leafId"}.getStr("")
       if cursor{"lastEntryId"}.getStr("") == result.leafId and cursor{"size"}.getBiggestInt(-1) == bytes.len and
           (selected.len == 0 or result.indexById.hasKey(selected)):
@@ -499,7 +501,7 @@ proc loadSessionFile*(path: string, persist = true): SessionManager =
       discard
 
 proc reopenSession*(sm: SessionManager, path: string): SessionManager =
-  if cmpPaths(sm.filePath, expandFilename(path)) == 0:
+  if cmpPaths(sm.filePath, expandStoragePath(path)) == 0:
     return sm
   loadSessionFile(path, persist = sm.persist)
 
@@ -576,17 +578,18 @@ proc branchTo*(sm: SessionManager, targetEntryId: string): bool =
   ## Move the active leaf pointer to an earlier entry (or "" for a fresh root branch).
   if targetEntryId.len > 0 and not sm.indexById.hasKey(targetEntryId):
     return false
-  if sm.persist and sm.entries.len > 0 and fileExists(sm.filePath):
+  let path = storagePath(sm.filePath)
+  if sm.persist and sm.entries.len > 0 and fileExists(path):
     sm.acquireWriter()
-    let (f, temporary) = createTempFile(".ni-leaf-", "", parentDir(sm.filePath))
+    let (f, temporary) = createTempFile(".ni-leaf-", "", storagePath(parentDir(sm.filePath)))
     try:
       try:
         f.writeLine(encodeJsonUtf8(%*{"leafId": targetEntryId, "lastEntryId": sm.entries[^1].id,
-          "size": getFileSize(sm.filePath)}))
+          "size": getFileSize(path)}))
         flushSessionFile(f, sm.filePath & ".leaf")
       finally:
         f.close()
-      moveFile(temporary, sm.filePath & ".leaf")
+      moveFile(temporary, storagePath(sm.filePath & ".leaf"))
     finally:
       if fileExists(temporary): removeFile(temporary)
   sm.leafId = targetEntryId
@@ -665,11 +668,12 @@ proc buildActiveContext*(sm: SessionManager): tuple[
 # Session discovery, continue, resume, and fork helpers
 
 proc summarizeSessionFile(path: string): Option[SessionSummaryInfo] =
-  if not fileExists(path):
+  let native = storagePath(path)
+  if not fileExists(native):
     return none(SessionSummaryInfo)
   try:
-    let mtime = getLastModificationTime(path)
-    let raw = replaceInvalidUtf8(stripUtf8Bom(readFile(path)))
+    let mtime = getLastModificationTime(native)
+    let raw = replaceInvalidUtf8(stripUtf8Bom(readFile(native)))
     var sid = extractFilename(path)
     var cwd = ""
     var ts = ""
@@ -722,23 +726,23 @@ proc summarizeSessionFile(path: string): Option[SessionSummaryInfo] =
 
 proc listSessions*(sessionsRoot: string, cwdFilter = ""): seq[SessionSummaryInfo] =
   ## List saved sessions sorted newest-first, optionally restricted to cwdFilter's bucket.
-  if not dirExists(sessionsRoot):
+  if not dirExists(storagePath(sessionsRoot)):
     return @[]
   var dirsToScan: seq[string] = @[]
   if cwdFilter.len > 0:
     let bucket = sessionsRoot / sanitizeCwdBucket(cwdFilter)
-    if dirExists(bucket):
+    if dirExists(storagePath(bucket)):
       dirsToScan.add(bucket)
   else:
-    for kind, d in walkDir(sessionsRoot):
+    for kind, d in walkDir(storagePath(sessionsRoot), relative = true):
       if kind in {pcDir, pcLinkToDir}:
-        dirsToScan.add(d)
+        dirsToScan.add(sessionsRoot / d)
 
   for d in dirsToScan:
     try:
-      for kind, f in walkDir(d):
+      for kind, f in walkDir(storagePath(d), relative = true):
         if kind in {pcFile, pcLinkToFile} and f.endsWith(".jsonl"):
-          let s = summarizeSessionFile(f)
+          let s = summarizeSessionFile(d / f)
           if s.isSome:
             result.add(s.get)
     except CatchableError:
@@ -750,14 +754,17 @@ proc findSessionByExactId*(sessionsRoot, cwd, id: string): Option[string] =
   ## Read session headers in the current workspace. Prefer the newest log if an
   ## older version created multiple files with the same ID.
   let bucket = sessionsRoot / sanitizeCwdBucket(cwd)
-  if id.len == 0 or not dirExists(bucket):
+  let native = storagePath(bucket)
+  if id.len == 0 or not dirExists(native):
     return none(string)
   var latest: Time
-  for kind, path in walkDir(bucket):
-    if kind notin {pcFile, pcLinkToFile} or not path.endsWith(".jsonl"):
+  for kind, name in walkDir(native, relative = true):
+    if kind notin {pcFile, pcLinkToFile} or not name.endsWith(".jsonl"):
       continue
+    let path = bucket / name
+    let nativePath = storagePath(path)
     try:
-      let f = open(path)
+      let f = open(nativePath)
       defer: f.close()
       var line: string
       if not f.readLine(line):
@@ -768,7 +775,7 @@ proc findSessionByExactId*(sessionsRoot, cwd, id: string): Option[string] =
       let savedCwd = header{"cwd"}.getStr("")
       if savedCwd.len > 0 and cmpPaths(normalizedPath(savedCwd), normalizedPath(cwd)) != 0:
         continue
-      let modified = getLastModificationTime(path)
+      let modified = getLastModificationTime(nativePath)
       if result.isNone or modified > latest or (modified == latest and path > result.get):
         latest = modified
         result = some(path)
@@ -778,7 +785,7 @@ proc findSessionByExactId*(sessionsRoot, cwd, id: string): Option[string] =
 proc findSessionByIdOrPath*(sessionsRoot, cwd, spec: string): Option[string] =
   ## Locate a session file by direct file path or full/prefix session ID.
   let resolved = resolvePathFrom(spec, cwd)
-  if fileExists(resolved):
+  if fileExists(storagePath(resolved)):
     return some(resolved)
 
   for scopeCwd in [cwd, ""]:
@@ -1095,10 +1102,10 @@ proc exportSessionToFile*(sm: SessionManager, rawTarget = ""): string =
   else:
     outPath = resolvePathFrom(outPath, sm.cwd)
 
-  createDir(parentDir(outPath))
+  createStorageDir(parentDir(outPath))
   let ext = splitFile(outPath).ext.toLowerAscii()
   if ext == ".md" or ext == ".markdown":
-    writeFile(outPath, exportSessionMarkdown(sm))
+    writeFile(storagePath(outPath), exportSessionMarkdown(sm))
   elif ext == ".jsonl":
     var lines: seq[string] = @[]
     var hdr = %*{
@@ -1111,7 +1118,7 @@ proc exportSessionToFile*(sm: SessionManager, rawTarget = ""): string =
     lines.add($hdr)
     for e in sm.activeBranchEntries():
       lines.add($entryToJson(e))
-    writeFile(outPath, replaceInvalidUtf8(lines.join("\n")) & "\n")
+    writeFile(storagePath(outPath), replaceInvalidUtf8(lines.join("\n")) & "\n")
   else:
-    writeFile(outPath, exportSessionHtml(sm))
+    writeFile(storagePath(outPath), exportSessionHtml(sm))
   outPath

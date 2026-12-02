@@ -1,7 +1,7 @@
 # File-level rewind: move a session's branch and put tracked files back.
 
 import std/[json, options, os, sets, strutils, tables, tempfiles]
-import ./[types, session, file_snapshots, trust, sha256, utf8]
+import ./[types, session, file_snapshots, trust, sha256, utf8, storage_paths]
 
 type
   RewindActionKind* = enum
@@ -168,7 +168,7 @@ proc hasBlockingFailure(res: RewindResult): bool =
 
 proc writeJournal(store: FileSnapshotStore, plan: RewindPlan): bool =
   try:
-    createDir(store.root)
+    createStorageDir(store.root)
     var actions = newJArray()
     for action in plan.actions:
       actions.add(%*{
@@ -189,8 +189,8 @@ proc writeJournal(store: FileSnapshotStore, plan: RewindPlan): bool =
       "startedAt": nowIsoUtc(),
       "actions": actions
     }
-    let path = store.journalPath
-    let (f, temporary) = createTempFile(".ni-journal-", "", store.root)
+    let path = storagePath(store.journalPath)
+    let (f, temporary) = createTempFile(".ni-journal-", "", storagePath(store.root))
     try:
       try:
         f.write(encodeJsonUtf8(node))
@@ -234,11 +234,12 @@ proc applyRewind*(sm: SessionManager, store: FileSnapshotStore, plan: RewindPlan
         result.files.add(fileResult)
         continue
 
-      var currentExists = fileExists(action.path)
+      let nativePath = storagePath(action.path)
+      let currentExists = fileExists(nativePath)
       var conflict = currentExists != action.expectExists
       if not conflict and currentExists:
         try:
-          conflict = sha256Hex(readFile(action.path)) != action.expectHash
+          conflict = sha256Hex(readFile(nativePath)) != action.expectHash
         except CatchableError:
           conflict = true
       if conflict and not force:
@@ -259,8 +260,8 @@ proc applyRewind*(sm: SessionManager, store: FileSnapshotStore, plan: RewindPlan
           fileResult.reason = "could not restore file"
       else:
         try:
-          if fileExists(action.path):
-            removeFile(action.path)
+          if fileExists(nativePath):
+            removeFile(nativePath)
           fileResult.status = rfsDeleted
         except CatchableError as e:
           fileResult.status = rfsFailed

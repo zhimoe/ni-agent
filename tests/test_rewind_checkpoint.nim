@@ -1,7 +1,7 @@
 # Unit and integration tests for content-addressed file snapshots, rewind, and checkpoints.
 
 import std/[json, options, os, osproc, strutils, unittest]
-import ../src/ni/[sha256, types, trust, session, file_snapshots, rewind, checkpoint]
+import ../src/ni/[sha256, types, trust, session, file_snapshots, rewind, checkpoint, storage_paths]
 
 proc workspace(prefix: string): tuple[root, cwd, sessions: string] =
   let root = getTempDir() / (prefix & "_" & $nowUnixMs())
@@ -59,7 +59,7 @@ suite "SHA-256":
 suite "File snapshots and rewind":
   test "write new file is deleted when rewinding to before it":
     let ws = workspace("ni_rewind_new")
-    defer: removeDir(ws.root)
+    defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
     let startId = sm.appendMessage(newUserMessage("start"))
@@ -77,7 +77,7 @@ suite "File snapshots and rewind":
 
   test "overwrite restores previous contents and preserves blobs":
     let ws = workspace("ni_rewind_overwrite")
-    defer: removeDir(ws.root)
+    defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
     let startId = sm.appendMessage(newUserMessage("start"))
@@ -85,8 +85,8 @@ suite "File snapshots and rewind":
     let store = openFileSnapshotStore(sm).get()
     let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
     let toolId = recordChange(sm, store, policy, "call_1", "a.txt", some("old"), some("new"))
-    check fileExists(store.blobsDir / sha256Hex("old"))
-    check fileExists(store.blobsDir / sha256Hex("new"))
+    check store.loadBlob(sha256Hex("old")) == some("old")
+    check store.loadBlob(sha256Hex("new")) == some("new")
 
     let plan = planRewind(sm, store, startId)
     let res = applyRewind(sm, store, plan)
@@ -97,7 +97,7 @@ suite "File snapshots and rewind":
 
   test "multiple changes on one path fold to the oldest before":
     let ws = workspace("ni_rewind_fold")
-    defer: removeDir(ws.root)
+    defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
     let startId = sm.appendMessage(newUserMessage("start"))
@@ -114,7 +114,7 @@ suite "File snapshots and rewind":
 
   test "sibling branch redo restores the target branch state":
     let ws = workspace("ni_rewind_branch")
-    defer: removeDir(ws.root)
+    defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
     let startId = sm.appendMessage(newUserMessage("start"))
@@ -136,7 +136,7 @@ suite "File snapshots and rewind":
 
   test "user-modified files are skipped unless forced":
     let ws = workspace("ni_rewind_conflict")
-    defer: removeDir(ws.root)
+    defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
     let startId = sm.appendMessage(newUserMessage("start"))
@@ -154,7 +154,7 @@ suite "File snapshots and rewind":
 
   test "force overwrites a user-modified file":
     let ws = workspace("ni_rewind_force")
-    defer: removeDir(ws.root)
+    defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
     let startId = sm.appendMessage(newUserMessage("start"))
@@ -171,7 +171,7 @@ suite "File snapshots and rewind":
 
   test "paths outside the session workspace are not tracked":
     let ws = workspace("ni_rewind_outside")
-    defer: removeDir(ws.root)
+    defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
     discard sm.appendMessage(newUserMessage("start"))
@@ -186,7 +186,7 @@ suite "File snapshots and rewind":
 
   test "in-memory sessions do not create a snapshot sidecar":
     let ws = workspace("ni_rewind_memory")
-    defer: removeDir(ws.root)
+    defer: removeDir(storagePath(ws.root))
     let sm = newSessionManager(ws.cwd, ws.sessions, persist = false)
     defer: sm.close()
     discard sm.appendMessage(newUserMessage("start"))
@@ -199,7 +199,7 @@ suite "Rewind CLI":
       skip()
     else:
       let ws = workspace("ni_rewind_cli")
-      defer: removeDir(ws.root)
+      defer: removeDir(storagePath(ws.root))
       let agentDir = ws.root / "agent"
       createDir(agentDir)
       let sm = newTestSession(ws.cwd, ws.sessions)
@@ -247,9 +247,34 @@ suite "Rewind CLI":
       check "Imported session" in importOut
 
 suite "Checkpoints":
+  when defined(windows):
+    test "long paths work through save, checkpoint import, and rewind":
+      let ws = workspace("ni_checkpoint_long_path")
+      defer: removeDir(storagePath(ws.root))
+      let sessionsRoot = ws.sessions / repeat('a', 100) / repeat('b', 100)
+      let sm = newTestSession(ws.cwd, sessionsRoot)
+      defer: sm.close()
+      let startId = sm.appendMessage(newUserMessage("start"))
+      let store = openFileSnapshotStore(sm).get()
+      let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+      discard recordChange(sm, store, policy, "call_1", "a.txt", none(string), some("after"))
+      require sm.filePath.len > 260
+      check findSessionByExactId(sessionsRoot, ws.cwd, sm.id) == some(sm.filePath)
+      let bundle = ws.root / "bundle"
+      discard exportCheckpoint(sm, some(store), bundle)
+      sm.close()
+
+      let imported = importCheckpoint(bundle, sessionsRoot / "import", ws.cwd)
+      let restored = loadSessionFile(imported.sessionPath)
+      defer: restored.close()
+      let importedStore = openFileSnapshotStore(restored).get()
+      let res = applyRewind(restored, importedStore, planRewind(restored, importedStore, startId))
+      check res.branchMoved
+      check not fileExists(ws.cwd / "a.txt")
+
   test "export and import preserve the session tree and snapshots":
     let ws = workspace("ni_checkpoint_roundtrip")
-    defer: removeDir(ws.root)
+    defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     let startId = sm.appendMessage(newUserMessage("start"))
     writeFile(ws.cwd / "a.txt", "base")
@@ -288,7 +313,7 @@ suite "Checkpoints":
 
   test "snapshots containing known secrets are left out":
     let ws = workspace("ni_checkpoint_secret")
-    defer: removeDir(ws.root)
+    defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
     discard sm.appendMessage(newUserMessage("start"))
@@ -305,7 +330,7 @@ suite "Checkpoints":
 
   test "duplicate imports are refused unless forced and renamed":
     let ws = workspace("ni_checkpoint_duplicate")
-    defer: removeDir(ws.root)
+    defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
     discard sm.appendMessage(newUserMessage("start"))

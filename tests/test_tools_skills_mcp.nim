@@ -32,6 +32,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
           check writeInside.isError == (mode == sandboxReadOnly)
           let inside = runUserShell("printf yes > shell-written.txt",
             workspace, ctx.settings, policy, ctx.abort)
+          checkpoint("sandbox " & $mode & " shell output: " & inside.output)
           check (inside.exitCode == 0) == (mode == sandboxWorkspaceWrite)
           check fileExists(workspace / "shell-written.txt") == (mode == sandboxWorkspaceWrite)
           # A Linux sandbox may see a private /tmp at the same path. Verify the host's

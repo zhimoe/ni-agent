@@ -1,7 +1,7 @@
 # Portable session + file-snapshot checkpoints (directory bundles).
 
 import std/[json, options, os, sets, strutils, tempfiles, times]
-import ./[types, config, session, file_snapshots, sha256, release_info, utf8, redaction]
+import ./[types, config, session, file_snapshots, sha256, release_info, utf8, redaction, storage_paths]
 
 const
   CheckpointFormat* = "ni-checkpoint"
@@ -33,21 +33,22 @@ proc redactKnownSecrets*(text: string): tuple[text: string, changed: bool] =
 proc writeJsonAtomic(path: string, node: JsonNode) =
   let dir = parentDir(path)
   if dir.len > 0:
-    createDir(dir)
-  let (f, temporary) = createTempFile(".ni-checkpoint-", "", (if dir.len > 0: dir else: getCurrentDir()))
+    createStorageDir(dir)
+  let (f, temporary) = createTempFile(".ni-checkpoint-", "",
+    storagePath(if dir.len > 0: dir else: getCurrentDir()))
   try:
     try:
       f.write(encodeJsonUtf8(node))
       f.flushFile()
     finally:
       f.close()
-    moveFile(temporary, path)
+    moveFile(temporary, storagePath(path))
   finally:
     if fileExists(temporary):
       removeFile(temporary)
 
 proc readSessionHeader(path: string): JsonNode =
-  let raw = stripUtf8Bom(readFile(path))
+  let raw = stripUtf8Bom(readFile(storagePath(path)))
   let firstLine = raw.split('\n')[0].strip()
   if firstLine.len == 0:
     raise newException(CheckpointError, "Session file is empty: " & path)
@@ -75,21 +76,21 @@ proc lastEntryId(raw: string): string =
 
 proc exportCheckpoint*(sm: SessionManager, store: Option[FileSnapshotStore], outDir: string): CheckpointExport =
   ## Export the raw session tree, its leaf cursor, and all referenced snapshots.
-  if sm.isNil or sm.filePath.len == 0 or not fileExists(sm.filePath):
+  if sm.isNil or sm.filePath.len == 0 or not fileExists(storagePath(sm.filePath)):
     raise newException(CheckpointError, "Only a session with an on-disk JSONL can be exported.")
   result.sessionId = sm.id
   result.path = outDir
-  createDir(outDir)
+  createStorageDir(outDir)
 
-  let rawSession = readFile(sm.filePath)
+  let rawSession = readFile(storagePath(sm.filePath))
   let rawOut = redactKnownSecrets(rawSession)
-  writeFile(outDir / "session.jsonl", rawOut.text)
+  writeFile(storagePath(outDir / "session.jsonl"), rawOut.text)
   result.sessionBytes = rawOut.text.len
   result.redactedSession = rawOut.changed
 
   var hasLeaf = false
   var leafNode: JsonNode = nil
-  let leafPath = sm.filePath & ".leaf"
+  let leafPath = storagePath(sm.filePath & ".leaf")
   if fileExists(leafPath):
     try:
       leafNode = parseFile(leafPath)
@@ -105,9 +106,10 @@ proc exportCheckpoint*(sm: SessionManager, store: Option[FileSnapshotStore], out
   var skipped = newJArray()
   if store.isSome:
     let filesDir = outDir / "files"
-    createDir(filesDir / "blobs")
-    if fileExists(store.get.indexFile):
-      copyFile(store.get.indexFile, filesDir / "index.jsonl")
+    createStorageDir(filesDir / "blobs")
+    let indexPath = storagePath(store.get.indexFile)
+    if fileExists(indexPath):
+      copyFile(indexPath, storagePath(filesDir / "index.jsonl"))
     var seen = initHashSet[string]()
     for record in store.get.loadIndex():
       for hash in [record.beforeHash, record.afterHash]:
@@ -128,7 +130,7 @@ proc exportCheckpoint*(sm: SessionManager, store: Option[FileSnapshotStore], out
           skipped.add(%hash)
           result.skippedSecrets.add(hash)
           continue
-        writeFile(filesDir / "blobs" / hash, data.get)
+        writeFile(storagePath(filesDir / "blobs" / hash), data.get)
         blobs.add(%*{"hash": hash, "size": data.get.len})
         inc result.blobs
 
@@ -150,7 +152,7 @@ proc exportCheckpoint*(sm: SessionManager, store: Option[FileSnapshotStore], out
   writeJsonAtomic(outDir / "manifest.json", manifest)
 
 proc readManifest(dir: string): JsonNode =
-  let path = dir / "manifest.json"
+  let path = storagePath(dir / "manifest.json")
   if not fileExists(path):
     raise newException(CheckpointError, "Missing manifest.json in " & dir)
   let node = try: parseFile(path)
@@ -165,7 +167,7 @@ proc readManifest(dir: string): JsonNode =
 
 proc sessionIdsIn(path: string): HashSet[string] =
   result = initHashSet[string]()
-  for line in lines(path):
+  for line in lines(storagePath(path)):
     let t = line.strip()
     if t.len == 0:
       continue
@@ -179,11 +181,11 @@ proc sessionIdsIn(path: string): HashSet[string] =
 
 proc uniqueSessionPath(sessionsRoot, cwd, id: string): string =
   let bucket = sessionsRoot / sanitizeCwdBucket(cwd)
-  createDir(bucket)
+  createStorageDir(bucket)
   let stamp = now().utc.format("yyyyMMdd'T'HHmmss")
   var path = bucket / (stamp & "_" & id & ".jsonl")
   var suffix = 1
-  while fileExists(path) or fileExists(path & ".lock"):
+  while fileExists(storagePath(path)) or fileExists(storagePath(path & ".lock")):
     path = bucket / (stamp & "_" & id & "_" & $suffix & ".jsonl")
     inc suffix
   path
@@ -192,7 +194,7 @@ proc importCheckpoint*(dir, sessionsRoot, targetCwd: string, force = false): Che
   ## Import a checkpoint bundle into the sessions root for `targetCwd`.
   discard readManifest(dir)
   let sourceSession = dir / "session.jsonl"
-  if not fileExists(sourceSession):
+  if not fileExists(storagePath(sourceSession)):
     raise newException(CheckpointError, "Missing session.jsonl in " & dir)
   let header = readSessionHeader(sourceSession)
   result.originalSessionId = header{"id"}.getStr("")
@@ -207,7 +209,7 @@ proc importCheckpoint*(dir, sessionsRoot, targetCwd: string, force = false): Che
     result.sessionId = genSessionUuid()
     result.renamed = true
 
-  let raw = stripUtf8Bom(readFile(sourceSession))
+  let raw = stripUtf8Bom(readFile(storagePath(sourceSession)))
   let firstNewline = raw.find('\n')
   let headerLine = if firstNewline >= 0: raw[0 ..< firstNewline] else: raw
   let rest = if firstNewline >= 0: raw[firstNewline + 1 .. ^1] else: ""
@@ -218,16 +220,17 @@ proc importCheckpoint*(dir, sessionsRoot, targetCwd: string, force = false): Che
   newHeader["cwd"] = %targetCwd
   let newRaw = encodeJsonUtf8(newHeader) & "\n" & rest
   let dest = uniqueSessionPath(sessionsRoot, targetCwd, result.sessionId)
-  writeFile(dest, newRaw)
+  writeFile(storagePath(dest), newRaw)
   result.sessionPath = dest
 
   let filesDir = dir / "files"
-  if dirExists(filesDir):
+  if dirExists(storagePath(filesDir)):
     let destFiles = dest & ".files"
-    createDir(destFiles / "blobs")
-    if fileExists(filesDir / "index.jsonl"):
-      copyFile(filesDir / "index.jsonl", destFiles / "index.jsonl")
-    let blobsDir = filesDir / "blobs"
+    createStorageDir(destFiles / "blobs")
+    let sourceIndex = storagePath(filesDir / "index.jsonl")
+    if fileExists(sourceIndex):
+      copyFile(sourceIndex, storagePath(destFiles / "index.jsonl"))
+    let blobsDir = storagePath(filesDir / "blobs")
     if dirExists(blobsDir):
       for kind, path in walkDir(blobsDir):
         if kind != pcFile:
@@ -236,9 +239,9 @@ proc importCheckpoint*(dir, sessionsRoot, targetCwd: string, force = false): Che
         let data = readFile(path)
         if name.len != 64 or sha256Hex(data) != name:
           raise newException(CheckpointError, "Corrupt checkpoint blob: " & name)
-        writeFile(destFiles / "blobs" / name, data)
+        writeFile(storagePath(destFiles / "blobs" / name), data)
 
-  let leafPath = dir / "session.jsonl.leaf"
+  let leafPath = storagePath(dir / "session.jsonl.leaf")
   if fileExists(leafPath):
     try:
       var leaf = parseFile(leafPath)

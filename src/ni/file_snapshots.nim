@@ -2,7 +2,7 @@
 # The JSONL stays Pi-compatible; snapshots live under <session>.jsonl.files/.
 
 import std/[json, options, os, sets, strutils, tempfiles]
-import ./[types, session, trust, sha256, utf8]
+import ./[types, session, trust, sha256, utf8, storage_paths]
 
 const
   FileSnapshotFormatVersion* = 1
@@ -102,7 +102,7 @@ proc openFileSnapshotStore*(sm: SessionManager): Option[FileSnapshotStore] =
   ## (persist=false) may export snapshots; only the writer records new ones.
   if sm.isNil or sm.filePath.len == 0:
     return none(FileSnapshotStore)
-  if not sm.persist and not fileExists(sm.filePath):
+  if not sm.persist and not fileExists(storagePath(sm.filePath)):
     return none(FileSnapshotStore)
   let root = sm.filePath & ".files"
   some(FileSnapshotStore(
@@ -113,17 +113,14 @@ proc openFileSnapshotStore*(sm: SessionManager): Option[FileSnapshotStore] =
     writable: sm.persist
   ))
 
-proc ensureDirs(store: FileSnapshotStore) =
-  createDir(store.blobsDir)
-
 proc putBlob*(store: FileSnapshotStore, data: string): string =
   ## Store bytes by SHA-256 and return the hex hash.
   result = sha256Hex(data)
-  let path = store.blobsDir / result
+  let path = storagePath(store.blobsDir / result)
   if fileExists(path):
     return
-  store.ensureDirs()
-  let (f, temporary) = createTempFile(".ni-blob-", "", store.blobsDir)
+  createStorageDir(store.blobsDir)
+  let (f, temporary) = createTempFile(".ni-blob-", "", storagePath(store.blobsDir))
   try:
     try:
       f.write(data)
@@ -141,7 +138,7 @@ proc putBlob*(store: FileSnapshotStore, data: string): string =
 proc loadBlob*(store: FileSnapshotStore, hash: string): Option[string] =
   if hash.len == 0:
     return none(string)
-  let path = store.blobsDir / hash
+  let path = storagePath(store.blobsDir / hash)
   if not fileExists(path):
     return none(string)
   try:
@@ -227,11 +224,11 @@ proc commit*(store: FileSnapshotStore, entryId: string, prepared: PreparedChange
   if prepared.isNil or prepared.changes.len == 0:
     return
   try:
-    createDir(store.root)
+    createStorageDir(store.root)
     let timestamp = nowIsoUtc()
     var f: File
     try:
-      f = open(store.indexFile, fmAppend)
+      f = open(storagePath(store.indexFile), fmAppend)
     except CatchableError as e:
       store.diagnostics.add("Cannot open snapshot index: " & e.msg)
       return
@@ -268,10 +265,11 @@ proc parseRecord(node: JsonNode): Option[FileChangeRecord] =
   ))
 
 proc loadIndex*(store: FileSnapshotStore): seq[FileChangeRecord] =
-  if not fileExists(store.indexFile):
+  let path = storagePath(store.indexFile)
+  if not fileExists(path):
     return @[]
   try:
-    for line in lines(store.indexFile):
+    for line in lines(path):
       let trimmed = line.strip()
       if trimmed.len == 0:
         continue
@@ -297,8 +295,9 @@ proc restoreFile*(path, contents: string, mode: int): bool =
   ## Atomically replace a file, preserving the recorded mode when possible.
   let dir = parentDir(path)
   if dir.len > 0:
-    createDir(dir)
-  let (f, temporary) = createTempFile(".ni-rewind-", "", (if dir.len > 0: dir else: getCurrentDir()))
+    createStorageDir(dir)
+  let (f, temporary) = createTempFile(".ni-rewind-", "",
+    storagePath(if dir.len > 0: dir else: getCurrentDir()))
   try:
     try:
       f.write(contents)
@@ -310,7 +309,7 @@ proc restoreFile*(path, contents: string, mode: int): bool =
         setFilePermissions(temporary, bitsToPermissions(mode))
       except CatchableError:
         discard
-    moveFile(temporary, path)
+    moveFile(temporary, storagePath(path))
     result = true
   except CatchableError:
     result = false
@@ -322,19 +321,19 @@ proc journalPath*(store: FileSnapshotStore): string =
   store.root / "rewind-journal.json"
 
 proc hasRewindJournal*(store: FileSnapshotStore): bool =
-  fileExists(store.journalPath)
+  fileExists(storagePath(store.journalPath))
 
 proc readRewindJournal*(store: FileSnapshotStore): Option[JsonNode] =
   if not store.hasRewindJournal:
     return none(JsonNode)
   try:
-    some(parseFile(store.journalPath))
+    some(parseFile(storagePath(store.journalPath)))
   except CatchableError:
     none(JsonNode)
 
 proc clearRewindJournal*(store: FileSnapshotStore) =
   try:
     if store.hasRewindJournal:
-      removeFile(store.journalPath)
+      removeFile(storagePath(store.journalPath))
   except CatchableError:
     discard

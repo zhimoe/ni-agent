@@ -74,6 +74,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Ni removes unc
 | `src/ni/skills.nim` | Discover skills and prompt templates and expand their arguments. |
 | `src/ni/prompt.nim` | Assemble tools, instructions, project context, skills, and MCP metadata into the system prompt. |
 | `src/ni/session.nim` | Read and write Pi v3 JSONL sessions, manage branches, and export transcripts. |
+| `src/ni/storage_paths.nim` | Use extended Windows paths for session, snapshot and checkpoint I/O while keeping paths in stored data and CLI output portable. |
 | `src/ni/agent.nim` | Run model and tool turns, manage queued messages, and compact history. |
 | `src/ni/terminal_io.nim` | Decode POSIX and Windows console input, measure terminal width, and handle clipboard output. |
 | `src/ni/keybindings.nim` | Load the follow-up shortcut from Pi's keybinding configuration. |

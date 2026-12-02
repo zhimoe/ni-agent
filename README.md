@@ -189,7 +189,7 @@ Start Ni with `./ni --subagents` and ask it to investigate or implement independ
 Workers use an agent profile. Two are built in:
 
 - `general` inherits the parent's active built-in tools, model, and permission ceiling.
-- `explore` is read-only and uses `read`, `grep`, `find`, and `ls`.
+- `explore` is read-only and uses `read`, `grep`, `find`, and `ls`. On Windows its file-only tasks use the same workspace and sensitive-file checks. Profiles that require subprocess isolation still require a supported sandbox backend.
 
 Profiles can select the built-in tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`); MCP tools are not passed to workers yet. A profile with `spawn: true` also receives the subagent control tools and can start nested workers, up to a total depth of two (the top-level worker plus one nested level). Nested workers receive the same narrowed tools and permissions. `send_agent` queues a follow-up behind a running task or reuses a completed worker and its session; workers stay alive until the parent session closes.
 

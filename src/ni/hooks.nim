@@ -90,12 +90,20 @@ proc runOne(spec: HookSpec, inv: HookInvocation): tuple[code: int, stdout, stder
   let (exe, baseArgs) = resolveBashShell(inv.settings.shellPath)
   if exe.len == 0:
     return (1, "", "hook shell is unavailable")
-  let (stderrFile, stderrPath) = createTempFile("ni-hook-", ".err", getTempDir())
+  when defined(windows):
+    if splitFile(exe).name.cmpIgnoreCase("cmd") == 0:
+      return (1, "", "hooks require a POSIX shell such as Git Bash")
+  let tempDir = if not inv.policy.isNil and inv.policy.sandboxTempDir.len > 0:
+    inv.policy.sandboxTempDir
+  else:
+    getTempDir()
+  let (stderrFile, stderrPath) = createTempFile("ni-hook-", ".err", tempDir)
   stderrFile.close()
   defer:
     if fileExists(stderrPath):
       removeFile(stderrPath)
-  let command = "(" & spec.command & ") 2>" & quoteShell(stderrPath)
+  let shellPath = when defined(windows): stderrPath.replace('\\', '/') else: stderrPath
+  let command = "(" & spec.command & ") 2>" & quoteShellPosix(shellPath)
   let (wrappedExe, wrappedArgs) = inv.policy.wrapProcess(exe, baseArgs, inv.cwd)
   let reply = runProcessCapture(wrappedExe, wrappedArgs & @[command], inv.cwd,
     hookEnvironment(inv), spec.timeoutMs.float / 1000.0, inv.abort,

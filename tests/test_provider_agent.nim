@@ -1,13 +1,14 @@
 # Unit and integration tests for LLM providers (SSE streaming, DeepSeek reasoning_content, OpenAI Responses), sessions, and Agent loop.
 
 import std/[json, options, os, strutils, tables, unittest]
-import ../src/ni/[types, config, trust, provider, tools, mcp, session, agent, loopguard, file_snapshots, rewind, sha256]
+import ../src/ni/[types, config, trust, provider, tools, mcp, session, agent, loopguard, file_snapshots, rewind, sha256,
+                 storage_paths]
 
 suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
   test "OpenAI Completions SSE streaming with DeepSeek reasoning_content & multi-chunk tool_calls":
     let tmp = getTempDir() / ("ni_prov_" & $nowUnixMs())
     createDir(tmp)
-    defer: removeDir(tmp)
+    defer: removeDir(storagePath(tmp))
 
     var capturedBodies: seq[JsonNode] = @[]
     var callNum = 0
@@ -107,7 +108,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     # The agent loop recorded the write's before/after snapshots.
     let snapStore = openFileSnapshotStore(reloaded).get()
     let snapIndex = snapStore.loadIndex()
-    check snapIndex.len == 1
+    require snapIndex.len == 1
     check snapIndex[0].tool == "write"
     check snapIndex[0].rel == "hello.txt"
     check snapIndex[0].existedBefore == false

@@ -2,7 +2,7 @@
 
 import std/[json, jsonutils, monotimes, options, os, sets, strutils, tables, times]
 when defined(windows):
-  import std/winlean
+  import std/[sequtils, winlean]
 else:
   import std/posix
 import ./[agent, config, provider, sandbox, session, subagents, subagent_profiles,
@@ -74,7 +74,14 @@ proc runSubagentWorker*(): int =
   let policy = newSecurityPolicy(cwd, request.agentDir, request.security)
   policy.workspaceReadsOnly = request.readOnly
   var sandboxMode = request.sandboxMode
-  if not request.network and sandboxMode == sandboxOff:
+  let nativeReadOnly = when defined(windows):
+    # These read-only tools run in process, and grep does not start ripgrep in
+    # this mode. Preserve explicit sandbox requests and delegated profiles.
+    request.readOnly and not request.allowSpawn and
+      request.tools.allIt(it in ["read", "grep", "find", "ls"])
+  else:
+    false
+  if not request.network and sandboxMode == sandboxOff and not nativeReadOnly:
     sandboxMode = if request.readOnly: sandboxReadOnly else: sandboxWorkspaceWrite
   if request.readOnly and sandboxMode == sandboxOff and
       ("bash" in request.tools or "powershell" in request.tools):

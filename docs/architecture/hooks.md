@@ -104,7 +104,8 @@ Hook 的 stdout 用于回答，stderr 在退出码 2 时作为反馈。输出上
 
 ## 执行环境
 
-- Hook 命令由 `bash -c`（Windows 上使用 Ni 已解析的 Git Bash）执行；找不到 shell 时报告诊断并跳过。
+- Hook 命令由 POSIX shell 执行，Windows 上使用 Git Bash。找不到可用的 POSIX shell 时记录诊断。
+- stderr 单独捕获。Windows 路径按 Git Bash 的语法引用。启用进程沙箱时，捕获文件放在沙箱可写的临时目录。
 - 不继承 API key、OAuth token、MCP 凭据等敏感环境变量。只保留 `PATH`、`HOME`、`USER`、`SHELL`、`TERM`、`LANG`、`TZ`、`LC_*`、临时目录和 `NI_*`。
 - 设置 `NI_HOOK=1`；hook 内部再次启动 Ni 时不会递归执行 hooks。
 - 若当前 sandbox 不为 `off`，使用 `SecurityPolicy.wrapProcess` 把 hook 放进同一文件/网络边界。

@@ -36,10 +36,28 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Nim
+        if: runner.os != 'macOS'
         uses: jiro4989/setup-nim-action@v2
         with:
           nim-version: ${{ matrix.nim }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install prebuilt Nim on macOS
+        if: runner.os == 'macOS'
+        env:
+          NIM_VERSION: ${{ matrix.nim }}
+          NIM_RELEASE: 2026-11-13-version-2-4-b27dcb4f70883978e984e427cc24b64eeb7c875f
+          NIM_SHA256: 0ba92eb537755ca3bdabd5add1a3b14ab114b382debdcdf647f5152675ef62a9
+        run: |
+          nim_dir="$RUNNER_TEMP/nim-$NIM_VERSION"
+          archive="$RUNNER_TEMP/nim-macos.tar.xz"
+          curl --fail --show-error --silent --location --retry 2 --max-time 90 \
+            "https://github.com/nim-lang/nightlies/releases/download/$NIM_RELEASE/nim-$NIM_VERSION-macosx_arm64.tar.xz" \
+            --output "$archive"
+          printf '%s  %s\n' "$NIM_SHA256" "$archive" | shasum -a 256 -c -
+          mkdir -p "$nim_dir"
+          tar -xJf "$archive" -C "$nim_dir" --strip-components=1
+          echo "$nim_dir/bin" >> "$GITHUB_PATH"
 
       - name: Install Python
         uses: actions/setup-python@v7
@@ -66,7 +84,12 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y bubblewrap apparmor-profiles
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)" = 1 ]; then
+            sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          fi
+          bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-net \
+            --ro-bind / / --proc /proc --dev /dev -- /bin/true
 
       - name: Build and run the test suite
         run: nimble test
