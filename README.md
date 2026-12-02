@@ -28,7 +28,16 @@ Use `--max-turns <N>` to set the agent turn limit for each run. The default is 6
 
 ### Windows
 
-从 `dist/windows` 选择 `x64` 或 `arm64`，复制完整目录到 Windows，再从该目录运行 `.\ni.exe`。重新编译和打包见 [Windows 使用与打包说明](docs/windows.md)。
+Choose the `x64` or `arm64` package under `dist/windows`. Keep `ni.exe`, the two OpenSSL DLLs and `cacert.pem` in the same folder, then run `.\ni.exe` in PowerShell. Ni reads Pi settings from `%USERPROFILE%\.pi\agent`. Git for Windows provides Bash for the shell tool.
+
+Build the portable packages on macOS or Linux with Nim, Zig and Python 3.11 or newer.
+
+```sh
+python3 scripts/package_windows.py                    # x64 and ARM64
+python3 scripts/package_windows.py --arch x64         # one architecture
+```
+
+To build only the executable on Windows, run `nim c -d:release -o:ni.exe src/ni.nim` and use the DLLs and certificate bundle from the matching package. The [Windows console notes](docs/lessons/windows-console.md) cover CMD input and native compatibility checks.
 
 ### Herdr
 
@@ -56,15 +65,19 @@ Choose **Reload config** in Herdr (default `Ctrl+B`, then `Shift+R`). Press `Ctr
 
 ### Session recovery
 
-Ni 0.3.0 gives each saved session one writer at a time across Ni processes. If a session is already open for writing, close or switch away from it in the other process and retry. Use `--no-session --session <id-or-path>` to work from an in-memory copy. The operating system releases the writer lock when Ni exits, including after a forced stop.
+Each saved session has one writer at a time across Ni processes. If a session is already open for writing, close or switch away from it in the other process and retry. Use `--no-session --session <id-or-path>` to work from an in-memory copy. The operating system releases the writer lock when Ni exits, including after a forced stop.
 
 When a session contains malformed JSONL, Ni reports the file and the first affected line. It preserves the original bytes and starts the next entry on a new line, including when the last complete record has no final newline.
-- **Sessions.** Resume or fork Pi v3 JSONL sessions, navigate conversation branches, compact history, and export HTML, Markdown, or JSONL.
-- **Headless modes and SDK.** `--print` prints the final reply, `--mode json` streams JSONL events, and `--mode rpc` accepts JSONL commands on stdin. During model streaming, RPC clients can inspect state, steer, queue follow-ups, or abort. Other commands wait for the prompt to finish. The stable [embedding SDK](docs/sdk.md) lets Nim programs drive the same runtime without a TTY or TUI.
 
-RPC clients can use `get_entries` with an optional `since` entry ID to read session history in append order. `get_tree` returns nested branches and their labels. `get_fork_messages` lists the text prompts available for forking.
+Ni can resume or fork Pi v3 JSONL sessions, navigate conversation branches, compact history, and export HTML, Markdown, or JSONL.
 
 Use `--session-id <id>` to continue an exact session ID in the current workspace or create it on first use. If older versions created multiple logs for one ID, Ni opens the most recently modified log. Use `--no-session --fork <id-or-path>` to continue from a saved branch in memory.
+
+### Headless modes and SDK
+
+`--print` prints the final reply. `--mode json` streams JSONL events and `--mode rpc` accepts JSONL commands on stdin. During model streaming, RPC clients can inspect state, steer, queue follow-ups, or abort. Other commands wait for the prompt to finish. Nim programs can drive the same runtime without a TTY through the [embedding SDK](docs/architecture/sdk.md).
+
+RPC clients can use `get_entries` with an optional `since` entry ID to read session history in append order. `get_tree` returns nested branches and labels, and `get_fork_messages` lists the text prompts available for forking.
 
 JSON mode emits a Pi v3 session header before the first agent event. RPC `get_session_stats` includes session-wide user, assistant, tool call and tool result counts, plus an estimate for the active context.
 
@@ -88,7 +101,7 @@ Inside the TUI, `/rewind [entry-id]` opens the same flow and asks for confirmati
 
 ### Editors and HTTP
 
-`ni --acp` speaks ACP over stdio for editors such as Zed and Neovim. One connection negotiates ACP v1 or v2 during `initialize`; the two wire adapters share the same session, permission, and tool engine. ACP clients receive streaming message and tool updates and answer permission requests through `session/request_permission`. See [ACP acceptance](docs/acp-acceptance.md) for a tested Zed configuration and results.
+`ni --acp` speaks ACP over stdio for ACP-capable editors. One connection negotiates ACP v1 or v2 during `initialize`; the two wire adapters share the same session, permission, and tool engine. ACP clients receive streaming message and tool updates and answer permission requests through `session/request_permission`. See [ACP acceptance](docs/lessons/acp-acceptance.md) for a tested Zed configuration and results.
 
 `ni serve` starts a local HTTP API with server-sent events. It binds `127.0.0.1` by default, prints a random bearer token, and requires it on every `/v1` route except `/v1/health`.
 
@@ -124,7 +137,7 @@ Tool, file, Shell, MCP, sub-agent, and hook output is treated as external data. 
 }
 ```
 
-These settings are user-scoped; project settings cannot disable them. See [Transcript safety](docs/transcript-safety.md).
+These settings are user-scoped; project settings cannot disable them. See [Transcript safety](docs/architecture/transcript-safety.md).
 
 ### Hooks
 
@@ -146,7 +159,7 @@ Hooks run a local shell command at lifecycle points without loading a plugin VM:
 }
 ```
 
-`before_tool` can deny, `after_tool` can append or replace text, and a `stop` hook exiting with code 2 sends its stderr back to the agent. Hooks receive event JSON on stdin and `NI_HOOK_*` environment variables, run under the active sandbox, do not inherit API keys, and are covered by the same redaction and taint rules. Project hooks are ignored unless user settings set `hooks.allowProject`. See [Hooks](docs/hooks.md).
+`before_tool` can deny, `after_tool` can append or replace text, and a `stop` hook exiting with code 2 sends its stderr back to the agent. Hooks receive event JSON on stdin and `NI_HOOK_*` environment variables, run under the active sandbox, do not inherit API keys, and are covered by the same redaction and taint rules. Project hooks are ignored unless user settings set `hooks.allowProject`. See [Hooks](docs/architecture/hooks.md).
 
 ### Goal mode
 
@@ -162,7 +175,7 @@ Hooks run a local shell command at lifecycle points without loading a plugin VM:
 }
 ```
 
-`/goal` with no argument shows the current goal; `cancel`, `pause`, and `resume` manage it. See [Goal mode](docs/goal-mode.md).
+`/goal` with no argument shows the current goal; `cancel`, `pause`, and `resume` manage it. See [Goal mode](docs/architecture/goal-mode.md).
 
 ### Subagents
 
@@ -209,10 +222,16 @@ OAuth discovery supports dynamic client registration and a preconfigured `oauth.
 nimble test
 ```
 
-The test task rebuilds Ni and runs unit and integration tests. The integration tests use local mock servers and require Python 3. Safety, hooks, and goal-mode smoke tests can be run directly:
+The test task rebuilds Ni and runs unit and integration tests. The integration tests use local mock servers and require Python 3. On Linux, install bubblewrap and use an environment that supports its namespaces for the sandbox and restricted subagent tests. Run the safety, hooks and goal-mode smoke test directly when working on those paths.
 
 ```sh
 python3 tests/check_goal_hooks.py "$PWD/ni"
 ```
 
-See the [0.5.0 feature checklist](docs/feature-checklist.md) for everyday workflows, verified behavior, and remaining gaps. The [CLI agent comparison](docs/cli-agent-comparison.md) covers the earlier audit and [TODO](TODO.md) tracks follow-up work. [Architecture](docs/architecture.md) describes the runtime and module layout. Ni is distributed under the [MIT License](LICENSE).
+## Documentation
+
+- [Architecture, lessons learned, and research](docs/README.md)
+- [Main status and remaining work](TODO.md)
+- [Release checks](docs/lessons/release-checks.md)
+
+Ni is distributed under the [MIT License](LICENSE).

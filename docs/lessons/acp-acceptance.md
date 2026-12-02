@@ -1,8 +1,6 @@
 # ACP acceptance with real editors
 
-Date: 2026-12-01  
-Ni: `feat/rewind-checkpoint` (ACP v1/v2 adapter)  
-Host: macOS, Zed 1.30.2
+The acceptance run used Ni `e8e7f83` and Zed 1.30.2 on macOS on 2026-12-01.
 
 ## Zed
 
@@ -16,7 +14,7 @@ Zed was configured with a temporary custom agent entry and keybinding:
   "agent_servers": {
     "Ni": {
       "type": "custom",
-      "command": "/Users/zhimoe/code/ni-agent/ni",
+      "command": "/absolute/path/to/ni",
       "args": ["--acp"],
       "env": {}
     }
@@ -37,7 +35,7 @@ Zed was configured with a temporary custom agent entry and keybinding:
           "custom": {
             "name": "Ni",
             "command": {
-              "command": "/Users/zhimoe/code/ni-agent/ni",
+              "command": "/absolute/path/to/ni",
               "args": ["--acp"]
             }
           }
@@ -67,9 +65,6 @@ thread. The settings and keymap were restored after the run.
 - Approving with `cmd-y` worked end to end, so the ACP permission bridge and
   the shell/file security prompt share the same decision path.
 
-Screenshots from the run are in `/tmp/zed-screen10.png` through
-`/tmp/zed-screen13.png` on the acceptance machine.
-
 ## Neovim
 
 Neovim was not installed on the acceptance machine, so this path was not
@@ -94,11 +89,8 @@ chosen plugin before claiming Neovim support.
 
 ## Windows
 
-The Windows CI job runs `tests/check_acp.py` and `tests/check_http.py` against
-`ni.exe`. They cover ACP stdio framing, permission requests, HTTP loopback,
-SSE, and dialog delivery with a local mock provider. Run them on a native
-Windows machine with the commands in [Windows 使用与打包](windows.md) and record
-the terminal and result here before claiming a full Windows acceptance.
+The CI workflow includes Windows x64 jobs for ACP stdio, HTTP loopback,
+SSE and permission dialogs with a local mock provider. See the [main status](../../TODO.md) for the tested commit and [Windows console notes](windows-console.md) for the rerun commands.
 
 ## Follow-ups
 

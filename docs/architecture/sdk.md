@@ -4,7 +4,7 @@
 
 ## Example
 
-See [examples/embed_ni.nim](../examples/embed_ni.nim):
+See [examples/embed_ni.nim](../../examples/embed_ni.nim):
 
 ```nim
 import ni/sdk
