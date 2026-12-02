@@ -10,9 +10,18 @@ The terminal interface renders stream events above the editor. Fullscreen mode k
 
 RPC reads stdin on a dedicated thread. The agent thread processes prompt controls while waiting for provider data or a dialog response. Commands that change the session run after the active prompt settles.
 
+## Configuration and ownership
+
+The CLI owns argument validation for the terminal, RPC, ACP and HTTP entry points. Configuration resolves from the user agent directory and trusted project files, with explicit process options layered on top. Provider selection and tool discovery consume the effective configuration. Execution checks the enabled tool list and the current security policy at the tool boundary, including for deferred tools.
+
+Each runtime owns its active session, provider registry, tools, MCP connections and sandbox resources. `runtime_factory.nim` builds a bundle for ACP, HTTP and the SDK. Closing a bundle releases the session writer lock, MCP connections, sandbox scratch and child processes. The HTTP adapter gives each session its own worker thread and bounds concurrent sessions and event history.
+
+The file tools use the workspace policy directly. Shell commands, stdio MCP and hooks use the process sandbox when enabled. Model requests and configured HTTP MCP use Ni's HTTP client. Keep approval, OS process isolation, transport authorization and transcript redaction distinct when reviewing a new entry point.
+
 ## Sessions and file rewind
 
 The session is an append-only Pi v3 JSONL tree. Each saved session has one writer. Pi-compatible messages and parent links stay in JSONL. Ni keeps the branch cursor, file snapshots, goals and prompt identity in sidecars.
+An unknown Pi entry with an ID and type stays in the tree and in forks with its original payload. The model context uses supported message and compaction records.
 
 `write` and `edit` produce before/after mutations. The runtime stores file bytes by SHA-256 in `<session>.jsonl.files/blobs/` and associates them with the tool-result entry in `index.jsonl`. Rewind finds the common ancestor of the source and target. It undoes tracked changes along the source path, reapplies changes along the target path and then moves the session cursor. A content check before each file operation protects subsequent user edits by default. The rewind journal records the intended file operations, which can complete individually.
 
@@ -36,6 +45,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Ni removes unc
 | File | Responsibility |
 | --- | --- |
 | `src/ni.nim` | Parse CLI arguments, initialize the runtime, and select the output mode. |
+| `src/ni/cli_options.nim` | Validate shared CLI, ACP and HTTP option values. |
 | `src/ni/config.nim` | Load settings, models, credentials, and project instructions. Resolve `$ENV` and `!command` config values. |
 | `src/ni/trust.nim` | Resolve project trust and enforce workspace and command permissions. |
 | `src/ni/types.nim` | Define messages, content blocks, stream events, and Pi v3 JSON codecs. |
@@ -80,3 +90,12 @@ Git worktree isolation starts from the parent's committed `HEAD`. Ni removes unc
 The provider registry accepts `ApiAdapterProc` adapters and an injectable `HttpStreamTransport`. Tests can supply a transport that emits mock SSE events. The security policy accepts a `CommandSandboxProc` to wrap executable and argument lists before launch.
 
 MCP tools with `deferred` or `codemode` exposure are available through `tool_search`. This keeps their schemas out of the initial prompt until the agent activates them.
+
+## Where behavior is verified
+
+| Surface | Regression coverage |
+| --- | --- |
+| Runtime, provider streaming, persistence, SDK | The [Nim suite](../../tests/test_all.nim) exercises these modules and starts the compiled CLI for end-to-end cases. Mock providers exercise message replay, compaction, retries and stop reasons. |
+| Terminal and file rewind | [PTY scrolling and input](../../tests/check_tui_scroll.py) and [PTY rewind](../../tests/check_tui_rewind.py) exercise submitted frames, keyboard and mouse input, and rewind confirmation. [Windows console](../../tests/check_windows_console.py) covers the native console path. |
+| Client adapters and background tasks | [ACP](../../tests/check_acp.py), [HTTP/SSE](../../tests/check_http.py), [subagents](../../tests/check_subagent_advanced.py) and [Goal/hooks](../../tests/check_goal_hooks.py) drive the built executable with local fixtures. |
+| Binary distribution | The [release checklist](../lessons/release-checks.md#打包) covers build targets, archive contents and smoke tests of the packaged executables. |

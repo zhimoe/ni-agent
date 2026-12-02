@@ -159,6 +159,18 @@ def main():
             "models": [{"id": "acp", "maxTokens": 4096}],
         }}}), encoding="utf-8")
 
+        for args, diagnostic in [
+            (["--sandbox", "read-olny"], "--sandbox expects"),
+            (["--security", "strcit"], "--security expects"),
+            (["--max-turns", "0"], "--max-turns expects"),
+            (["--model", "--no-mcp"], "Missing value for --model"),
+            (["--unknown"], "Unknown ACP option"),
+        ]:
+            invalid = subprocess.run([binary, "--acp", *args], cwd=workspace, input="",
+                                     capture_output=True, text=True, timeout=10)
+            assert invalid.returncode != 0 and not invalid.stdout, args
+            assert diagnostic in invalid.stderr, invalid.stderr
+
         # ACP v1
         process, client = start_client(binary, agent, workspace)
         try:

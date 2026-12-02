@@ -3,7 +3,7 @@
 import std/[asynchttpserver, asyncdispatch, asyncnet, atomics, httpcore, json, locks,
             net, options, os, strutils, sysrand, tables, times]
 import ./[types, config, trust, provider, session, agent, runtime_factory, event_json,
-          state_json, release_info, rewind, file_snapshots, utf8, goal]
+          state_json, release_info, rewind, file_snapshots, utf8, goal, cli_options]
 
 type
   ServeOptions = object
@@ -610,45 +610,41 @@ proc parseServeOptions(args: seq[string], ok: var bool): ServeOptions =
   var i = 0
   while i < args.len:
     case args[i]
-    of "serve", "--http": discard
     of "--host":
-      result.host = args[i + 1]; inc i
-      if result.host != "127.0.0.1" and result.host != "localhost":
-        result.allowRemote = true
+      result.host = optionValue(args, i)
+      result.allowRemote = result.host notin ["127.0.0.1", "localhost"]
     of "--port":
-      result.port = parseInt(args[i + 1]); inc i
+      result.port = integerOption(optionValue(args, i), "--port", 0, 65535)
     of "--token":
-      result.token = args[i + 1]; inc i
+      result.token = optionValue(args, i)
     of "--token-file":
-      result.token = readFile(args[i + 1]).strip(); inc i
+      result.token = readFile(optionValue(args, i)).strip()
+      if result.token.len == 0:
+        raise newException(CliArgumentError, "--token-file must contain a token")
     of "--workspace":
-      result.workspace = resolvePathFrom(args[i + 1], getCurrentDir()); inc i
+      result.workspace = resolvePathFrom(optionValue(args, i), getCurrentDir())
     of "--agent-dir":
-      result.agentDir = args[i + 1]; inc i
-    of "--model": result.modelPattern = args[i + 1]; inc i
-    of "--provider": result.providerOverride = args[i + 1]; inc i
-    of "--api-key": result.cliApiKey = args[i + 1]; inc i
+      result.agentDir = optionValue(args, i)
+    of "--model": result.modelPattern = optionValue(args, i)
+    of "--provider": result.providerOverride = optionValue(args, i)
+    of "--api-key": result.cliApiKey = optionValue(args, i)
     of "--security":
-      case args[i + 1].toLowerAscii()
-      of "strict": result.security = some(smStrict)
-      of "permissive": result.security = some(smPermissive)
-      else: result.security = some(smBalanced)
-      inc i
+      result.security = some(securityOption(optionValue(args, i)))
     of "--sandbox":
-      case args[i + 1].toLowerAscii()
-      of "read-only": result.sandboxMode = sandboxReadOnly
-      of "workspace-write": result.sandboxMode = sandboxWorkspaceWrite
-      else: result.sandboxMode = sandboxOff
-      inc i
+      result.sandboxMode = sandboxOption(optionValue(args, i))
     of "--no-mcp": result.noMcp = true
     of "--subagents": result.subagentsEnabled = true
     of "--max-sessions":
-      result.maxSessions = parseInt(args[i + 1]); inc i
+      result.maxSessions = integerOption(optionValue(args, i), "--max-sessions", 1, high(int))
     of "-h", "--help":
+      stdout.writeLine("Usage: ni serve [--host <addr>] [--port <n>] [--token <token>] " &
+        "[--token-file <path>] [--workspace <dir>] [--agent-dir <dir>] [--model <name>] " &
+        "[--provider <name>] [--api-key <key>] [--security <mode>] [--sandbox <mode>] " &
+        "[--no-mcp] [--subagents] [--max-sessions <n>]")
       ok = false
       return
     else:
-      discard
+      raise newException(CliArgumentError, "Unknown serve option: " & args[i])
     inc i
   if result.token.len == 0:
     result.token = randomToken()

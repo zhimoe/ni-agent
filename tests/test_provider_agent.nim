@@ -244,6 +244,35 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check session.branchTo("")
     check loadSessionFile(external, persist = false).activeBranchEntries().len == 0
 
+  test "Resume and fork keep Pi extension entries and their parent links":
+    let tmp = getTempDir() / ("ni_extensions_" & $nowUnixMs())
+    createDir(tmp)
+    defer: removeDir(tmp)
+    let sourcePath = tmp / "pi.jsonl"
+    writeFile(sourcePath, """
+{"type":"session","version":3,"id":"extended"}
+{"type":"message","id":"before","parentId":null,"message":{"role":"user","content":"Before","timestamp":0}}
+{"type":"branch_summary","id":"other","parentId":"before","fromId":"old","summary":"Prior branch"}
+{"type":"message","id":"after","parentId":"other","message":{"role":"user","content":"After","timestamp":0}}
+""")
+    let resumed = loadSessionFile(sourcePath, persist = false)
+    let branched = forkSession(sourcePath, tmp, tmp / "sessions")
+    defer: branched.close()
+    let forked = loadSessionFile(branched.filePath, persist = false)
+    for sm in [resumed, forked]:
+      let history = sm.buildActiveContext().messages
+      require history.len == 2
+      check collectText(history[0].userBlocks) == "Before"
+      check collectText(history[1].userBlocks) == "After"
+      let entries = sm.activeBranchEntries()
+      require entries.len == 3
+      let opaque = entries[1].entryToJson()
+      check opaque["type"].getStr() == "branch_summary"
+      check opaque["fromId"].getStr() == "old"
+      check opaque["summary"].getStr() == "Prior branch"
+      check opaque["parentId"].getStr() == "before"
+      check entries[2].parentId == "other"
+
   test "Steering batches attachments and file references before one-at-a-time follow-ups":
     let tmp = getTempDir() / ("ni_queue_" & $nowUnixMs())
     createDir(tmp)

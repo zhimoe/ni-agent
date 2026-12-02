@@ -1,6 +1,6 @@
 # main 状态与能力缺口
 
-2026-12-02 审计。代码基线为合并后的 `7164bab`。当前源码仍报告 `0.6.0`，`v0.6.0` 标签指向较早的 `1d2fdc5`。使用入口见 [README](README.md)。
+2026-12-02 审计。当前构建报告 `0.6.0`，`v0.6.0` 标签指向较早的 `1d2fdc5`。本次本地包覆盖 macOS、Linux、Windows 的 x64 和 ARM64。构建方法与归档验收见 [发布验收](docs/lessons/release-checks.md)。
 
 ## 已可用
 
@@ -10,28 +10,33 @@
 | 终端与模型运行 | 全屏和普通终端模式、`Ctrl+R`、实时 `!` 输出、拖选和命令复制。支持轮数上限、错误分类与重试、循环检测、空回复恢复、缓存身份、用量回执。 |
 | 长任务与扩展 | 持久 Goal 与零工具 verifier、Shell hooks、工具输出 taint 与已知凭据脱敏。子 Agent 支持 profiles、后台、续跑、有限嵌套、worktree 与结构化报告。 |
 | 集成 | Pi 风格 JSONL/RPC、Nim 嵌入 SDK、ACP v1/v2、带权限对话框及有界事件重放的 HTTP/SSE、MCP stdio/HTTP/OAuth。 |
-| 平台 | CI 定义 macOS ARM64、Linux x64、Windows x64 矩阵。Windows 打包脚本生成 x64 和 ARM64 便携包。 |
+| 平台 | CI 定义 macOS ARM64、Linux x64、Windows x64 矩阵。打包脚本生成三种平台的 x64 和 ARM64 发行包。 |
+
+## 本次修复
+
+- Pi 会话恢复与分叉保留未知条目的父链和原始内容。回归用 `branch_summary` 测试前后消息可继续恢复。
+- CLI、ACP 与 HTTP 共用安全模式和沙箱参数校验。`serve` 拒绝无效端口、并发限制、缺值和未知选项。ACP 的诊断仍写 stderr。
+- 进阶子 Agent 回归改为按 JSON 事件类型读取。Linux 沙箱回归分别验证工作区内的 Shell 退出码与宿主文件在越界写入后保持原样。CI 显式安装 bubblewrap。
+- Windows 包说明已从旧文档路径解耦。macOS 包静态链接 OpenSSL 3，Linux 包将 glibc 2.28 作为构建目标。
 
 ## 验证范围
 
 | 环境 | 结果 |
 | --- | --- |
-| macOS ARM64 · Nim 2.4.2 · `7164bab` | `nimble test`、SDK 示例编译检查以及 PTY 滚动／拖选、PTY rewind、进阶子 Agent、ACP、HTTP/SSE、Goal/hooks 的独立回归全部通过。 |
-| Ubuntu 24.04 ARM64 容器 · Nim 2.4.2 · `7164bab` | 编译、SDK 示例检查、PTY 滚动与 rewind、ACP、HTTP/SSE、Goal/hooks 通过。启用可用的 bubblewrap 命名空间后，Nim 套件仅沙箱测试的 Shell 退出码断言失败。进阶子 Agent 独立脚本有读流超时，见下文。 |
-| Windows x64 / ARM64 · Nim 2.4.2 · `7164bab` | 两个目标的 `nim check` 通过。待用实际 Windows 运行当前版本和打包产物。 |
-| GitHub Actions · `8b82114` | 合并前远端 `main` 的 macOS ARM64、Linux x64、Windows x64 均通过。此次合并提交仍需在 GitHub 矩阵验证。 [CI 记录](https://github.com/zhimoe/ni-agent/actions/runs/46456132459) |
+| macOS ARM64 · Nim 2.4.2 | `nimble test` 通过 98 个用例，SDK 示例与六组独立回归通过。ARM64 与 x64 发行版启动、ACP 与 HTTP/SSE 通过，x64 通过 Rosetta 运行。 |
+| Ubuntu 24.04 ARM64 容器 · Nim 2.4.2 | 使用真实 bubblewrap 的 `nimble test` 通过 98 个用例，SDK 示例通过。Linux ARM64 和 x64 发行二进制均通过 PTY、rewind、进阶子 Agent、ACP、HTTP/SSE、Goal/hooks 回归。 |
+| Windows x64 / ARM64 | 发行包的 PE 位宽、机器类型、OpenSSL DLL 和证书包已检查。待补原生 Windows 运行结果。 |
+| GitHub Actions · `8b82114` | 合并前远端 `main` 的 macOS ARM64、Linux x64、Windows x64 均通过。本次构建使用本地验证。 [CI 记录](https://github.com/zhimoe/ni-agent/actions/runs/46456132459) |
 | 真实编辑器 · `e8e7f83` | 已有 Zed 1.30.2 对话、流式更新、权限批准实测。Neovim 与真实编辑器中的取消、恢复需要补测。 [ACP 验收](docs/lessons/acp-acceptance.md) |
 
 ## P0 · 正确性与发布门槛
 
 | 待补 | 证据与验收 |
 | --- | --- |
-| 会话恢复保留父链 | 已复现。原有用户消息与后续用户消息之间插入 Pi `branch_summary` 后，RPC `get_messages` 只返回后续用户消息。恢复与 fork 要保留穿过未知条目的父链，并对缺失工具结果、未知条目导出和损坏父链分别做回归。 [会话存储](src/ni/session.nim) |
-| `ni serve` 启动参数严格校验 | 已复现。`--sandbox read-olny` 仍开始监听，源码回退到 `off`。无效 `--security` 回退到 `balanced`，未知选项被忽略，缺值参数触发运行时错误。所有非法配置都应在绑定端口前报错并非零退出。 [参数解析](src/ni/serve.nim) |
+| 会话异常恢复 | 补充不完整工具事务、损坏父链和扩展条目跨协议对照。 [会话存储](src/ni/session.nim) |
 | 回退中断与部分失败恢复 | 代码已写 journal，但 CLI/TUI 发现未完成 journal 时只提示，单文件失败后仍可移动会话游标。用多文件中断或 I/O 失败用例明确恢复流程，核对文件与游标可对账，并保留冲突文件的用户改动。 [回退执行](src/ni/rewind.nim) |
-| Linux 沙箱行为与 CI | 配好 bubblewrap 和可用的命名空间后复现测试失败。测试在 `/tmp` 下用 `../shell-outside.txt` 检查工作区外写入。宿主上没有落盘，Shell 却返回 0。bubblewrap 会为沙箱挂载独立的 `/tmp`。将宿主路径拒绝与沙箱临时目录写入分别验收，并覆盖网络、凭据及模型工具、TUI `!`、RPC Bash、附件、配置命令、MCP 和 hooks 的权限路径。 [测试](tests/test_tools_skills_mcp.nim) · [沙箱](src/ni/sandbox.nim) · [CI](.github/workflows/ci.yml) |
+| 权限边界覆盖 | 进一步覆盖网络、凭据及模型工具、TUI `!`、RPC Bash、附件、配置命令、MCP 和 hooks 的权限路径。验证强制停止子 Agent 时沙箱临时目录的回收。 [沙箱](src/ni/sandbox.nim) |
 | Windows 原生验收 | 用待发布包核对受限模式的错误、ACP 管道、HTTP 端口发现、SSE 和权限卡，并记录原生 CMD/Windows Terminal 的 IME、剪贴板与退出恢复。 [发布验收](docs/lessons/release-checks.md) |
-| 进阶子 Agent 测试稳定性 | Linux 上原脚本在等待第二轮 `agent_end` 时超时。诊断副本改用后台线程逐行读取后，同一个二进制连续通过三次。将脚本的 `select` 加缓冲读法替换为可移植的行读取，并按 JSON 事件类型等待。 [进阶子 Agent 脚本](tests/check_subagent_advanced.py) · [ACP 脚本的行读取](tests/check_acp.py) |
 
 ## P1 · 编程与自动化
 

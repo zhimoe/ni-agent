@@ -26,16 +26,21 @@ Use `/diff` to inspect staged, unstaged, and untracked changes under the current
 
 Use `--max-turns <N>` to set the agent turn limit for each run. The default is 64. This also works with `--print`, JSONL, and RPC.
 
+### Binary packages
+
+Local builds are written to `dist/<platform>/<arch>` and archived next to those directories. Choose `arm64` for Apple silicon or an ARM64 host, and `x64` for Intel or AMD hosts.
+
+| Platform | Archive | Runtime requirements |
+| --- | --- | --- |
+| macOS | `ni-macos-<arch>.tar.gz` | macOS 11 or later. OpenSSL 3 is linked into Ni. |
+| Linux | `ni-linux-<arch>.tar.gz` | glibc 2.28 or later, OpenSSL 3 and system CA certificates. Install bubblewrap for restricted process execution. |
+| Windows | `ni-windows-<arch>.zip` | Keep the bundled OpenSSL DLLs and `cacert.pem` beside `ni.exe`. |
+
+Extract the archive, then use `./ni --version` on macOS or Linux, or `.\ni.exe --version` in PowerShell. Verify the archive against the SHA-256 manifest supplied with the build. Build commands and the platform smoke checks are in the [packaging and release checklist](docs/lessons/release-checks.md#打包).
+
 ### Windows
 
 Choose the `x64` or `arm64` package under `dist/windows`. Keep `ni.exe`, the two OpenSSL DLLs and `cacert.pem` in the same folder, then run `.\ni.exe` in PowerShell. Ni reads Pi settings from `%USERPROFILE%\.pi\agent`. Git for Windows provides Bash for the shell tool.
-
-Build the portable packages on macOS or Linux with Nim, Zig and Python 3.11 or newer.
-
-```sh
-python3 scripts/package_windows.py                    # x64 and ARM64
-python3 scripts/package_windows.py --arch x64         # one architecture
-```
 
 To build only the executable on Windows, run `nim c -d:release -o:ni.exe src/ni.nim` and use the DLLs and certificate bundle from the matching package. The [Windows console notes](docs/lessons/windows-console.md) cover CMD input and native compatibility checks.
 

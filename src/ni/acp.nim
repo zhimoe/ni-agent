@@ -2,14 +2,14 @@
 # One connection speaks exactly one negotiated version; business logic is shared.
 
 import std/[json, options, os, strutils]
-import ./[types, config, trust, provider, session, agent, runtime_factory, tools, release_info, utf8, goal]
+import ./[types, config, trust, provider, session, agent, runtime_factory, tools, release_info, utf8, goal, cli_options]
 
 const
   AcpProtocols = [1, 2]
   AcpUsage = """
 Usage: ni --acp [--agent-dir <dir>] [--model <provider/model>] [--provider <name>]
                  [--api-key <key>] [--thinking <level>] [--security <mode>]
-                 [--sandbox <mode>] [--tools <list>] [--no-mcp] [--subagents]
+                 [--sandbox <mode>] [--tools <list>] [--no-mcp] [--subagents] [--max-turns <n>]
   """
 
 type
@@ -35,12 +35,6 @@ type
     nextRequestId: int
     deferred: seq[string]
 
-proc optionValue(args: openArray[string], index: var int): string =
-  if index + 1 >= args.len:
-    raise newException(ValueError, "Missing value for " & args[index])
-  inc index
-  args[index]
-
 proc parseAcpOptions(args: seq[string], ok: var bool): AcpOptions =
   ok = true
   result.agentDir = getAgentDir("")
@@ -55,19 +49,13 @@ proc parseAcpOptions(args: seq[string], ok: var bool): AcpOptions =
     of "--api-key": result.cliApiKey = optionValue(args, i)
     of "--thinking":
       let raw = optionValue(args, i).toLowerAscii()
-      if raw in ["off", "minimal", "low", "medium", "high", "xhigh", "max"]:
-        result.thinking = some(parseThinkingLevel(raw))
+      if raw notin ["off", "minimal", "low", "medium", "high", "xhigh", "max"]:
+        raise newException(CliArgumentError, "--thinking expects off, minimal, low, medium, high, xhigh, or max")
+      result.thinking = some(parseThinkingLevel(raw))
     of "--security":
-      case optionValue(args, i).toLowerAscii()
-      of "strict": result.security = some(smStrict)
-      of "balanced": result.security = some(smBalanced)
-      of "permissive": result.security = some(smPermissive)
-      else: discard
+      result.security = some(securityOption(optionValue(args, i)))
     of "--sandbox":
-      case optionValue(args, i).toLowerAscii()
-      of "read-only": result.sandboxMode = sandboxReadOnly
-      of "workspace-write": result.sandboxMode = sandboxWorkspaceWrite
-      else: result.sandboxMode = sandboxOff
+      result.sandboxMode = sandboxOption(optionValue(args, i))
     of "--tools":
       for part in optionValue(args, i).split(','):
         if part.strip().len > 0:
@@ -75,18 +63,13 @@ proc parseAcpOptions(args: seq[string], ok: var bool): AcpOptions =
     of "--no-mcp": result.noMcp = true
     of "--subagents": result.subagentsEnabled = true
     of "--max-turns":
-      let parsed = try: parseInt(optionValue(args, i))
-        except ValueError: 0
-      if parsed > 0: result.maxTurns = parsed
+      result.maxTurns = integerOption(optionValue(args, i), "--max-turns", 1, high(int))
     of "-h", "--help":
       stderr.writeLine(AcpUsage)
       ok = false
       return
     else:
-      if args[i].startsWith("-"):
-        stderr.writeLine("Unknown ACP option: " & args[i])
-        ok = false
-        return
+      raise newException(CliArgumentError, "Unknown ACP option: " & args[i])
     inc i
 
 proc writeFrame(node: JsonNode) =

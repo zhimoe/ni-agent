@@ -1,6 +1,6 @@
 # Pi v3 compatible JSONL tree session manager (persistence, branching, resume, fork, and compaction).
 
-import std/[algorithm, json, monotimes, options, os, random, strutils, tables, tempfiles, times]
+import std/[algorithm, json, monotimes, options, os, random, sets, strutils, tables, tempfiles, times]
 when defined(windows):
   import std/winlean
 else:
@@ -23,6 +23,7 @@ type
     sekCompaction = "compaction"
     sekSessionInfo = "session_info"
     sekLabel = "label"
+    sekOpaque = "opaque"
 
   SessionEntry* = object
     id*: string
@@ -45,6 +46,8 @@ type
     of sekLabel:
       targetId*: string
       label*: Option[string]
+    of sekOpaque:
+      original*: JsonNode
 
   SessionSummaryInfo* = object
     id*: string
@@ -185,10 +188,16 @@ proc resolveSessionsRoot*(cfg: ConfigBundle, cliSessionDir = ""): string =
 
 proc entryToJson*(e: SessionEntry): JsonNode =
   ## Serialize a session entry in the JSONL format shared with Pi.
+  let parent = if e.parentId.len > 0: %e.parentId else: newJNull()
+  if e.kind == sekOpaque:
+    result = e.original.copy()
+    result["id"] = %e.id
+    result["parentId"] = parent
+    return
   result = %*{
     "type": $e.kind,
     "id": e.id,
-    "parentId": (if e.parentId.len > 0: %e.parentId else: newJNull()),
+    "parentId": parent,
     "timestamp": e.timestamp
   }
   case e.kind
@@ -209,25 +218,29 @@ proc entryToJson*(e: SessionEntry): JsonNode =
     result["targetId"] = %e.targetId
     if e.label.isSome:
       result["label"] = %e.label.get
+  of sekOpaque:
+    discard
 
 proc parseEntryJson(node: JsonNode): Option[SessionEntry] =
   if node.isNil or node.kind != JObject:
     return none(SessionEntry)
   let t = node{"type"}.getStr("")
   let id = node{"id"}.getStr("")
-  if id.len == 0:
+  if id.len == 0 or t.len == 0:
     return none(SessionEntry)
   let pid = if node.hasKey("parentId") and node["parentId"].kind == JString:
     node["parentId"].getStr()
   else:
     ""
   let ts = node{"timestamp"}.getStr("")
+  template opaqueEntry(): untyped =
+    some(SessionEntry(id: id, parentId: pid, timestamp: ts, kind: sekOpaque, original: node))
 
   case t
   of "message":
     let msgOpt = parseAgentMessage(node{"message"})
     if msgOpt.isNone:
-      return none(SessionEntry)
+      return opaqueEntry()
     some(SessionEntry(id: id, parentId: pid, timestamp: ts, kind: sekMessage, message: msgOpt.get))
   of "model_change":
     some(SessionEntry(
@@ -260,7 +273,7 @@ proc parseEntryJson(node: JsonNode): Option[SessionEntry] =
       label: (if not label.isNil and label.kind == JString: some(label.getStr()) else: none(string))
     ))
   else:
-    none(SessionEntry)
+    opaqueEntry()
 
 proc sessionHeaderToJson*(sm: SessionManager): JsonNode =
   result = %*{
@@ -579,31 +592,21 @@ proc branchTo*(sm: SessionManager, targetEntryId: string): bool =
   sm.leafId = targetEntryId
   true
 
-proc activeBranchEntries*(sm: SessionManager): seq[SessionEntry] =
-  ## Walk parentId links from leafId back to the root and return entries in chronological order.
+proc pathTo*(sm: SessionManager, entryId: string): seq[SessionEntry] =
+  ## Root-to-entry path. A missing id or a cycle stops at the last valid entry.
   var rev: seq[SessionEntry] = @[]
-  var cur = sm.leafId
-  var guard = 0
-  while cur.len > 0 and sm.indexById.hasKey(cur) and guard <= sm.entries.len:
-    inc guard
+  var cur = entryId
+  var seen = initHashSet[string]()
+  while cur.len > 0 and sm.indexById.hasKey(cur) and not seen.containsOrIncl(cur):
     let e = sm.entries[sm.indexById[cur]]
     rev.add(e)
     cur = e.parentId
   for i in countdown(rev.high, 0):
     result.add(rev[i])
 
-proc pathTo*(sm: SessionManager, entryId: string): seq[SessionEntry] =
-  ## Root-to-entry path. A missing id or a cycle stops at the last valid entry.
-  var rev: seq[SessionEntry] = @[]
-  var cur = entryId
-  var guard = 0
-  while cur.len > 0 and sm.indexById.hasKey(cur) and guard <= sm.entries.len:
-    inc guard
-    let e = sm.entries[sm.indexById[cur]]
-    rev.add(e)
-    cur = e.parentId
-  for i in countdown(rev.high, 0):
-    result.add(rev[i])
+proc activeBranchEntries*(sm: SessionManager): seq[SessionEntry] =
+  ## Walk parent links from the active leaf and return entries in chronological order.
+  sm.pathTo(sm.leafId)
 
 proc commonAncestor*(sm: SessionManager, a, b: string): string =
   ## Deepest entry id shared by the root paths of `a` and `b`.
@@ -865,6 +868,8 @@ proc buildSessionTreeItems*(sm: SessionManager): seq[SessionTreeItem] =
       ("info", e.name)
     of sekLabel:
       ("label", e.label.get(""))
+    of sekOpaque:
+      (e.original{"type"}.getStr("opaque"), "")
 
   proc walk(
     parentId: string,

@@ -188,6 +188,23 @@ def main():
         }}}), encoding="utf-8")
         env = {key: value for key, value in os.environ.items()
                if key.upper() not in {"HTTPS_PROXY", "HTTP_PROXY"}}
+        for args, diagnostic in [
+            (["--sandbox", "read-olny"], "--sandbox expects"),
+            (["--security", "strcit"], "--security expects"),
+            (["--port", "-1"], "--port expects"),
+            (["--port", "65536"], "--port expects"),
+            (["--max-sessions", "0"], "--max-sessions expects"),
+            (["--port"], "Missing value for --port"),
+            (["--port", "--no-mcp"], "Missing value for --port"),
+            (["--acp"], "Unknown serve option"),
+        ]:
+            invalid = subprocess.run([binary, "serve", "--port", "0", *args], cwd=workspace,
+                                     env=env, capture_output=True, text=True, timeout=10)
+            assert invalid.returncode != 0, args
+            assert diagnostic in invalid.stderr and "listening" not in invalid.stderr, invalid.stderr
+        help_result = subprocess.run([binary, "serve", "--help"], capture_output=True,
+                                     text=True, timeout=10, check=True)
+        assert "Usage: ni serve" in help_result.stdout
         process = subprocess.Popen(
             [binary, "serve", "--port", "0", "--token", "test-token",
              "--agent-dir", str(agent), "--workspace", str(workspace),

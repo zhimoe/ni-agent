@@ -62,6 +62,12 @@ jobs:
           nimble -v
           python --version
 
+      - name: Install Linux sandbox backend
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+
       - name: Build and run the test suite
         run: nimble test
 

@@ -8,7 +8,7 @@ import http.server
 import json
 import os
 from pathlib import Path
-import select
+import queue
 import shutil
 import subprocess
 import sys
@@ -148,18 +148,27 @@ def run_cli(binary, command, prompt, workspace, env):
     return result.stdout
 
 
-def rpc_read_until(process, marker, timeout=20):
+def read_rpc_lines(stream, lines):
+    for line in stream:
+        lines.put(line)
+    lines.put(None)
+
+
+def rpc_read_until(lines, marker, timeout=20):
     output = []
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        ready, _, _ = select.select([process.stdout], [], [], 0.5)
-        if not ready:
-            continue
-        line = process.stdout.readline()
-        if not line:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            line = lines.get(timeout=remaining)
+        except queue.Empty:
+            break
+        if line is None:
             break
         output.append(line)
-        if marker in line:
+        if json.loads(line).get("type") == marker:
             return "".join(output)
     raise AssertionError(f"Timed out waiting for {marker}: {''.join(output[-3000:])}")
 
@@ -213,11 +222,14 @@ def main():
         process = subprocess.Popen(rpc_command, cwd=workspace, env=env, stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, encoding="utf-8")
+        lines = queue.Queue()
+        reader = threading.Thread(target=read_rpc_lines, args=(process.stdout, lines), daemon=True)
+        reader.start()
         try:
             process.stdin.write(json.dumps({"id": "bg", "type": "prompt",
                                             "message": "background-fork"}) + "\n")
             process.stdin.flush()
-            first = rpc_read_until(process, "agent_end")
+            first = rpc_read_until(lines, "agent_end")
             assert "background started" in first, first
             server.bg_release.set()
             assert server.bg_done.wait(8), "background child did not finish"
@@ -225,7 +237,7 @@ def main():
             process.stdin.write(json.dumps({"id": "follow", "type": "prompt",
                                             "message": "followup"}) + "\n")
             process.stdin.flush()
-            second = rpc_read_until(process, "agent_end")
+            second = rpc_read_until(lines, "agent_end")
             assert "background verified" in second, second
         finally:
             process.terminate()
@@ -233,6 +245,8 @@ def main():
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
+                process.wait()
+            reader.join(timeout=5)
 
         assert not server.errors, server.errors
         print("advanced subagent checks OK")

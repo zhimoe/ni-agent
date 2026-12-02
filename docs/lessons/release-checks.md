@@ -1,5 +1,35 @@
 # 发布验收
 
+## 打包
+
+从仓库根目录运行。准备 Nim 2.4.2 和 Python 3.11 或更新版本。Linux 与 Windows 目标还需要 Zig。macOS 目标在有 Xcode 命令行工具的 Mac 上构建，并使用目标架构的 OpenSSL 3 静态库和对应许可证。
+
+```sh
+python3 scripts/package_unix.py linux --arch x64
+python3 scripts/package_unix.py linux --arch arm64
+python3 scripts/package_windows.py
+```
+
+macOS 两种架构使用同一脚本。以下目录示例指向从 OpenSSL 源码构建出的 ARM64 静态库。
+
+```sh
+python3 scripts/package_unix.py macos --arch arm64 \
+  --openssl-lib-dir /path/to/arm64/openssl \
+  --openssl-license /path/to/arm64/openssl/LICENSE.txt
+```
+
+Intel 版本使用 `--arch x64` 和 x86_64 的库。从同一份 OpenSSL 3 源码分别在独立目录配置 `darwin64-arm64-cc` 和 `darwin64-x86_64-cc`，使用 `MACOSX_DEPLOYMENT_TARGET=11.0`、`no-shared no-module no-tests`，再运行 `make build_libs`。
+
+两种脚本在 `dist/<平台>` 下输出归档和可直接运行的架构目录。归档成员、二进制格式和架构核对后，从 `dist` 生成校验表。
+
+```sh
+cd dist
+shasum -a 256 macos/*.tar.gz linux/*.tar.gz windows/*.zip > SHA256SUMS
+shasum -a 256 -c SHA256SUMS
+```
+
+从归档解出二进制验证 `--version`、`--help` 和至少一条会连接模拟模型的运行路径。macOS 核对 Mach-O 最低系统版本和动态依赖，Linux 核对 ELF 架构与 glibc 版本，Windows 核对 PE 机器类型以及同架构的两份 DLL 和 CA 证书。记录实际使用的系统、是否使用兼容层及尚需确认的宿主环境。
+
 ## 两条曾漏测的交互路径
 
 旧验收把模型的 `bash` 工具、RPC Bash 和 TUI 的 `!` 当成同一项。普通 `echo` 即使通过，用户键入的 Shell 别名仍可能因为没有加载交互配置而失效。PTY 回归会写入一份含 `ll` 别名的配置，键入 `!ll` 并检查结果，同时验证 `!!` 的上下文边界和忙时排队。 [PTY 回归](../../tests/check_tui_scroll.py) · [Shell 执行入口](../../src/ni/tools.nim)

@@ -11,5 +11,3 @@ include ./test_hooks
 include ./test_goal
 include ./test_subagents
 include ./test_sdk
-
-echo "\nAll ni test suites passed!"

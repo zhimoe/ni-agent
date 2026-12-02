@@ -30,11 +30,19 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
           check not fileExists(root / "missing.txt")
           let writeInside = registry.invokeTool("write", %*{"path": "written.txt", "content": "yes"}, ctx)
           check writeInside.isError == (mode == sandboxReadOnly)
-          let res = runUserShell("printf yes > shell-written.txt; printf no > ../shell-outside.txt",
+          let inside = runUserShell("printf yes > shell-written.txt",
             workspace, ctx.settings, policy, ctx.abort)
-          check res.exitCode != 0
+          check (inside.exitCode == 0) == (mode == sandboxWorkspaceWrite)
           check fileExists(workspace / "shell-written.txt") == (mode == sandboxWorkspaceWrite)
-          check not fileExists(root / "shell-outside.txt")
+          # A Linux sandbox may see a private /tmp at the same path. Verify the host's
+          # contents independently of whether the shell can write into that private mount.
+          let outside = runUserShell("printf no > ../outside.txt",
+            workspace, ctx.settings, policy, ctx.abort)
+          when defined(macosx):
+            check outside.exitCode != 0
+          else:
+            discard outside
+          check readFile(root / "outside.txt") == "outside"
 
   test "read, write, edit (BOM + CRLF preservation + uniqueness + diff), ls, find, grep, bash":
     let ws = getTempDir() / ("ni_tools_" & $nowUnixMs())

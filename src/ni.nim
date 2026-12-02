@@ -1,22 +1,7 @@
 # CLI entry point for `ni` coding agent (`ni`, `ni mcp ...`, `ni auth ...`).
 
 import std/[json, options, os, strutils, tables]
-import ./ni/[types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, acp, serve, sandbox, subagents, subagent_profiles, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info]
-
-type CliArgumentError = object of ValueError
-
-proc optionValue(args: openArray[string], index: var int): string =
-  let flag = args[index]
-  if index + 1 >= args.len:
-    raise newException(CliArgumentError, "Missing value for " & flag)
-  let value = args[index + 1]
-  # Preserve values such as `--tools -bash` and free-form prompt text.
-  let optionLike = value in ["-a", "-na", "-h", "-v", "-p", "-m", "-c", "-r", "-n", "-t", "-nt",
-    "-ns", "-np", "-nc", "-l"] or (value.startsWith("--") and value.find(Whitespace) < 0)
-  if value.len == 0 or optionLike:
-    raise newException(CliArgumentError, "Missing value for " & flag)
-  inc index
-  value
+import ./ni/[types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, acp, serve, sandbox, subagents, subagent_profiles, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info, cli_options]
 
 proc printCliHelp() =
   stdout.writeLine("""
@@ -627,10 +612,10 @@ proc main(): int =
   let rawArgs = commandLineParams()
   if rawArgs == @[SubagentWorkerArg]:
     return runSubagentWorker()
-  if "--acp" in rawArgs:
-    return runAcpMode(rawArgs)
   if rawArgs.len > 0 and rawArgs[0] == "serve":
     return runServeSubcommand(rawArgs[1 .. ^1])
+  if "--acp" in rawArgs:
+    return runAcpMode(rawArgs)
   initTerminal()
   defer:
     when defined(windows):
@@ -788,18 +773,11 @@ proc main(): int =
     of "-na", "--no-approve":
       trustOverride = some(false)
     of "--security":
-      case optionValue(rawArgs, i).toLowerAscii()
-      of "strict": securityOv = some(smStrict)
-      of "balanced": securityOv = some(smBalanced)
-      of "permissive": securityOv = some(smPermissive)
-      else: raise newException(CliArgumentError, "--security expects strict, balanced, or permissive")
+      securityOv = some(securityOption(optionValue(rawArgs, i)))
     of "--yolo":
       securityOv = some(smPermissive)
     of "--sandbox":
-      let mode = optionValue(rawArgs, i)
-      if mode notin ["off", "read-only", "workspace-write"]:
-        raise newException(CliArgumentError, "--sandbox expects off, read-only, or workspace-write")
-      sandboxMode = parseEnum[SandboxMode](mode)
+      sandboxMode = sandboxOption(optionValue(rawArgs, i))
     of "--agent-dir":
       agentDirOv = optionValue(rawArgs, i)
     else:

@@ -14,6 +14,18 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PACKAGE_README = """# Ni for Windows
+
+Run `ni.exe --version` and `ni.exe --help` from CMD or PowerShell.
+Keep both OpenSSL DLLs and `cacert.pem` beside `ni.exe`.
+
+Ni uses the Pi configuration in `%USERPROFILE%\\.pi\\agent` by default.
+Run `ni.exe auth login <provider>` to configure a provider.
+Git for Windows provides Bash for the shell tool.
+
+The package targets the architecture in its archive name. For troubleshooting,
+use the Windows section of the project README.
+"""
 GIT_FOR_WINDOWS = "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/"
 TARGETS = {
     "x64": {
@@ -87,7 +99,7 @@ def package_target(arch, nim, zig, work, output):
     if b"-----BEGIN CERTIFICATE-----" not in (stage / "cacert.pem").read_bytes():
         raise ValueError("The CA bundle contains no PEM certificates")
     shutil.copyfile(ROOT / "LICENSE", stage / "LICENSE")
-    shutil.copyfile(ROOT / "docs" / "windows.md", stage / "README.md")
+    (stage / "README.md").write_text(PACKAGE_README, encoding="utf-8")
 
     archive_path = output / f"ni-windows-{arch}.zip"
     staged_archive = work / archive_path.name
@@ -116,7 +128,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix=".ni-package-", dir=output) as tmp:
         for arch in TARGETS if args.arch == "all" else (args.arch,):
             package_target(arch, nim, zig, Path(tmp), output)
-    shutil.copyfile(ROOT / "docs" / "windows.md", output / "README.md")
+    (output / "README.md").write_text(PACKAGE_README, encoding="utf-8")
 
 
 if __name__ == "__main__":
