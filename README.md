@@ -36,7 +36,7 @@ Local builds are written to `dist/<platform>/<arch>` and archived next to those 
 | Linux | `ni-linux-<arch>.tar.gz` | glibc 2.28 or later, OpenSSL 3 and system CA certificates. Install bubblewrap for restricted process execution. |
 | Windows | `ni-windows-<arch>.zip` | Keep the bundled OpenSSL DLLs and `cacert.pem` beside `ni.exe`. |
 
-Extract the archive, then use `./ni --version` on macOS or Linux, or `.\ni.exe --version` in PowerShell. Verify the archive against the SHA-256 manifest supplied with the build. Build commands and the platform smoke checks are in the [packaging and release checklist](docs/lessons/release-checks.md#打包).
+Extract the archive, then use `./ni --version` on macOS or Linux, or `.\ni.exe --version` in PowerShell. The [packaging checklist](docs/lessons/release-checks.md#打包) covers build commands and smoke checks. The [build record](docs/lessons/package-validation.md) lists the source revision, validation results, and SHA-256 checksums for the 2026-12-02 local build.
 
 ### Windows
 

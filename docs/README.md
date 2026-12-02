@@ -10,6 +10,7 @@
 - [TUI 滚动和渲染](lessons/tui-rendering.md)记录清屏重放、帧调度和触控板触底跳动的复现及回归数据。
 - [ACP 编辑器验收](lessons/acp-acceptance.md)记录 Zed 的配置、实测结果和后续场景。
 - [Windows 控制台](lessons/windows-console.md)和[发布验收](lessons/release-checks.md)记录原生终端、Shell、剪贴板和协议复测。
+- [三平台构建验收](lessons/package-validation.md)记录六个归档的源码、运行验证和 SHA-256 校验值。
 
 ## 竞品与技术调研
 
