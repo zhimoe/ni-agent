@@ -6,7 +6,7 @@ The CLI loads user settings, resolves project trust, and loads the permitted wor
 
 The agent expands file references, skills, and prompt templates. It combines the active session branch with instructions and tool schemas, then sends the request to the selected provider. Provider adapters translate requests and responses into shared message and stream event types. The agent executes tool calls, records their results, and sends the updated context on the next turn.
 
-The terminal interface renders stream events above the editor. Fullscreen mode keeps a transcript above a fixed input dock. Resuming a session or selecting a branch rebuilds the transcript from the active entries. Ni records the branch cursor beside the Pi-compatible JSONL and ignores it once that log changes.
+The terminal interface renders stream events above the editor. Fullscreen mode keeps a bounded transcript (`DefaultMaxTranscriptLines = 20_000`) above a fixed input dock, pruning oldest rows while keeping segment indices and sticky headers consistent. Resuming a session or selecting a branch rebuilds the transcript from the active entries. Ni records the branch cursor beside the Pi-compatible JSONL and ignores it once that log changes. Active-branch context reconstruction is cached by session revision, and session listing streams JSONL headers/metadata with an `(mtime, size)` cache.
 
 RPC reads stdin on a dedicated thread. The agent thread processes prompt controls while waiting for provider data or a dialog response. Commands that change the session run after the active prompt settles.
 
@@ -23,7 +23,7 @@ The file tools use the workspace policy directly. Shell commands, stdio MCP and 
 The session is an append-only Pi v3 JSONL tree. Each saved session has one writer. Pi-compatible messages and parent links stay in JSONL. Ni keeps the branch cursor, file snapshots, goals and prompt identity in sidecars.
 An unknown Pi entry with an ID and type stays in the tree and in forks with its original payload. The model context uses supported message and compaction records.
 
-`write` and `edit` produce before/after mutations. The runtime stores file bytes by SHA-256 in `<session>.jsonl.files/blobs/` and associates them with the tool-result entry in `index.jsonl`. Rewind finds the common ancestor of the source and target. It undoes tracked changes along the source path, reapplies changes along the target path and then moves the session cursor. A content check before each file operation protects subsequent user edits by default. The rewind journal records the intended file operations, which can complete individually.
+`write` and `edit` produce before/after mutations. The runtime stores file bytes by SHA-256 in `<session>.jsonl.files/blobs/` and associates them with the tool-result entry in `index.jsonl`. Rewind finds the common ancestor of the source and target. It undoes tracked changes along the source path, reapplies changes along the target path and then moves the session cursor. A content check before each file operation protects subsequent user edits by default. The rewind journal records the intended file operations; if any file restore or deletion fails, Ni leaves the session branch cursor unchanged, records per-file outcomes (`partial_failure`) in the journal, and exposes journal inspection/clearing through `session_ops.nim` across CLI, TUI, RPC, and HTTP.
 
 Checkpoint export bundles the session and its snapshots, redacts known credential patterns in session text, and omits snapshot blobs that match those patterns. Shell commands, MCP tools and editors have their own write paths outside the file snapshot mechanism. See the [rewind commands](../../README.md#rewind-and-checkpoints).
 
@@ -37,7 +37,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Ni removes unc
 
 - The [Nim SDK](sdk.md) exposes `NiAgent`, options, events and turn controls.
 - ACP negotiates v1 or v2 on stdio and routes client permission requests through the runtime. See the [Zed acceptance record](../lessons/acp-acceptance.md).
-- The loopback HTTP server gives each session a worker thread. It returns `409` for overlapping prompts and publishes permission dialogs and agent events through SSE. Reconnect uses `Last-Event-ID` and a bounded per-session history. See the [HTTP entry points](../../README.md#editors-and-http).
+- The loopback HTTP server gives each session a worker thread that exclusively owns `AgentRuntime` access; all session operations (`prompt`, `compact`, `model`, `thinking`, `messages`, `tree`, `stats`, `fork`, `goal`, `rewind`) are serialized on that worker and return `409` while a turn or mutating op is active. Permission dialogs and agent events flow over SSE; reconnect uses `Last-Event-ID` over a bounded 512-event history, and either a stale cursor (`history_truncated`) or a slow-client queue overflow (`queue_overflow`) emits an explicit `resync_required` event. See the [HTTP entry points](../../README.md#editors-and-http).
 - [Transcript safety](transcript-safety.md) documents tool-result framing and credential redaction. [Hooks](hooks.md) and [Goal mode](goal-mode.md) document the lifecycle events, verifier and configuration contracts.
 
 ## Modules
@@ -57,6 +57,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Ni removes unc
 | `src/ni/sha256.nim` | Pure Nim SHA-256 for content addressing. |
 | `src/ni/event_json.nim` | Pi-compatible JSON event encoder with an injectable sink. |
 | `src/ni/state_json.nim` | Transport-neutral model, state, context-usage, and prompt JSON. |
+| `src/ni/session_ops.nim` | Shared transport-neutral session, model, thinking, compaction, goal, and rewind operations used by TUI, RPC, HTTP, ACP, and SDK. |
 | `src/ni/runtime_factory.nim` | Build a runtime without the TUI for the SDK, ACP, and HTTP. |
 | `src/ni/sdk.nim` | Public embedding API (`NiAgent`, options, events). |
 | `src/ni/acp.nim` | ACP v1/v2 stdio adapter with per-connection version negotiation. |
@@ -76,6 +77,13 @@ Git worktree isolation starts from the parent's committed `HEAD`. Ni removes unc
 | `src/ni/session.nim` | Read and write Pi v3 JSONL sessions, manage branches, and export transcripts. |
 | `src/ni/storage_paths.nim` | Use extended Windows paths for session, snapshot and checkpoint I/O while keeping paths in stored data and CLI output portable. |
 | `src/ni/agent.nim` | Run model and tool turns, manage queued messages, and compact history. |
+| `src/ni/loopguard.nim` | Detect repeated identical tool calls and emit warnings or stop runaway loops. |
+| `src/ni/workspace_diff.nim` | Capture staged, unstaged, and untracked Git workspace changes for `/diff` and goal verification. |
+| `src/ni/amber_theme.nim` | Amber dark and light 256-color / truecolor terminal palettes and theme selection. |
+| `src/ni/brand.nim` | Brand mark, spinner frames, and wordmark constants. |
+| `src/ni/herdr.nim` | Report interactive agent state (idle, working, blocked) to Herdr panes. |
+| `src/ni/utf8.nim` | UTF-8 validation, safe truncation boundaries, and JSON UTF-8 encoding. |
+| `src/ni/release_info.nim` | Build version metadata constant (`NiVersion`). |
 | `src/ni/terminal_io.nim` | Decode POSIX and Windows console input, measure terminal width, and handle clipboard output. |
 | `src/ni/keybindings.nim` | Load the follow-up shortcut from Pi's keybinding configuration. |
 | `src/ni/editor.nim` | Edit multiline input and manage history, paste markers, and autocomplete. |

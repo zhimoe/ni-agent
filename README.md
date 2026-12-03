@@ -102,7 +102,7 @@ ni checkpoint export <session> <dir>    # session + file snapshots
 ni checkpoint import <dir>              # resume on another machine/workspace
 ```
 
-Inside the TUI, `/rewind [entry-id]` opens the same flow and asks for confirmation. Files changed by you after Ni wrote them are skipped and reported; `--force` overrides that. Snapshots live beside the JSONL in `<session>.jsonl.files/`, so the Pi session format stays unchanged. RPC clients can use `rewind` and `get_rewind_plan`.
+Inside the TUI, `/rewind [entry-id]` opens the same flow and asks for confirmation. Files changed by you after Ni wrote them are skipped and reported; `--force` overrides that. If a file restore or deletion fails, Ni leaves the conversation branch unchanged and keeps the rewind journal for inspection. Snapshots live beside the JSONL in `<session>.jsonl.files/`, so the Pi session format stays unchanged. RPC clients can use `rewind`, `get_rewind_plan`, `get_rewind_journal`, and `clear_rewind_journal`.
 
 ### Editors and HTTP
 
@@ -119,9 +119,9 @@ curl -H "Authorization: Bearer $TOKEN" \
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:4096/v1/sessions/<id>/events
 ```
 
-Sessions run on their own worker threads, so one slow turn does not block another. A second prompt on the same session returns `409`; `POST /v1/sessions/<id>/cancel` stops it. Approval requests arrive on the SSE stream as `{"type":"dialog"}` events; answer them with `POST /v1/sessions/<id>/dialogs/<dialogId>` and `{"decision":"allow"}` (or `deny`), or list pending dialogs with `GET /v1/sessions/<id>/dialogs`. SSE frames carry `id:` values; reconnect with `Last-Event-ID` to replay the bounded recent history.
+Sessions run on their own worker threads, so one slow turn does not block another. All session operations are serialized on the session's worker thread and return `409` while a turn or mutating command is active; `POST /v1/sessions/<id>/cancel` stops an active turn. Approval requests arrive on the SSE stream as `{"type":"dialog"}` events; answer them with `POST /v1/sessions/<id>/dialogs/<dialogId>` and `{"decision":"allow"}` (or `deny`), or list pending dialogs with `GET /v1/sessions/<id>/dialogs`. SSE frames carry `id:` values; reconnect with `Last-Event-ID` to replay the bounded recent history. If a reconnect cursor falls behind the 512-event window or a slow client's queue overflows, Ni emits `{"type":"resync_required","reason":"history_truncated"|"queue_overflow",...}`.
 
-The API also exposes `/messages`, `/close`, `/rewind`, `/v1/models`, and `/v1/admin/shutdown`. `--host` enables access from other devices; use it only on a private network. There is no web UI yet, and the API is plain HTTP.
+The API also exposes `/messages`, `/tree`, `/stats`, `/model`, `/thinking`, `/compact`, `/fork`, `/close`, `/rewind`, `/rewind/plan`, `/rewind/journal`, `/goal`, `/v1/models`, and `/v1/admin/shutdown`. `--host` enables access from other devices; use it only on a private network. There is no web UI yet, and the API is plain HTTP.
 
 ### Tool permissions and process sandbox
 

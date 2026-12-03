@@ -1,6 +1,6 @@
 # main 状态与能力缺口
 
-2026-12-02 审计。本次本地包覆盖 macOS、Linux、Windows 的 x64 和 ARM64。 [发布验收](docs/lessons/release-checks.md) · [构建与校验记录](docs/lessons/package-validation.md)
+2026-12-03 审计。本次本地包覆盖 macOS、Linux、Windows 的 x64 和 ARM64。 [发布验收](docs/lessons/release-checks.md) · [构建与校验记录](docs/lessons/package-validation.md)
 
 ## 已可用
 
@@ -14,6 +14,9 @@
 
 ## 本次修复
 
+- 抽取跨前端共享的 `session_ops.nim` 操作层并接入 TUI、RPC、HTTP、ACP 与 SDK；`AbortFlag` 原子化，`serve.nim` 所有会话读写均串行路由到单写者工作线程，修复 `/v1/models` 多会话重复返回，并在 SSE 队列溢出或旧游标超出历史窗口时推送 `resync_required`。
+- 回退遇到单文件恢复/删除失败（含目标变为目录）时不再移动会话游标，按逐文件结果写入 `partial_failure` journal，并通过 CLI/TUI/RPC/HTTP 提供 journal 查询与清理；TUI 双击 Ctrl+C 与子 Agent worker 遇父进程 EOF 改为优雅退出以执行 `defer` 清理。
+- 全屏 `Transcript` 增加 20,000 行有界裁剪，`SessionManager.buildActiveContext` 按 revision 缓存，`summarizeSessionFile` 改为逐行流式扫描与 `(mtime, size)` 缓存。
 - Pi 会话恢复与分叉保留未知条目的父链和原始内容。回归用 `branch_summary` 测试前后消息可继续恢复。
 - CLI、ACP 与 HTTP 共用安全模式和沙箱参数校验。`serve` 拒绝无效端口、并发限制、缺值和未知选项。ACP 的诊断仍写 stderr。
 - 进阶子 Agent 回归改为按 JSON 事件类型读取。Linux 沙箱回归分别验证工作区内的 Shell 退出码与宿主文件在越界写入后保持原样。CI 显式安装 bubblewrap。
@@ -23,7 +26,7 @@
 
 | 环境 | 结果 |
 | --- | --- |
-| macOS ARM64 · Nim 2.4.2 | `nimble test` 通过 98 个用例，SDK 示例与六组独立回归通过。ARM64 与 x64 发行版启动、ACP 与 HTTP/SSE 通过，x64 通过 Rosetta 运行。 |
+| macOS ARM64 · Nim 2.4.2 | `nimble test` 通过 106 个用例，七组独立回归（HTTP/SSE、PTY 滚动、PTY 回退、ACP、子 Agent、进阶子 Agent、Goal/hooks）通过。ARM64 与 x64 发行版启动、ACP 与 HTTP/SSE 通过，x64 通过 Rosetta 运行。 |
 | Ubuntu 24.04 ARM64 容器 · Nim 2.4.2 | 使用真实 bubblewrap 的 `nimble test` 通过 98 个用例，SDK 示例通过。Linux ARM64 和 x64 发行二进制均通过 PTY、rewind、进阶子 Agent、ACP、HTTP/SSE、Goal/hooks 回归。 |
 | Windows x64 / ARM64 | 两包的 PE 位宽、机器类型、OpenSSL DLL 与证书包已检查。x64 在 Wine 11.0 下通过启动、帮助、无效沙箱参数拒绝及本地模拟模型往返。Windows ARM64 运行和两种架构的原生控制台仍待复测。 |
 | GitHub Actions · `f0ea2c2` | Linux x64 与 Windows x64 的 Nim 套件失败。 [失败详情](docs/lessons/package-validation.md#推送后的源码-ci) · [CI 记录](https://github.com/zhimoe/ni-agent/actions/runs/46821380413) |
@@ -34,7 +37,7 @@
 | 待补 | 证据与验收 |
 | --- | --- |
 | 会话异常恢复 | 补充不完整工具事务、损坏父链和扩展条目跨协议对照。 [会话存储](src/ni/session.nim) |
-| 回退中断与部分失败恢复 | 代码已写 journal，但 CLI/TUI 发现未完成 journal 时只提示，单文件失败后仍可移动会话游标。用多文件中断或 I/O 失败用例明确恢复流程，核对文件与游标可对账，并保留冲突文件的用户改动。 [回退执行](src/ni/rewind.nim) |
+| 回退中断与部分失败恢复 | 单文件失败时已阻止移动会话游标、保留 `partial_failure` journal 并支持跨协议查询/清理；仍待补齐从挂起 journal 一键续跑/重放的交互恢复命令，以及跨多文件写中断的崩溃注入验收。 [回退执行](src/ni/rewind.nim) |
 | 权限边界覆盖 | 进一步覆盖网络、凭据及模型工具、TUI `!`、RPC Bash、附件、配置命令、MCP 和 hooks 的权限路径。验证强制停止子 Agent 时沙箱临时目录的回收。 [沙箱](src/ni/sandbox.nim) |
 | 远端 CI 回归 | 补采 Linux x64 上 bubblewrap 的 stderr，确认工作区可写测试失败原因。复核 Windows x64 的长路径快照、子 Agent 输出与 hook stderr，随后跑完整源码矩阵。 [失败详情](docs/lessons/package-validation.md#推送后的源码-ci) |
 | Windows 原生验收 | 用待发布包核对受限模式的错误、ACP 管道、HTTP 端口发现、SSE 和权限卡，并记录原生 CMD/Windows Terminal 的 IME、剪贴板与退出恢复。 [发布验收](docs/lessons/release-checks.md) |
@@ -47,7 +50,7 @@
 | Headless 结果与预算 | 提供最终 JSON、Schema、输出文件、总时限及用量预算。验证普通回复、截断、取消和超过预算的退出与输出。 |
 | Git 评审和跨文件修改 | 增加只读 review、基线选择与带文件行号的结构化 findings。补多文件补丁预览及部分失败处理。 |
 | 计划与阶段交接 | 只读 Plan Mode 通过工具策略约束。计划和清单可恢复，批准后再切换到执行。评估附带未完成项的模型主动 handoff。 |
-| HTTP 与编辑器生命周期 | 慢 SSE 客户端可能遇到推送队列溢出，旧游标也可能超出历史窗口。补显式重同步契约，验证取消、恢复、关闭及权限响应在真实编辑器中的行为。 [SSE 实现](src/ni/serve.nim) · [ACP 验收](docs/lessons/acp-acceptance.md) |
+| HTTP 与编辑器生命周期 | HTTP 会话操作已串行化，SSE 队列溢出与旧游标截断已显式推送 `resync_required`；仍待在真实编辑器（Neovim 与 Zed）中复测取消、恢复、关闭及权限响应。 [SSE 实现](src/ni/serve.nim) · [ACP 验收](docs/lessons/acp-acceptance.md) |
 | 诊断与发布 | 加入 `doctor`、配置来源、Shell 补全，验证可复用的打包与安装路径。统一披露 Linux 沙箱依赖和 Windows 平台能力。 |
 
 ## P2 · 按使用需求推进
