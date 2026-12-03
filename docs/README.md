@@ -2,6 +2,7 @@
 
 ## 架构
 
+- [Amber 终端配色](architecture/amber-theme.md)列出深浅两套主题的色值、界面用途和切换方式。
 - [运行时与模块](architecture/README.md)记录入口、会话、文件回退、子 Agent 和客户端。
 - [嵌入 SDK](architecture/sdk.md)、[Shell hooks](architecture/hooks.md)、[Goal Mode](architecture/goal-mode.md)和[工具输出与脱敏](architecture/transcript-safety.md)记录接口与边界。
 

@@ -1072,10 +1072,10 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
   for i in 0 ..< queueRows:
     if i == queueRows - 1 and queueRows < status.queuedMessages.len:
       let summary = "  ↳ " & $(status.queuedMessages.len - i) & " queued messages"
-      result.add(styleYellow(truncateVisible(summary, cols)))
+      result.add(styleBrand(truncateVisible(summary, cols)))
     else:
       let oneLine = status.queuedMessages[i].replace("\n", " ").strip()
-      result.add("  " & styleYellow("↳ Queued: ") & styleDim(truncateVisible(oneLine, cols - 12)))
+      result.add("  " & styleBrand("↳ Queued: ") & styleMuted(truncateVisible(oneLine, cols - 12)))
 
   # Suggestions grow upward so opening the menu keeps the input and footer in place.
   if menuRows > 0:
@@ -1093,41 +1093,42 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
     for i in startIdx ..< startIdx + shown:
       let item = ed.acItems[i]
       let selected = (i == ed.acIndex)
-      let marker = if selected: styleCyan("  ▸ ") else: "    "
+      let marker = if selected: styleBrand("  ▸ ") else: "    "
       let col1Raw = padRightVisible(truncateVisible(item.display, primaryWidth - 1), primaryWidth)
-      let col1 = if selected: styleBold(styleCyan(col1Raw)) else: col1Raw
+      let col1 = if selected: styleBold(styleBrand(col1Raw)) else: col1Raw
       let descAvail = cols - 4 - primaryWidth
-      let desc = if item.description.len > 0: styleDim(truncateVisible(item.description, descAvail)) else: ""
-      result.add(marker & col1 & desc)
+      let desc = if item.description.len > 0: styleMuted(truncateVisible(item.description, descAvail)) else: ""
+      let row = marker & col1 & desc
+      result.add(if selected: selectedRow(row, cols) else: row)
 
     if showCount:
       let hint = "    (" & $(ed.acIndex + 1) & "/" & $totalSuggestions & " — ↑/↓ select, Tab complete, Esc close)"
-      result.add(styleDim(truncateVisible(hint, cols)))
+      result.add(styleHint(truncateVisible(hint, cols)))
 
   if showWorking:
     result.add(truncateVisible("  " & status.workingStatus, cols))
   if showMatch:
     let search = ed.historySearch
     if search.matches.len == 0:
-      result.add(styleDim("  No matching history"))
+      result.add(styleMuted("  No matching history"))
     else:
       let hit = ed.history[search.matches[search.position]].replace('\n', ' ')
       let index = $(search.position + 1) & "/" & $search.matches.len
-      result.add(styleDim(fitScreenRow("  " & index & "  " & stripAnsi(hit), cols)))
+      result.add(styleMuted(fitScreenRow("  " & index & "  " & stripAnsi(hit), cols)))
   let shellPrefix = if searching: 0 else: ed.shellPrefixLen()
   let rule = "─".repeat(cols)
   if searching:
     let label = "── History search "
-    result.add(styleCyan(label & "─".repeat(cols - visibleWidth(label))))
+    result.add(styleSpecial(label & "─".repeat(cols - visibleWidth(label))))
   elif shellPrefix > 0:
     let label = truncateVisible(if shellPrefix == 2: "── Bash · Local only " else: "── Bash ", cols)
-    result.add(styleYellow(label & "─".repeat(cols - visibleWidth(label))))
+    result.add(styleTool(label & "─".repeat(cols - visibleWidth(label))))
   else:
-    result.add(styleDim(rule))
+    result.add(styleBorder(rule))
 
-  let prefixFirst = if searching: styleCyan("? ")
-    elif shellPrefix > 0: styleYellow("$ ") else: styleBold(styleCyan("❯ "))
-  let prefixCont = if shellPrefix > 0: styleYellow("· ") else: styleDim("· ")
+  let prefixFirst = if searching: styleSpecial("? ")
+    elif shellPrefix > 0: styleTool("$ ") else: styleBold(styleBrand("❯ "))
+  let prefixCont = if shellPrefix > 0: styleTool("· ") else: styleMuted("· ")
   let contentWidth = max(10, cols - 3)
 
   let inputLines = if searching: @[ed.historySearch.query] else: ed.lines
@@ -1140,10 +1141,10 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
       "Type a message…"
     else:
       "Ask anything · /commands · @file · !shell · Ctrl+J newline"
-    let placeholder = styleDim(hintStr)
+    let placeholder = styleHint(hintStr)
     let clippedHint = truncateVisible(placeholder, max(8, contentWidth - 2))
     let cursorBlock = if colorsActive(): "\x1b[7m \x1b[27m" else: "▏"
-    result.add(prefixFirst & cursorBlock & " " & clippedHint)
+    result.add(userBarRow(prefixFirst & cursorBlock & " " & clippedHint, termCols))
   else:
     var wrappedInput: seq[string] = @[]
     var cursor: EditorCaret
@@ -1160,9 +1161,10 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
     let firstRow = max(0, cursor.row - inputRows + 1)
     if not caret.isNil:
       caret[] = (result.len + cursor.row - firstRow, cursor.col + 2)
-    result.add(wrappedInput[firstRow ..< min(wrappedInput.len, firstRow + inputRows)])
+    for i in firstRow ..< min(wrappedInput.len, firstRow + inputRows):
+      result.add(userBarRow(wrappedInput[i], termCols))
 
-  result.add(if shellPrefix > 0: styleYellow(rule) else: styleDim(rule))
+  result.add(if shellPrefix > 0: styleTool(rule) else: styleBorder(rule))
 
   # Two-column justified footer matching Pi's FooterComponent:
   # Left:  🌿 ni · ~/workspace (branch) [• sessionName]
@@ -1193,9 +1195,9 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
     else:
       $status.contextPct & "% ctx"
     if status.contextPct > 90:
-      statsParts.add(styleRed(ctxDisp))
+      statsParts.add(styleWarning(ctxDisp))
     elif status.contextPct > 70:
-      statsParts.add(styleYellow(ctxDisp))
+      statsParts.add(styleWarning(ctxDisp))
     else:
       statsParts.add(ctxDisp)
 
@@ -1209,13 +1211,13 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
 
   var rightStyled = ""
   if statsParts.len > 0 and modelDisp.len > 0:
-    rightStyled = styleDim(statsParts.join(" ") & " · ") & styleCyan(modelDisp)
+    rightStyled = styleMuted(statsParts.join(" ") & " · ") & styleBrand(modelDisp)
   elif modelDisp.len > 0:
-    rightStyled = styleCyan(modelDisp)
+    rightStyled = styleBrand(modelDisp)
   elif statsParts.len > 0:
-    rightStyled = styleDim(statsParts.join(" "))
+    rightStyled = styleMuted(statsParts.join(" "))
 
-  let leftStyled = styleBold(styleCyan(NiEmoji & " ni")) & styleDim(leftRest)
+  let leftStyled = styleBold(styleBrand(NiEmoji & " ni")) & styleMuted(leftRest)
   let leftW = visibleWidth(leftStyled)
   let rightW = visibleWidth(rightStyled)
 
@@ -1290,8 +1292,8 @@ proc readPromptInteractive*(ed: InputEditor, status: EditorStatusInfo): EditorOu
       renderedCount = 0
       if outcome.kind == eokSubmit and outcome.displayText.strip().len > 0 and shellPrefixLen(outcome.text) == 0:
         let lines = outcome.displayText.split('\n')
-        stdout.write(styleBold(styleCyan("❯ ")) & styleBold(lines[0]) & "\n")
+        stdout.write(styleBold(styleBrand("❯ ")) & styleBold(lines[0]) & "\n")
         for i in 1 ..< lines.len:
-          stdout.write(styleDim("· ") & lines[i] & "\n")
+          stdout.write(styleMuted("· ") & lines[i] & "\n")
       endSyncOutput()
       return outcome

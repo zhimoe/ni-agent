@@ -214,9 +214,9 @@ proc formatWorkingStatus(vp: DockViewport, elapsedSeconds: int64): string =
   if vp.workingPhase.len == 0:
     return ""
   if vp.workingPhase == "Interrupting":
-    return styleYellow("Interrupting…")
+    return styleWarning("Interrupting…")
   let interruptHint = if activeRunAbort.isNil: "" else: " · Esc to interrupt"
-  styleCyan("• " & vp.workingPhase) & styleDim(" (" & $elapsedSeconds & "s" & interruptHint & ")" &
+  styleBrand("• " & vp.workingPhase) & styleMuted(" (" & $elapsedSeconds & "s" & interruptHint & ")" &
     (if vp.workingDetail.len > 0: " · " & vp.workingDetail else: ""))
 
 proc paintScreen(vp: DockViewport) =
@@ -399,8 +399,8 @@ proc printAboveDock*(vp: DockViewport, text: string) =
 
 proc renderUserPromptBlock*(displayText: string, cols: int): seq[string] =
   ## Format a submitted user prompt with a subtle left accent bar so user turns stand out clearly in scrollback.
-  let bar = styleCyan("┃ ")
-  let promptMark = styleBold(styleCyan("❯ "))
+  let bar = styleBrand("┃ ")
+  let promptMark = styleBold(styleBrand("❯ "))
   let rawLines = displayText.replace("\r\n", "\n").split('\n')
   for idx, rl in rawLines.pairs:
     let firstPfx = if idx == 0: bar & promptMark else: bar & "  "
@@ -459,16 +459,23 @@ proc summarizeToolArgs(name: string, args: JsonNode): string =
     let s = $args
     if s.len > 72: s[0 ..< 69] & "..." else: s
 
+proc toolCaption(name, args: string): string =
+  result = styleTool(stripAnsi(name))
+  if args.len > 0:
+    let detail = stripAnsi(args)
+    result.add(" ")
+    result.add(if name in ["read", "edit", "write", "ls"]: styleLink(detail) else: styleMuted(detail))
+
 proc formatColoredDiffLines*(diff: string, width = 0): seq[string] =
   ## Format unified diff lines with colored +/- styling.
   for raw in diff.splitLines():
     let line = if width > 0: fitScreenRow(stripAnsi(raw), high(int)) else: raw
     let styled =
       if line.startsWith("+++") or line.startsWith("---"): styleBold(line)
-      elif line.startsWith("@@"): styleCyan(line)
-      elif line.startsWith("+"): styleGreen(line)
-      elif line.startsWith("-"): styleRed(line)
-      else: styleDim(line)
+      elif line.startsWith("@@"): styleBrand(line)
+      elif line.startsWith("+"): styleDiffAdded(line)
+      elif line.startsWith("-"): styleDiffRemoved(line)
+      else: styleMuted(line)
     if width > 0:
       result.add(wrapAnsiText(styled, width, firstIndent = "  ", contIndent = "    "))
     else:
@@ -501,10 +508,10 @@ proc handleWorkspaceDiff(vp: DockViewport, abort: AbortFlag = nil,
       vp.printAboveDock(lines)
   except CatchableError as error:
     if not abort.isNil and abort.aborted:
-      vp.printAboveDock("  " & styleYellow("Workspace diff cancelled."))
+      vp.printAboveDock("  " & styleWarning("Workspace diff cancelled."))
     else:
       let message = fitScreenRow(stripAnsi(error.msg), high(int))
-      vp.printAboveDock("  " & styleRed("Could not read workspace diff: " & message))
+      vp.printAboveDock("  " & styleError("Could not read workspace diff: " & message))
 
 proc indentLines(lines: openArray[string], pad = "  "): seq[string] =
   for l in lines:
@@ -514,8 +521,8 @@ proc indentLines(lines: openArray[string], pad = "  "): seq[string] =
 proc renderThinkingLines(text: string, cols: int): seq[string] =
   let lines = text.strip().splitLines()
   for i, line in lines.pairs:
-    let prefix = if i == 0: "  " & styleDim("💭 ") else: "     "
-    result.add(wrapAnsiText(styleDim(line), max(28, cols - 4), firstIndent = prefix, contIndent = "     "))
+    let prefix = if i == 0: "  " & styleMuted("💭 ") else: "     "
+    result.add(wrapAnsiText(styleMuted(line), max(28, cols - 4), firstIndent = prefix, contIndent = "     "))
 
 proc restoreTranscript(vp: DockViewport, banner: openArray[string] = []) =
   let (cols, _) = terminalSize()
@@ -525,7 +532,7 @@ proc restoreTranscript(vp: DockViewport, banner: openArray[string] = []) =
   for entry in vp.rt.session.activeBranchEntries():
     if entry.kind == sekCompaction:
       discard vp.transcript.beginSegment(segNotice, "Context compacted", entry.id)
-      vp.transcript.addLines(@[styleMagenta("  ⟳ Conversation compacted"), ""])
+      vp.transcript.addLines(@[styleBrand("  ⟳ Conversation compacted"), ""])
     if entry.kind != sekMessage: continue
     let msg = entry.message
     case msg.role
@@ -546,16 +553,16 @@ proc restoreTranscript(vp: DockViewport, banner: openArray[string] = []) =
       for call in collectToolCalls(msg.assistantBlocks):
         discard vp.transcript.beginSegment(segTool, call.name, entry.id)
         let args = stripAnsi(summarizeToolArgs(call.name, call.arguments))
-        vp.transcript.addLines(@["  " & styleCyan("● " & stripAnsi(call.name)) & (if args.len > 0: " " & styleDim(args) else: "")])
+        vp.transcript.addLines(@["  " & styleTool("● ") & toolCaption(stripAnsi(call.name), args)])
       if msg.errorMessage.len > 0:
         discard vp.transcript.beginSegment(segNotice, entryId = entry.id)
-        vp.transcript.addLines(@[styleRed("  ✗ " & stripAnsi(msg.errorMessage))])
+        vp.transcript.addLines(@[styleError("  ✗ " & stripAnsi(msg.errorMessage))])
     of mrToolResult:
       if msg.isError:
         let output = stripAnsi(collectText(msg.resultBlocks)).splitLines()
         if output.len > 0:
           discard vp.transcript.beginSegment(segTool, msg.toolName, entry.id)
-          vp.transcript.addLines(@["    " & styleRed("✗ " & output[0])])
+          vp.transcript.addLines(@["    " & styleError("✗ " & output[0])])
       elif msg.diff.len > 0:
         discard vp.transcript.beginSegment(segTool, msg.toolName, entry.id)
         vp.transcript.addLines(formatColoredDiffLines(stripAnsi(msg.diff)))
@@ -563,7 +570,7 @@ proc restoreTranscript(vp: DockViewport, banner: openArray[string] = []) =
         let states = subagentResultSummary(msg.toolName, ToolOutput(content: msg.resultBlocks))
         if states.len > 0:
           discard vp.transcript.beginSegment(segTool, msg.toolName, entry.id)
-          for state in states: vp.transcript.addLines([styleDim("    " & state)])
+          for state in states: vp.transcript.addLines([styleMuted("    " & state)])
     of mrSystem:
       discard
   if vp.fullScreen: vp.redrawDock()
@@ -640,7 +647,7 @@ proc showConversationMatch(vp: DockViewport, item: ConversationSearchItem, query
     let preview = if i == matched: searchExcerpt(body[i], terms, width)
       else: truncateVisible(body[i], width)
     let content = fitScreenRow(preview, width)
-    lines.add(if i == matched: "  " & styleCyan("› " & content) else: "    " & content)
+    lines.add(if i == matched: "  " & styleBrand("› " & content) else: "    " & content)
   lines.add("")
   vp.transcript.scrollToBottom()
   vp.printAboveDock(lines)
@@ -697,9 +704,9 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
         of sekThinkingDelta:
           if not hideThinking:
             if not inThinking:
-              stdout.write(styleDim("💭 "))
+              stdout.write(styleMuted("💭 "))
               inThinking = true
-            stdout.write(styleDim(ev.streamEvent.thinkingDelta))
+            stdout.write(styleMuted(ev.streamEvent.thinkingDelta))
             stdout.flushFile()
         of sekTextDelta:
           if inThinking:
@@ -709,30 +716,30 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
           mdStream.feedDelta(ev.streamEvent.textDelta)
         of sekError:
           if inText: mdStream.finishStream(); inText = false
-          stdout.writeLine(styleRed("✗ " & ev.streamEvent.errorMsg))
+          stdout.writeLine(styleError("✗ " & ev.streamEvent.errorMsg))
         of sekRetryStart:
-          stdout.writeLine(styleYellow("  ⟳ Retry " & $ev.streamEvent.retryAttempt & "/" &
+          stdout.writeLine(styleWarning("  ⟳ Retry " & $ev.streamEvent.retryAttempt & "/" &
             $ev.streamEvent.retryLimit & " in " &
             formatFloat(ev.streamEvent.retryDelayMs.float / 1000.0, ffDecimal, 1) & "s"))
         else: discard
       of aekToolStart:
         if inText: mdStream.finishStream(); inText = false
         let argSummary = summarizeToolArgs(ev.toolName, ev.toolArgs)
-        stdout.writeLine(styleCyan("● " & ev.toolName) & (if argSummary.len > 0: " " & styleDim(argSummary) else: ""))
+        stdout.writeLine(styleTool("● ") & toolCaption(ev.toolName, argSummary))
       of aekToolEnd:
         if ev.toolOutput.isError:
-          stdout.writeLine("  " & styleRed("✗ " & collectText(ev.toolOutput.content).splitLines()[0]))
+          stdout.writeLine("  " & styleError("✗ " & collectText(ev.toolOutput.content).splitLines()[0]))
         elif ev.toolOutput.diff.len > 0:
           renderColoredDiff(ev.toolOutput.diff)
         for line in subagentResultSummary(ev.endToolName, ev.toolOutput):
-          stdout.writeLine(styleDim("    " & line))
+          stdout.writeLine(styleMuted("    " & line))
       of aekTurnEnd:
         if inText: mdStream.finishStream(); inText = false
       of aekNotice:
-        stdout.writeLine(styleYellow("  " & ev.text))
+        stdout.writeLine(styleBrand("  " & ev.text))
       of aekRunEnd:
         if ev.finalMessage.stopReason in {srLength, srTurnLimit, srToolUse}:
-          stdout.writeLine(styleYellow(runStopMessage(ev.finalMessage, ev.totalTurns)))
+          stdout.writeLine(styleWarning(runStopMessage(ev.finalMessage, ev.totalTurns)))
       else: discard
 
   # Docked TUI streaming printer: streams rendered Markdown & tool calls above the fixed bottom input bar
@@ -824,14 +831,14 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
           flushTextAboveDock()
         vp.activeTailLines.setLen(0)
         discard vp.transcript.beginSegment(segNotice)
-        vp.redrawDock(@["  " & styleRed("✗ " & sev.errorMsg), ""])
+        vp.redrawDock(@["  " & styleError("✗ " & sev.errorMsg), ""])
 
       of sekRetryStart:
         if inText:
           flushTextAboveDock()
         vp.activeTailLines.setLen(0)
         vp.setWorkingStatus("Retrying", "attempt " & $sev.retryAttempt & " of " & $sev.retryLimit)
-        vp.redrawDock(@["  " & styleYellow("⟳ Retry " & $sev.retryAttempt & "/" & $sev.retryLimit &
+        vp.redrawDock(@["  " & styleWarning("⟳ Retry " & $sev.retryAttempt & "/" & $sev.retryLimit &
           " in " & formatFloat(sev.retryDelayMs.float / 1000.0, ffDecimal, 1) & "s")])
 
       else:
@@ -843,7 +850,7 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       if inText:
         flushTextAboveDock()
       let argSummary = summarizeToolArgs(ev.toolName, ev.toolArgs)
-      let toolLine = "  " & styleCyan("● " & ev.toolName) & (if argSummary.len > 0: " " & styleDim(argSummary) else: "")
+      let toolLine = "  " & styleTool("● ") & toolCaption(ev.toolName, argSummary)
       vp.setWorkingStatus("Running " & ev.toolName, argSummary)
       discard vp.transcript.beginSegment(segTool, ev.toolName & (if argSummary.len > 0: " " & argSummary else: ""))
       vp.redrawDock(@[toolLine])
@@ -852,22 +859,22 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       var commit: seq[string] = @[]
       if ev.toolOutput.isError:
         let errPreview = collectText(ev.toolOutput.content).splitLines()[0]
-        commit.add("    " & styleRed("✗ " & errPreview))
+        commit.add("    " & styleError("✗ " & errPreview))
       else:
         if ev.toolOutput.diff.len > 0:
           for dl in formatColoredDiffLines(ev.toolOutput.diff):
             commit.add("  " & dl)
         for line in subagentResultSummary(ev.endToolName, ev.toolOutput):
-          commit.add(styleDim("    " & line))
+          commit.add(styleMuted("    " & line))
         if ev.toolOutput.activatedTools.len > 0:
-          commit.add("    " & styleGreen("+ Activated tools: ") & ev.toolOutput.activatedTools.join(", "))
+          commit.add("    " & styleSuccess("+ Activated tools: ") & ev.toolOutput.activatedTools.join(", "))
       if commit.len > 0:
         vp.redrawDock(commit)
 
     of aekCompaction:
       if ev.summaryText.len == 0: return
       discard vp.transcript.beginSegment(segNotice)
-      vp.redrawDock(@["  " & styleMagenta("⟳ Auto-compacted conversation (" & $ev.tokensBefore & " est. tokens summarized)")])
+      vp.redrawDock(@["  " & styleBrand("⟳ Auto-compacted conversation (" & $ev.tokensBefore & " est. tokens summarized)")])
 
     of aekTurnEnd:
       if thinkingBuf.len > 0:
@@ -881,14 +888,14 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       vp.redrawDock()
 
     of aekNotice:
-      vp.printAboveDock("  " & styleYellow(ev.text))
+      vp.printAboveDock("  " & styleBrand(ev.text))
 
     of aekRunEnd:
       vp.setWorkingStatus()
       vp.activeTailLines.setLen(0)
       if ev.finalMessage.stopReason in {srLength, srTurnLimit, srToolUse}:
         discard vp.transcript.beginSegment(segNotice)
-        vp.redrawDock(@["  " & styleYellow(runStopMessage(ev.finalMessage, ev.totalTurns))])
+        vp.redrawDock(@["  " & styleWarning(runStopMessage(ev.finalMessage, ev.totalTurns))])
       else:
         vp.redrawDock()
       vp.flushPaint(immediate = true)
@@ -945,21 +952,21 @@ proc promptModelSelector*(rt: AgentRuntime, initialQuery = ""): ModelPickResult 
       selectedIdx = clamp(selectedIdx, 0, items.high)
 
     var frame: seq[string] = @[]
-    let rule = styleDim("─".repeat(cols))
+    let rule = styleBorder("─".repeat(cols))
     frame.add(rule)
     let scopeNote = if showAll:
-      styleCyan("Showing all built-in & configured models") & styleDim(" (Ctrl+A configured only)")
+      styleBrand("Showing all built-in & configured models") & styleMuted(" (Ctrl+A configured only)")
     else:
-      styleYellow("Only showing models from configured providers.") & styleDim(" Use /login or Ctrl+A for all.")
+      styleBrand("Only showing models from configured providers.") & styleMuted(" Use /login or Ctrl+A for all.")
     frame.add("  " & truncateVisible(scopeNote, max(20, cols - 4)))
 
     let cursorBlk = if colorsActive(): "\x1b[7m \x1b[27m" else: "▏"
-    let filterDisp = if query.len > 0: query & cursorBlk else: cursorBlk & styleDim(" Filter by provider or model name…")
-    frame.add("  " & styleBold(styleCyan("🔍 ")) & truncateVisible(filterDisp, max(16, cols - 6)))
+    let filterDisp = if query.len > 0: query & cursorBlk else: cursorBlk & styleMuted(" Filter by provider or model name…")
+    frame.add("  " & styleBold(styleBrand("🔍 ")) & truncateVisible(filterDisp, max(16, cols - 6)))
     frame.add("")
 
     if items.len == 0:
-      frame.add("    " & styleDim("No matching models. Press Backspace or Ctrl+A to show unconfigured providers."))
+      frame.add("    " & styleMuted("No matching models. Press Backspace or Ctrl+A to show unconfigured providers."))
     else:
       let maxShown = min(10, items.len)
       var startIdx = 0
@@ -970,28 +977,29 @@ proc promptModelSelector*(rt: AgentRuntime, initialQuery = ""): ModelPickResult 
         let isSel = (idx == selectedIdx)
         let isCur = (m.provider == rt.currentModel.provider and m.id == rt.currentModel.id)
         let isDef = (m.provider == rt.cfg.settings.defaultProvider and m.id == rt.cfg.settings.defaultModel)
-        let ptrStr = if isSel: styleCyan("  ❯ ") else: "    "
+        let ptrStr = if isSel: styleBrand("  ❯ ") else: "    "
         let fullId = m.provider & "/" & m.id
         let distinctName = if m.name.toLowerAscii() != m.id.toLowerAscii(): " · " & m.name else: ""
         var badges = ""
-        if isCur: badges.add(styleGreen(" [current]"))
-        if isDef: badges.add(styleMagenta(" [default]"))
-        if not isCfg: badges.add(styleYellow(" [no key]"))
+        if isCur: badges.add(styleSuccess(" [current]"))
+        if isDef: badges.add(styleBrand(" [default]"))
+        if not isCfg: badges.add(styleWarning(" [no key]"))
 
         var caps: seq[string] = @[formatCompactCount(m.contextWindow) & " ctx"]
         if "image" in m.inputs: caps.add("vision")
         if m.reasoning: caps.add("thinking")
-        let metaRight = styleDim(" (" & caps.join(", ") & ")")
+        let metaRight = styleMuted(" (" & caps.join(", ") & ")")
 
-        let primary = (if isSel: styleBold(styleCyan(fullId)) else: fullId) &
-                      (if distinctName.len > 0: styleDim(distinctName) else: "") & badges & metaRight
-        frame.add(ptrStr & truncateVisible(primary, max(20, cols - 6)))
+        let primary = (if isSel: styleBold(styleBrand(fullId)) else: fullId) &
+                      (if distinctName.len > 0: styleMuted(distinctName) else: "") & badges & metaRight
+        let row = ptrStr & truncateVisible(primary, max(20, cols - 6))
+        frame.add(if isSel: selectedRow(row, cols - 1) else: row)
 
       if items.len > maxShown:
-        frame.add(styleDim("    (" & $(selectedIdx + 1) & "/" & $items.len & ")"))
+        frame.add(styleMuted("    (" & $(selectedIdx + 1) & "/" & $items.len & ")"))
 
     frame.add("")
-    frame.add(styleDim(truncateVisible("  Enter select · Ctrl+S set as default · Ctrl+A toggle all · Esc cancel", cols)))
+    frame.add(styleMuted(truncateVisible("  Enter select · Ctrl+S set as default · Ctrl+A toggle all · Esc cancel", cols)))
     frame.add(rule)
 
     beginSyncOutput()
@@ -1165,29 +1173,29 @@ proc handleCopyCommand*(rt: AgentRuntime, argStr: string, vp: DockViewport = nil
   let sub = argStr.strip().toLowerAscii()
   if sub == "diff":
     if rt.lastDiff.len == 0:
-      say("  " & styleYellow("No edit diff available to copy yet."))
+      say("  " & styleBrand("No edit diff available to copy yet."))
       return
     let (ok, meth) = copyToClipboard(rt.lastDiff)
     if ok:
-      say("  " & styleGreen("✓ Copied last diff (" & $rt.lastDiff.len & " chars via " & meth & ")"))
+      say("  " & styleSuccess("✓ Copied last diff (" & $rt.lastDiff.len & " chars via " & meth & ")"))
     else:
-      say("  " & styleRed("Clipboard unavailable."))
+      say("  " & styleError("Clipboard unavailable."))
     return
 
   if rt.lastAssistantText.len == 0:
-    say("  " & styleYellow("No assistant reply available to copy yet."))
+    say("  " & styleBrand("No assistant reply available to copy yet."))
     return
 
   if sub == "code" or (sub.len > 0 and sub.allCharsInSet({'0'..'9'})):
     let blocks = extractCodeBlocks(rt.lastAssistantText)
     if blocks.len == 0:
-      say("  " & styleYellow("No fenced code blocks found in the last assistant reply."))
+      say("  " & styleBrand("No fenced code blocks found in the last assistant reply."))
       return
     var targetIdx = blocks.high
     if sub != "code":
       let parsedIdx = (try: parseInt(sub) except ValueError: 1) - 1
       if parsedIdx < 0 or parsedIdx >= blocks.len:
-        say("  " & styleYellow("Code block index out of range (1.." & $blocks.len & ")."))
+        say("  " & styleWarning("Code block index out of range (1.." & $blocks.len & ")."))
         return
       targetIdx = parsedIdx
     elif blocks.len > 1 and isInteractiveTerminal():
@@ -1217,16 +1225,16 @@ proc handleCopyCommand*(rt: AgentRuntime, argStr: string, vp: DockViewport = nil
 
     let (ok, meth) = copyToClipboard(blocks[targetIdx])
     if ok:
-      say("  " & styleGreen("✓ Copied code block #" & $(targetIdx + 1) & " (" & $blocks[targetIdx].len & " chars via " & meth & ")"))
+      say("  " & styleSuccess("✓ Copied code block #" & $(targetIdx + 1) & " (" & $blocks[targetIdx].len & " chars via " & meth & ")"))
     else:
-      say("  " & styleRed("Clipboard unavailable."))
+      say("  " & styleError("Clipboard unavailable."))
     return
 
   let (ok, meth) = copyToClipboard(rt.lastAssistantText)
   if ok:
-    say("  " & styleGreen("✓ Copied last assistant message (" & $rt.lastAssistantText.len & " chars via " & meth & ")"))
+    say("  " & styleSuccess("✓ Copied last assistant message (" & $rt.lastAssistantText.len & " chars via " & meth & ")"))
   else:
-    say("  " & styleRed("Clipboard unavailable."))
+    say("  " & styleError("Clipboard unavailable."))
 
 proc applyChosenModel(rt: AgentRuntime, m: ModelConfig, thinkOpt = none(ThinkingLevel), saveDefault = false, vp: DockViewport = nil) =
   rt.switchModel(m)
@@ -1244,8 +1252,8 @@ proc applyChosenModel(rt: AgentRuntime, m: ModelConfig, thinkOpt = none(Thinking
       rt.cfg.settings.defaultModel = m.id
       savedNote = " [saved as default]"
 
-  let msg = "  " & styleGreen("✓ Model: ") & styleBold(m.provider & "/" & m.id) &
-            styleDim(" (" & m.name & ", thinking=" & $rt.thinkingLevel & ")") & styleMagenta(savedNote)
+  let msg = "  " & styleSuccess("✓ Model: ") & styleBold(m.provider & "/" & m.id) &
+            styleMuted(" (" & m.name & ", thinking=" & $rt.thinkingLevel & ")") & styleBrand(savedNote)
   if not vp.isNil:
     vp.ed.modelItems = buildModelAutocompleteItems(rt)
     vp.printAboveDock(msg)
@@ -1286,11 +1294,11 @@ proc reloadRuntimeResources(rt: AgentRuntime, vp: DockViewport) =
   vp.ed.modelItems = buildModelAutocompleteItems(rt)
   vp.followUpKeys = loadFollowUpKeys(newCfg.agentDir)
   vp.ed.invalidateFileCache()
-  var lines = @["  " & styleGreen("✓ Reloaded config: ") &
+  var lines = @["  " & styleSuccess("✓ Reloaded config: ") &
                 $newSkills.len & " skill(s), " & $newTpls.len & " prompt template(s), " &
                 $newMcp.servers.len & " MCP server(s)."]
   for d in newCfg.diagnostics & resourceDiags & newMcp.diagnostics & discoveredProfiles.diagnostics:
-    lines.add("    " & styleYellow("! " & d))
+    lines.add("    " & styleWarning("! " & d))
   vp.printAboveDock(lines)
 
 proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArray[string] = []) =
@@ -1414,22 +1422,22 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
   let keyReady = rt.providerRegistry.resolveProviderApiKey(rt.cfg, rt.currentModel.provider, rt.cliApiKey).isSome
 
   var banner: seq[string] = @[]
-  banner.add(styleBold(styleCyan(NiEmoji & " ni v" & NiVersion)) & styleDim(" — Fast Nim coding agent (Pi config compatible)"))
+  banner.add(styleBold(styleBrand(NiEmoji & " ni v" & NiVersion)) & styleMuted(" — Fast Nim coding agent (Pi config compatible)"))
   banner.add(
-    styleDim("  Model     : ") & styleCyan(rt.currentModel.provider & "/" & rt.currentModel.id) &
-                   styleDim(" (" & rt.currentModel.name & ")") &
-                   (if keyReady: styleGreen(" ✓") else: styleYellow(" (no key — run /login " & rt.currentModel.provider & ")")))
+    styleMuted("  Model     : ") & styleBrand(rt.currentModel.provider & "/" & rt.currentModel.id) &
+                   styleMuted(" (" & rt.currentModel.name & ")") &
+                   (if keyReady: styleSuccess(" ✓") else: styleWarning(" (no key — run /login " & rt.currentModel.provider & ")")))
   banner.add(
-    styleDim("  Resources : ") &
+    styleMuted("  Resources : ") &
                    $rt.toolRegistry.activeNames.len & " tools · " &
                    $rt.skills.len & " skills · " &
                    $rt.promptTemplates.len & " prompts · " &
                    $rt.mcpManager.servers.len & " MCP" &
                    (if rt.cfg.contextFiles.len > 0: " · " & $rt.cfg.contextFiles.len & " AGENTS.md" else: ""))
-  banner.add(styleDim("  Shortcuts : /model switch · /help commands · Tab complete · Ctrl+J newline · Esc interrupt"))
+  banner.add(styleMuted("  Shortcuts : /model switch · /help commands · Tab complete · Ctrl+J newline · Esc interrupt"))
   banner.add("")
   for d in rt.cfg.diagnostics & rt.mcpManager.diagnostics:
-    banner.add("  " & styleYellow("! " & d))
+    banner.add("  " & styleWarning("! " & d))
 
   let ed = newInputEditor(
     workspaceRoot = rt.cfg.cwd,
@@ -1476,7 +1484,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         vp.refreshWorkingPaint()
 
     let commandLines = stripAnsi(command).split('\n')
-    var header = @["  " & styleYellow("$ " & commandLines[0])]
+    var header = @["  " & styleTool("$ " & commandLines[0])]
     for i in 1 ..< commandLines.len:
       header.add("    " & commandLines[i])
     vp.workingStarted = getMonoTime()
@@ -1510,7 +1518,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       runInteractiveUserShell(command, rt.cfg.cwd, rt.cfg.settings, rt.security, runAbort,
         onOutput = streamShellOutput)
     except CatchableError as e:
-      vp.printAboveDock("  " & styleRed(e.msg))
+      vp.printAboveDock("  " & styleError(e.msg))
       return true
 
     vp.activeTailLines.setLen(0)
@@ -1518,9 +1526,9 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
     if pendingLine.len > 0:
       lines.add(shellOutputLine(pendingLine))
     if res.aborted:
-      lines.add("  " & styleYellow("[cancelled]"))
+      lines.add("  " & styleWarning("[cancelled]"))
     elif res.exitCode != 0:
-      lines.add("  " & styleYellow("[exit code " & $res.exitCode & "]"))
+      lines.add("  " & styleError("[exit code " & $res.exitCode & "]"))
     lines.add("")
     if prefix == 1:
       let trunc = truncateHead(res.output.replace("\r\n", "\n"))
@@ -1555,14 +1563,14 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
     let receipt = formatUsageReceipt(usageDelta(rt.session.totalUsage, usageBefore),
       (getMonoTime() - startedAt).inMilliseconds)
     if receipt.len > 0:
-      vp.printAboveDock(styleDim(receipt))
+      vp.printAboveDock(styleMuted(receipt))
 
   proc runDeferredInput(text: string, cols: int) =
     ## Input submitted while a slow command owned the main thread. Slash and
     ## shell commands go back to the editor so their dispatch rules still run.
     if text.startsWith("/") or text.startsWith("!"):
       vp.ed.setText(text)
-      vp.printAboveDock("  " & styleDim("Input restored; press Enter to run it."))
+      vp.printAboveDock("  " & styleMuted("Input restored; press Enter to run it."))
       vp.redrawDock()
     else:
       vp.beginUserTurn(text, cols)
@@ -1620,7 +1628,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       if sigintCount >= 2:
         vp.suspendDock()
         break
-      vp.printAboveDock(styleDim("  (Press Ctrl+C again or Ctrl+D to exit)"))
+      vp.printAboveDock(styleMuted("  (Press Ctrl+C again or Ctrl+D to exit)"))
       continue
     of eokSubmit:
       sigintCount = 0
@@ -1658,7 +1666,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         handleCopyCommand(rt, arg, vp)
       of "/diff":
         if arg.len > 0:
-          vp.printAboveDock("  " & styleYellow("Usage: /diff"))
+          vp.printAboveDock("  " & styleBrand("Usage: /diff"))
         elif vp.fullScreen:
           let diffAbort = newAbortFlag()
           var deferredDiff = ""
@@ -1680,13 +1688,13 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       of "/search":
         let items = conversationSearchItems(rt.session)
         if items.len == 0:
-          vp.printAboveDock("  " & styleDim("No searchable conversation messages yet."))
+          vp.printAboveDock("  " & styleMuted("No searchable conversation messages yet."))
           continue
         var query = stripAnsi(arg)
         if not supportsAnsiOutput():
           let terms = searchTerms(query)
           if terms.len == 0:
-            vp.printAboveDock("  " & styleYellow("Use /search <text> to search in this terminal."))
+            vp.printAboveDock("  " & styleBrand("Use /search <text> to search in this terminal."))
             continue
           var hit = -1
           for i, item in items:
@@ -1695,7 +1703,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
               hit = i
               break
           if hit >= 0: showConversationMatch(vp, items[hit], query)
-          else: vp.printAboveDock("  " & styleDim("No matching conversation messages."))
+          else: vp.printAboveDock("  " & styleMuted("No matching conversation messages."))
           continue
 
         var picks: seq[QuestionOption]
@@ -1722,7 +1730,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         if arg.len > 0:
           let lv = clampThinkingLevel(rt.currentModel, parseThinkingLevel(arg, rt.thinkingLevel))
           rt.switchThinkingLevel(lv)
-          vp.printAboveDock("  " & styleGreen("✓ Thinking level: ") & styleBold($lv))
+          vp.printAboveDock("  " & styleSuccess("✓ Thinking level: ") & styleBold($lv))
         else:
           suspendEditor()
           var opts: seq[QuestionOption] = @[]
@@ -1742,45 +1750,45 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             let rawLv = ans.selected[0].split(' ')[0]
             let lv = parseThinkingLevel(rawLv)
             rt.switchThinkingLevel(lv)
-            vp.printAboveDock("  " & styleGreen("✓ Thinking level: ") & styleBold($lv))
+            vp.printAboveDock("  " & styleSuccess("✓ Thinking level: ") & styleBold($lv))
       of "/login":
         let prov = if arg.len > 0: arg else: rt.currentModel.provider
         suspendEditor()
-        stdout.write("  " & styleCyan("Enter API key for '" & prov & "' (or !command / $ENV_VAR): "))
+        stdout.write("  " & styleBrand("Enter API key for '" & prov & "' (or !command / $ENV_VAR): "))
         stdout.flushFile()
         var k = ""
         if readTerminalLine(k) and k.strip().len > 0:
           saveApiKeyCredential(rt.cfg.agentDir, prov, k.strip())
           rt.cfg.auth = loadAuthFile(rt.cfg.agentDir / "auth.json", rt.cfg.diagnostics)
           ed.modelItems = buildModelAutocompleteItems(rt)
-          stdout.writeLine("  " & styleGreen("✓ Saved credential for '" & prov & "' in " & (rt.cfg.agentDir / "auth.json")))
+          stdout.writeLine("  " & styleSuccess("✓ Saved credential for '" & prov & "' in " & (rt.cfg.agentDir / "auth.json")))
         resumeEditor()
       of "/logout":
         let prov = if arg.len > 0: arg else: rt.currentModel.provider
         if removeStoredCredential(rt.cfg.agentDir, prov):
           rt.cfg.auth.del(prov)
           ed.modelItems = buildModelAutocompleteItems(rt)
-          vp.printAboveDock("  " & styleGreen("✓ Removed stored credential for '" & prov & "'"))
+          vp.printAboveDock("  " & styleSuccess("✓ Removed stored credential for '" & prov & "'"))
         else:
-          vp.printAboveDock("  " & styleYellow("No stored credential in auth.json for '" & prov & "'"))
+          vp.printAboveDock("  " & styleBrand("No stored credential in auth.json for '" & prov & "'"))
       of "/skills":
         if rt.skills.len == 0:
-          vp.printAboveDock("  " & styleDim("No skills discovered (~/.pi/agent/skills, ~/.agents/skills, .pi/skills)."))
+          vp.printAboveDock("  " & styleMuted("No skills discovered (~/.pi/agent/skills, ~/.agents/skills, .pi/skills)."))
         else:
           var lines: seq[string] = @[]
           for sk in rt.skills:
             let modeTag = if sk.disableModelInvocation: " [manual /skill:" & sk.name & " only]" else: ""
-            lines.add("  • " & styleBold(sk.name) & styleDim(" (" & sk.source & ")" & modeTag) & " — " & sk.description)
+            lines.add("  • " & styleBold(sk.name) & styleMuted(" (" & sk.source & ")" & modeTag) & " — " & sk.description)
           lines.add("")
           vp.printAboveDock(lines)
       of "/prompts":
         if rt.promptTemplates.len == 0:
-          vp.printAboveDock("  " & styleDim("No prompt templates discovered (~/.pi/agent/prompts, .pi/prompts)."))
+          vp.printAboveDock("  " & styleMuted("No prompt templates discovered (~/.pi/agent/prompts, .pi/prompts)."))
         else:
           var lines: seq[string] = @[]
           for tpl in rt.promptTemplates:
             let hintStr = if tpl.argumentHint.len > 0: " " & tpl.argumentHint else: ""
-            lines.add("  • " & styleBold("/" & tpl.name) & styleCyan(hintStr) & styleDim(" (" & tpl.source & ") — ") & tpl.description)
+            lines.add("  • " & styleBold("/" & tpl.name) & styleBrand(hintStr) & styleMuted(" (" & tpl.source & ") — ") & tpl.description)
           lines.add("")
           vp.printAboveDock(lines)
       of "/mcp":
@@ -1790,7 +1798,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           reloadRuntimeResources(rt, vp)
         elif mcpAction in ["login", "logout", "enable", "disable"]:
           if words.len < 2 or words.len > 3:
-            vp.printAboveDock("  " & styleYellow("Usage: /mcp " & mcpAction & " <server> [tool]"))
+            vp.printAboveDock("  " & styleBrand("Usage: /mcp " & mcpAction & " <server> [tool]"))
             continue
           try:
             let server = findMcpConfig(rt.cfg, words[1])
@@ -1810,20 +1818,20 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
               setMcpEnabled(rt.cfg, server, mcpAction == "enable", tool)
             reloadRuntimeResources(rt, vp)
           except CatchableError as e:
-            vp.printAboveDock("  " & styleRed(e.msg))
+            vp.printAboveDock("  " & styleError(e.msg))
         elif rt.mcpManager.servers.len == 0:
-          vp.printAboveDock("  " & styleDim("No MCP servers configured (~/.pi/agent/mcp.json or .pi/mcp.json)."))
+          vp.printAboveDock("  " & styleMuted("No MCP servers configured (~/.pi/agent/mcp.json or .pi/mcp.json)."))
         else:
           var lines: seq[string] = @[]
           for sname, sess in rt.mcpManager.servers.pairs:
             let stColor = case sess.state
-              of mcsConnected: styleGreen($sess.state)
-              of mcsFailed: styleRed($sess.state)
-              else: styleDim($sess.state)
+              of mcsConnected: styleSuccess($sess.state)
+              of mcsFailed: styleError($sess.state)
+              else: styleMuted($sess.state)
             lines.add("  • " & styleBold(sname) & " [" & stColor & ", " & $sess.config.transportKind &
                       ", exposure=" & $sess.config.exposure & ", tools=" & $sess.remoteTools.len & "]")
             if sess.lastError.len > 0:
-              lines.add("    " & styleRed($sess.failureKind & ": " & sess.lastError))
+              lines.add("    " & styleError($sess.failureKind & ": " & sess.lastError))
           lines.add("")
           vp.printAboveDock(lines)
       of "/tools":
@@ -1834,8 +1842,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.contextRevision.session = nil
         var lines: seq[string] = @[]
         for tname, t in rt.toolRegistry.tools.pairs:
-          let mark = if tname in rt.toolRegistry.activeNames: styleGreen("●") else: styleDim("○")
-          lines.add("  " & mark & " " & styleBold(tname) & styleDim(" (" & $t.exposure & ") — " & t.snippet))
+          let mark = if tname in rt.toolRegistry.activeNames: styleSuccess("●") else: styleMuted("○")
+          lines.add("  " & mark & " " & styleBold(tname) & styleMuted(" (" & $t.exposure & ") — " & t.snippet))
         lines.add("")
         vp.printAboveDock(lines)
       of "/trust":
@@ -1844,14 +1852,14 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           saveProjectTrust(rt.cfg.agentDir, rt.cfg.cwd, some(true))
           rt.cfg.projectTrusted = true
           reloadRuntimeResources(rt, vp)
-          vp.printAboveDock("  " & styleGreen("✓ Project trusted and saved to trust.json."))
+          vp.printAboveDock("  " & styleSuccess("✓ Project trusted and saved to trust.json."))
         of "deny", "false", "no":
           saveProjectTrust(rt.cfg.agentDir, rt.cfg.cwd, some(false))
           rt.cfg.projectTrusted = false
           reloadRuntimeResources(rt, vp)
-          vp.printAboveDock("  " & styleYellow("Project marked untrusted in trust.json."))
+          vp.printAboveDock("  " & styleWarning("Project marked untrusted in trust.json."))
         else:
-          vp.printAboveDock("  Project trusted: " & (if rt.cfg.projectTrusted: styleGreen("yes") else: styleYellow("no")) &
+          vp.printAboveDock("  Project trusted: " & (if rt.cfg.projectTrusted: styleSuccess("yes") else: styleBrand("no")) &
                             " (security mode: " & $rt.security.mode & ")")
       of "/session":
         let u = rt.session.totalUsage
@@ -1867,18 +1875,18 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         ])
       of "/name":
         if arg.len == 0:
-          vp.printAboveDock("  " & styleYellow("Usage: /name <session title>"))
+          vp.printAboveDock("  " & styleBrand("Usage: /name <session title>"))
         else:
           rt.session.appendSessionName(arg)
-          vp.printAboveDock("  " & styleGreen("✓ Session named: ") & arg)
+          vp.printAboveDock("  " & styleSuccess("✓ Session named: ") & arg)
       of "/new":
         rt.switchSession(newSessionManager(rt.cfg.cwd, rt.sessionsRoot, persist = rt.session.persist))
         vp.restoreTranscript()
-        vp.printAboveDock("  " & styleGreen("✓ Started new session ") & styleBold(rt.session.id))
+        vp.printAboveDock("  " & styleSuccess("✓ Started new session ") & styleBold(rt.session.id))
       of "/tree":
         let items = rt.session.buildSessionTreeItems()
         if items.len == 0:
-          vp.printAboveDock("  " & styleDim("Session tree is empty."))
+          vp.printAboveDock("  " & styleMuted("Session tree is empty."))
         else:
           suspendEditor()
           var opts: seq[QuestionOption] = @[]
@@ -1893,15 +1901,15 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
               if rt.session.branchTo(items[chosen].entryId):
                 rt.restoreSessionState()
                 vp.restoreTranscript()
-                vp.printAboveDock("  " & styleGreen("✓ Switched branch leaf to ") & styleBold(items[chosen].entryId))
+                vp.printAboveDock("  " & styleSuccess("✓ Switched branch leaf to ") & styleBold(items[chosen].entryId))
             except CatchableError as e:
-              vp.printAboveDock("  " & styleRed(e.msg))
+              vp.printAboveDock("  " & styleError(e.msg))
       of "/rewind":
         var targetId = arg.strip()
         if targetId.len == 0:
           let treeItems = rt.session.buildSessionTreeItems()
           if treeItems.len == 0:
-            vp.printAboveDock("  " & styleDim("Session tree is empty."))
+            vp.printAboveDock("  " & styleMuted("Session tree is empty."))
             continue
           suspendEditor()
           var opts: seq[QuestionOption] = @[]
@@ -1917,11 +1925,11 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             continue
           targetId = treeItems[chosen].entryId
         if not rt.session.indexById.hasKey(targetId):
-          vp.printAboveDock("  " & styleRed("Unknown session entry: " & targetId))
+          vp.printAboveDock("  " & styleError("Unknown session entry: " & targetId))
           continue
         let storeOpt = openFileSnapshotStore(rt.session)
         if storeOpt.isSome and storeOpt.get.hasRewindJournal:
-          vp.printAboveDock("  " & styleYellow(
+          vp.printAboveDock("  " & styleBrand(
             "! A previous rewind did not finish: " & storeOpt.get.journalPath))
         var plan = RewindPlan(targetEntryId: targetId)
         if storeOpt.isSome:
@@ -1932,7 +1940,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.printAboveDock("  " & $action.kind & "  " & action.displayPath &
             (if action.reason.len > 0: " — " & action.reason else: ""))
         for skipped in plan.skipped:
-          vp.printAboveDock("  " & styleYellow("skip  " & skipped))
+          vp.printAboveDock("  " & styleWarning("skip  " & skipped))
         suspendEditor()
         let confirm = promptQuestionWidget(AskQuestionItem(
           id: "rewind_confirm",
@@ -1961,28 +1969,28 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.printAboveDock("  " & $file.status & "  " & file.displayPath &
             (if file.reason.len > 0: " — " & file.reason else: ""))
         if res.errorMessage.len > 0:
-          vp.printAboveDock("  " & styleRed("✗ " & res.errorMessage))
+          vp.printAboveDock("  " & styleError("✗ " & res.errorMessage))
         elif res.branchMoved:
           rt.restoreSessionState()
           vp.restoreTranscript()
-          vp.printAboveDock("  " & styleGreen("✓ Rewound to ") & styleBold(targetId))
+          vp.printAboveDock("  " & styleSuccess("✓ Rewound to ") & styleBold(targetId))
       of "/goal":
         if rt.goalStore.isNil or not rt.cfg.settings.goal.enabled:
-          vp.printAboveDock("  " & styleYellow("Goal mode is disabled in settings."))
+          vp.printAboveDock("  " & styleWarning("Goal mode is disabled in settings."))
           continue
         let goalAction = arg.strip()
         if goalAction.toLowerAscii() == "cancel":
           rt.goalStore.cancelGoal()
-          vp.printAboveDock("  " & styleGreen("✓ Goal cancelled."))
+          vp.printAboveDock("  " & styleSuccess("✓ Goal cancelled."))
         elif goalAction.toLowerAscii() == "pause":
           rt.goalStore.pauseGoal()
-          vp.printAboveDock("  " & styleGreen("✓ Goal paused."))
+          vp.printAboveDock("  " & styleSuccess("✓ Goal paused."))
         elif goalAction.toLowerAscii() == "resume":
           rt.goalStore.resumeGoal()
-          vp.printAboveDock("  " & styleGreen("✓ Goal resumed."))
+          vp.printAboveDock("  " & styleSuccess("✓ Goal resumed."))
         elif goalAction.len == 0:
           if not rt.goalStore.hasGoal():
-            vp.printAboveDock("  " & styleDim("No active goal. Use /goal <completion condition>."))
+            vp.printAboveDock("  " & styleMuted("No active goal. Use /goal <completion condition>."))
           else:
             let state = rt.goalStore.state
             vp.printAboveDock("  " & styleBold("Goal") & " · " & $state.status)
@@ -1990,19 +1998,19 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
               vp.printAboveDock("  " & line)
             if state.checks.len > 0:
               let last = state.checks[^1]
-              vp.printAboveDock("  " & styleDim("last check: " &
+              vp.printAboveDock("  " & styleMuted("last check: " &
                 (if last.satisfied: "satisfied" else: "not satisfied") &
                 (if last.feedback.len > 0: " — " & last.feedback else: "")))
         else:
           if not rt.setGoal(goalAction):
-            vp.printAboveDock("  " & styleRed("Could not set the goal."))
+            vp.printAboveDock("  " & styleError("Could not set the goal."))
           else:
             if vp.fullScreen:
               vp.beginUserTurn("⚑ " & goalAction, cols)
             runTurn(goalKickoffPrompt(goalAction))
       of "/agents":
         if rt.subagentManager.isNil:
-          vp.printAboveDock("  " & styleDim("No subagents have been started in this session."))
+          vp.printAboveDock("  " & styleMuted("No subagents have been started in this session."))
           continue
         let parts = arg.strip().splitWhitespace()
         let action = if parts.len > 0: parts[0].toLowerAscii() else: "list"
@@ -2010,12 +2018,12 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         of "list":
           let reply = rt.subagentManager.manage("list_agents", newJObject(), newAbortFlag())
           if reply.isError:
-            vp.printAboveDock("  " & styleRed(collectText(reply.content)))
+            vp.printAboveDock("  " & styleError(collectText(reply.content)))
           else:
             try:
               let agents = parseJson(collectText(reply.content)){"agents"}
               if agents.isNil or agents.kind != JArray or agents.len == 0:
-                vp.printAboveDock("  " & styleDim("No subagents in this session."))
+                vp.printAboveDock("  " & styleMuted("No subagents in this session."))
               else:
                 vp.printAboveDock("  " & styleBold("Subagents"))
                 for job in agents.items:
@@ -2031,30 +2039,30 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
                   if branch.len > 0: line.add(" · " & branch)
                   vp.printAboveDock("  " & line)
             except CatchableError as e:
-              vp.printAboveDock("  " & styleRed(e.msg))
+              vp.printAboveDock("  " & styleError(e.msg))
         of "send":
           if parts.len < 3:
-            vp.printAboveDock("  " & styleYellow("Usage: /agents send <id> <task>"))
+            vp.printAboveDock("  " & styleBrand("Usage: /agents send <id> <task>"))
           else:
             let reply = rt.subagentManager.sendFollowup(parts[1], parts[2 .. ^1].join(" "))
             if reply.isError:
-              vp.printAboveDock("  " & styleRed(collectText(reply.content)))
+              vp.printAboveDock("  " & styleError(collectText(reply.content)))
             else:
-              vp.printAboveDock("  " & styleGreen("✓ Follow-up queued for `" & parts[1] & "`."))
+              vp.printAboveDock("  " & styleSuccess("✓ Follow-up queued for `" & parts[1] & "`."))
         of "stop", "cancel":
           if parts.len < 2:
-            vp.printAboveDock("  " & styleYellow("Usage: /agents stop <id>"))
+            vp.printAboveDock("  " & styleBrand("Usage: /agents stop <id>"))
           else:
             let reply = rt.subagentManager.manage("cancel_agent", %*{"id": parts[1]}, newAbortFlag())
-            vp.printAboveDock("  " & (if reply.isError: styleRed(collectText(reply.content))
-                                     else: styleGreen("✓ `" & parts[1] & "` cancelled.")))
+            vp.printAboveDock("  " & (if reply.isError: styleError(collectText(reply.content))
+                                     else: styleSuccess("✓ `" & parts[1] & "` cancelled.")))
         of "report", "log":
           if parts.len < 2:
-            vp.printAboveDock("  " & styleYellow("Usage: /agents report <id>"))
+            vp.printAboveDock("  " & styleBrand("Usage: /agents report <id>"))
           else:
             let reply = rt.subagentManager.manage("get_agent", %*{"id": parts[1]}, newAbortFlag())
             if reply.isError:
-              vp.printAboveDock("  " & styleRed(collectText(reply.content)))
+              vp.printAboveDock("  " & styleError(collectText(reply.content)))
             else:
               try:
                 let job = parseJson(collectText(reply.content))
@@ -2064,13 +2072,13 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
                   for line in output.splitLines():
                     vp.printAboveDock("  " & line)
                 if error.len > 0:
-                  vp.printAboveDock("  " & styleYellow(error))
+                  vp.printAboveDock("  " & styleError(error))
                 if output.len == 0 and error.len == 0:
-                  vp.printAboveDock("  " & styleDim("No report yet."))
+                  vp.printAboveDock("  " & styleMuted("No report yet."))
               except CatchableError as e:
-                vp.printAboveDock("  " & styleRed(e.msg))
+                vp.printAboveDock("  " & styleError(e.msg))
         else:
-          vp.printAboveDock("  " & styleYellow("Usage: /agents [list|send <id> <task>|stop <id>|report <id>]"))
+          vp.printAboveDock("  " & styleBrand("Usage: /agents [list|send <id> <task>|stop <id>|report <id>]"))
       of "/fork":
         var targetId = arg.strip()
         if targetId.len == 0:
@@ -2101,19 +2109,19 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         try:
           rt.switchSession(rt.session.forkSessionAtEntry(targetId, rt.sessionsRoot))
           vp.restoreTranscript()
-          vp.printAboveDock("  " & styleGreen("✓ Forked into new session ") & styleBold(rt.session.id))
+          vp.printAboveDock("  " & styleSuccess("✓ Forked into new session ") & styleBold(rt.session.id))
         except IOError, OSError:
-          vp.printAboveDock("  " & styleRed(getCurrentExceptionMsg()))
+          vp.printAboveDock("  " & styleError(getCurrentExceptionMsg()))
       of "/export":
         try:
           let written = rt.session.exportSessionToFile(arg)
-          vp.printAboveDock("  " & styleGreen("✓ Exported session transcript to ") & styleBold(written))
+          vp.printAboveDock("  " & styleSuccess("✓ Exported session transcript to ") & styleBold(written))
         except CatchableError as e:
-          vp.printAboveDock("  " & styleRed("Failed to export session: " & e.msg))
+          vp.printAboveDock("  " & styleError("Failed to export session: " & e.msg))
       of "/resume":
         let sessions = listSessions(rt.sessionsRoot, rt.cfg.cwd)
         if sessions.len == 0:
-          vp.printAboveDock("  " & styleYellow("No saved sessions found for this workspace."))
+          vp.printAboveDock("  " & styleBrand("No saved sessions found for this workspace."))
         else:
           suspendEditor()
           let chosen = pickSavedSession(sessions)
@@ -2122,11 +2130,11 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             try:
               rt.switchSession(rt.session.reopenSession(sessions[chosen].filePath))
               vp.restoreTranscript()
-              vp.printAboveDock("  " & styleGreen("✓ Resumed session ") & rt.session.id)
+              vp.printAboveDock("  " & styleSuccess("✓ Resumed session ") & rt.session.id)
               for diagnostic in rt.session.diagnostics:
-                vp.printAboveDock("  " & styleYellow(diagnostic))
+                vp.printAboveDock("  " & styleWarning(diagnostic))
             except IOError, OSError:
-              vp.printAboveDock("  " & styleRed(getCurrentExceptionMsg()))
+              vp.printAboveDock("  " & styleError(getCurrentExceptionMsg()))
       of "/compact":
         reporter.report(hsWorking)
         defer: reporter.report(hsIdle)
@@ -2143,22 +2151,22 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         let res = rt.compactSession(force = true, abort = compactAbort)
         vp.setWorkingStatus()
         if compactAbort.aborted:
-          vp.printAboveDock("  " & styleYellow("Compaction cancelled."))
+          vp.printAboveDock("  " & styleWarning("Compaction cancelled."))
         elif res.isSome:
-          vp.printAboveDock("  " & styleGreen("✓ Compacted session history."))
+          vp.printAboveDock("  " & styleSuccess("✓ Compacted session history."))
         else:
-          vp.printAboveDock("  " & styleYellow("Nothing to compact (conversation is short or compaction failed)."))
+          vp.printAboveDock("  " & styleBrand("Nothing to compact (conversation is short or compaction failed)."))
         if deferredCompact.strip().len > 0:
           runDeferredInput(deferredCompact, cols)
       of "/clear":
         discard rt.session.branchTo("")
         rt.restoreSessionState()
         vp.restoreTranscript()
-        vp.printAboveDock("  " & styleGreen("✓ Started a clean conversation branch."))
+        vp.printAboveDock("  " & styleSuccess("✓ Started a clean conversation branch."))
       of "/reload":
         reloadRuntimeResources(rt, vp)
       else:
-        vp.printAboveDock("  " & styleYellow("Unknown command '" & cmd & "'. Type /help for available commands."))
+        vp.printAboveDock("  " & styleWarning("Unknown command '" & cmd & "'. Type /help for available commands."))
       continue
 
     # 3. Normal user message or `/skill:<name>` -> render user block in the transcript + run docked agent turn

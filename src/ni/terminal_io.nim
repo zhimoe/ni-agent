@@ -5,7 +5,7 @@ when defined(windows):
   import std/[monotimes, times, winlean]
 else:
   import std/[posix, termios]
-import ./[types, utf8]
+import ./[amber_theme, types, utf8]
 
 type
   KeyKind* = enum
@@ -307,18 +307,27 @@ proc styleAnsi256*(s: string, index: int): string =
   if not colorsEnabled or s.len == 0:
     return s
   "\x1b[38;5;" & $max(0, min(255, index)) & "m" & s & "\x1b[0m"
+proc styleBrand*(s: string): string = ansiWrap(fg(AmberToken.accent), s)
+proc styleSuccess*(s: string): string = ansiWrap(fg(AmberToken.success), s)
+proc styleTool*(s: string): string = ansiWrap(fg(AmberToken.info), s)
+proc styleError*(s: string): string = ansiWrap(fg(AmberToken.error), s)
+proc styleMuted*(s: string): string = ansiWrap(fg(AmberToken.muted), s)
+proc styleHint*(s: string): string = ansiWrap(fg(AmberToken.dim), s)
+proc styleBorder*(s: string): string = ansiWrap(fg(AmberToken.border), s)
+proc styleWarning*(s: string): string = ansiWrap(fg(AmberToken.warning), s)
+proc styleLink*(s: string): string = ansiWrap(fg(AmberToken.link), s)
+proc styleSpecial*(s: string): string = ansiWrap(fg(AmberToken.special), s)
+proc styleDiffAdded*(s: string): string =
+  ansiWrap(fg(AmberToken.success) & ";" & bg(AmberToken.diffAddBg), s)
+proc styleDiffRemoved*(s: string): string =
+  ansiWrap(fg(AmberToken.error) & ";" & bg(AmberToken.diffRemoveBg), s)
 proc styleInlineCode*(s: string): string =
-  if not colorsEnabled or s.len == 0: s
-  else: "\x1b[38;5;215;48;5;236m" & s & "\x1b[0m"
-proc stylePinnedEcho*(s: string): string =
-  ## Borderless gray input-bar background for the pinned user-message echo.
-  ansiWrap("48;5;236", s)
-
+  ansiWrap(fg(AmberToken.accent) & ";" & bg(AmberToken.surface), s)
 proc styleHyperlink*(url, label: string): string =
   ## Format an OSC 8 clickable terminal hyperlink when colors are active.
   if not colorsEnabled or url.len == 0:
     return label
-  "\x1b]8;;" & url & "\x07" & styleUnderline(styleCyan(label)) & "\x1b]8;;\x07"
+  "\x1b]8;;" & url & "\x07" & styleUnderline(styleLink(label)) & "\x1b]8;;\x07"
 
 # Unicode / CJK display width and ANSI-aware wrapping
 
@@ -407,7 +416,7 @@ proc stripAnsi*(s: string): string =
 
 proc selectScreenCells*(line: string, first, past: int, paint = false, cursorMarker = -1): string =
   ## Copy selected cells as plain text, or paint the selection while keeping the row's existing styles.
-  let selectionStyle = if colorsActive(): "\x1b[22;27;97;44m" else: "\x1b[7m"
+  let selectionStyle = if colorsActive(): "\x1b[22;27;" & fg(AmberToken.text) & ";" & bg(AmberToken.selectedBg) & "m" else: "\x1b[7m"
   var styles = ""
   var i, col = 0
   var selected = false
@@ -543,6 +552,23 @@ proc fitScreenRow*(line: string, width: int): string =
   if linked:
     row.add("\x1b]8;;\x07")
   truncateVisible(row, width, ellipsis = "")
+
+proc withRowColors(row: string, background: AmberToken): string =
+  let base = "\x1b[" & fg(AmberToken.text) & ";" & bg(background) & "m"
+  base & row.replace("\x1b[0m", "\x1b[0m" & base).replace("\x1b[m", "\x1b[m" & base) & "\x1b[0m"
+
+proc panelRow(line: string, width: int, background: AmberToken): string =
+  let row = fitScreenRow(line, width)
+  if not colorsEnabled: return row
+  withRowColors(padRightVisible(row, width), background)
+
+proc userBarRow*(line: string, width: int): string = panelRow(line, width, AmberToken.surface)
+proc selectedRow*(line: string, width: int): string = panelRow(line, width, AmberToken.selectedBg)
+
+proc paintCanvasRow*(row: string): string =
+  # Erase the old tail using the canvas background before restoring terminal defaults.
+  let content = row & "\x1b[K"
+  if colorsEnabled: withRowColors(content, AmberToken.background) else: content
 
 proc wrapAnsiText*(s: string, maxWidth: int, firstIndent = "", contIndent = ""): seq[string] =
   ## Word-wrap a single paragraph (preserving active ANSI SGR styles across wrapped lines and breaking cleanly on CJK).
@@ -1139,17 +1165,18 @@ proc selectSearchableOption*(title: string, options: openArray[QuestionOption], 
     cursor = clamp(cursor, 0, max(0, matches.high))
     let first = clamp(cursor - visible + 1, 0, max(0, matches.len - visible))
     var lines = @[styleBold(title), "  Filter: " & fitScreenRow(stripAnsi(query), max(1, cols - 12)),
-      styleDim("  ↑/↓ move · PgUp/PgDn page · Enter select · Esc cancel")]
-    if matches.len == 0: lines.add(styleDim("  No matching entries"))
+      styleMuted("  ↑/↓ move · PgUp/PgDn page · Enter select · Esc cancel")]
+    if matches.len == 0: lines.add(styleMuted("  No matching entries"))
     for position in first ..< min(matches.len, first + visible):
       let option = options[matches[position]]
-      let pointer = if position == cursor: styleCyan("❯ ") else: "  "
-      lines.add("  " & pointer & truncateVisible(option.label, max(1, cols - 5)))
+      let pointer = if position == cursor: styleBrand("❯ ") else: "  "
+      let row = "  " & pointer & truncateVisible(option.label, max(1, cols - 5))
+      lines.add(if position == cursor: selectedRow(row, cols - 1) else: row)
       if option.description.len > 0:
         let width = max(1, cols - 7)
         let preview = if selectedQuery.isNil: truncateVisible(option.description, width)
           else: searchExcerpt(option.description, terms, width)
-        lines.add("      " & styleDim(fitScreenRow(preview, width)))
+        lines.add("      " & styleMuted(fitScreenRow(preview, width)))
     beginSyncOutput()
     clearRenderedLines(rendered)
     for line in lines: stdout.writeLine(line)
@@ -1191,7 +1218,7 @@ proc promptQuestionWidget*(item: AskQuestionItem): AskQuestionAnswer =
     displayOpts.add(QuestionOption(label: "Other (type custom answer...)", description: ""))
 
   if displayOpts.len == 0:
-    stdout.write("\n" & styleCyan("? ") & styleBold(item.question) & "\n  " & styleCyan("> "))
+    stdout.write("\n" & styleBrand("? ") & styleBold(item.question) & "\n  " & styleBrand("> "))
     stdout.flushFile()
     var line = ""
     if stdin.readLine(line):
@@ -1204,12 +1231,12 @@ proc promptQuestionWidget*(item: AskQuestionItem): AskQuestionAnswer =
   let (termCols, _) = terminalSize()
 
   let headerPrefix = if item.header.len > 0: styleMagenta("[" & item.header & "] ") else: ""
-  stdout.write("\n" & styleCyan("? ") & headerPrefix & styleBold(item.question) & "\n")
+  stdout.write("\n" & styleBrand("? ") & headerPrefix & styleBold(item.question) & "\n")
   let hint = if item.multiSelect:
     "  (↑/↓ or 1-9 move, Space toggle, Enter confirm, Esc cancel)"
   else:
     "  (↑/↓ or j/k move, 1-9 quick select, Enter confirm, Esc cancel)"
-  stdout.write(styleDim(hint) & "\n")
+  stdout.write(styleMuted(hint) & "\n")
   stdout.flushFile()
 
   while true:
@@ -1219,19 +1246,20 @@ proc promptQuestionWidget*(item: AskQuestionItem): AskQuestionAnswer =
 
     for i, opt in displayOpts.pairs:
       let isCur = i == cursor
-      let pointer = if isCur: styleCyan("❯ ") else: "  "
+      let pointer = if isCur: styleBrand("❯ ") else: "  "
       let box = if item.multiSelect:
-        (if checked[i]: styleGreen("[✓] ") else: styleDim("[ ] "))
+        (if checked[i]: styleSuccess("[✓] ") else: styleMuted("[ ] "))
       else:
         ""
-      let numTag = if i < 9: styleDim($(i + 1) & ". ") else: "   "
+      let numTag = if i < 9: styleMuted($(i + 1) & ". ") else: "   "
       let lblClipped = truncateVisible(opt.label, max(20, termCols - 12))
       let lblStyled = if isCur: styleBold(lblClipped) else: lblClipped
-      stdout.write("  " & pointer & box & numTag & lblStyled & "\n")
+      let row = "  " & pointer & box & numTag & lblStyled
+      stdout.writeLine(if isCur: selectedRow(row, termCols - 1) else: row)
       inc renderedLines
       if opt.description.len > 0:
         let descClipped = truncateVisible(opt.description, max(20, termCols - 10))
-        stdout.write("        " & styleDim(descClipped) & "\n")
+        stdout.write("        " & styleMuted(descClipped) & "\n")
         inc renderedLines
     endSyncOutput()
 
@@ -1265,7 +1293,7 @@ proc promptQuestionWidget*(item: AskQuestionItem): AskQuestionAnswer =
       break
     of kkEscape, kkCtrlC, kkCtrlD, kkEof:
       clearRenderedLines(renderedLines)
-      stdout.write("  " & styleYellow("Cancelled.") & "\n")
+      stdout.write("  " & styleBrand("Cancelled.") & "\n")
       stdout.flushFile()
       return AskQuestionAnswer(id: item.id, question: item.question, cancelled: true)
     else:
@@ -1297,14 +1325,14 @@ proc promptQuestionWidget*(item: AskQuestionItem): AskQuestionAnswer =
 
   var customText = ""
   if wantsCustom:
-    stdout.write("  " & styleCyan("Custom answer > "))
+    stdout.write("  " & styleBrand("Custom answer > "))
     stdout.flushFile()
     if stdin.readLine(customText):
       customText = customText.strip()
       if customText.len > 0:
         chosenLabels.add(customText)
 
-  stdout.write("  " & styleGreen("✓ ") & styleDim(chosenLabels.join(", ")) & "\n")
+  stdout.write("  " & styleSuccess("✓ ") & styleMuted(chosenLabels.join(", ")) & "\n")
   stdout.flushFile()
   AskQuestionAnswer(
     id: item.id,

@@ -134,10 +134,7 @@ proc renderPinnedEcho(t: Transcript, prompt: string, above, width: int): string 
   if showHint:
     row.add(spaces(max(1, width - visibleWidth(row) - hintW)))
     row.add(hint)
-  let fill = width - visibleWidth(row)
-  if fill > 0:
-    row.add(spaces(fill))
-  stylePinnedEcho(fitScreenRow(row, width))
+  userBarRow(row, width)
 
 proc renderStickyHeader*(t: Transcript, segIdx, above, width: int): string =
   ## Pin the turn's user message above the topmost visible row, like the dock's
@@ -151,21 +148,21 @@ proc renderStickyHeader*(t: Transcript, segIdx, above, width: int): string =
       return t.renderPinnedEcho(prompt, above, width)
   let seg = t.segments[clamp(segIdx, 0, t.segments.high)]
   let label = case seg.kind
-    of segUser: styleCyan("❯ you")
-    of segAssistant: styleGreen("⏺ assistant")
-    of segThinking: styleDim("💭 thinking")
-    of segTool: styleYellow("● tool")
-    of segNotice: styleMagenta("• note")
-  let rightText = styleDim($above & " lines above" & (if t.atBottom(): "" else: " · End ⇣"))
-  let prefix = styleDim("── ")
+    of segUser: styleBrand("❯ you")
+    of segAssistant: styleBrand("⏺ assistant")
+    of segThinking: styleMuted("💭 thinking")
+    of segTool: styleTool("● tool")
+    of segNotice: styleBrand("• note")
+  let rightText = styleMuted($above & " lines above" & (if t.atBottom(): "" else: " · End ⇣"))
+  let prefix = styleBorder("── ")
   let fixedW = visibleWidth(prefix) + visibleWidth(rightText) + 2
   var leftText = label
   let title = seg.title.replace("\r", " ").replace("\n", " ").strip()
   let titleAvail = width - fixedW - 10
   if title.len > 0 and titleAvail > 4:
-    leftText.add(styleDim(" · " & truncateVisible(title, titleAvail)))
+    leftText.add(styleMuted(" · " & truncateVisible(title, titleAvail)))
   let fill = max(1, width - fixedW - visibleWidth(leftText))
-  let header = prefix & leftText & styleDim(" " & "─".repeat(fill) & " ") & rightText
+  let header = prefix & leftText & styleBorder(" " & "─".repeat(fill) & " ") & rightText
   fitScreenRow(header, width)
 
 proc renderHistory*(t: Transcript, width, rows: int): seq[string] =
@@ -191,7 +188,11 @@ proc renderHistory*(t: Transcript, width, rows: int): seq[string] =
   var row = headerRows
   var idx = startIdx
   while idx < endIdx and row < rows:
-    result[row] = fitScreenRow(t.lineAt(idx), inner)
+    let line = t.lineAt(idx)
+    if idx < t.lines.len and line.len > 0 and t.segments[t.lineSeg[idx]].kind == segUser:
+      result[row] = userBarRow(line, inner)
+    else:
+      result[row] = fitScreenRow(line, inner)
     inc idx
     inc row
 
@@ -265,6 +266,7 @@ proc paintDiff*(previous, frame: seq[string], fullRepaint = false,
   for i in 0 ..< frame.len:
     let moves = scroll and i in 1 ..< historyRows
     let oldRow = if moves: i + scrollRows else: i
-    let oldText = if full or (moves and oldRow notin 1 ..< historyRows): "" else: previous[oldRow]
-    if full or oldText != frame[i]:
-      result.add("\x1b[" & $(i + 1) & ";1H" & frame[i] & "\x1b[K")
+    let exposed = moves and oldRow notin 1 ..< historyRows
+    let oldText = if full or exposed: "" else: previous[oldRow]
+    if full or oldText != frame[i] or (exposed and colorsActive()):
+      result.add("\x1b[" & $(i + 1) & ";1H" & paintCanvasRow(frame[i]))

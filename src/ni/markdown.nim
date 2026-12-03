@@ -121,9 +121,9 @@ proc highlightCodeLine*(line: string, lang: string): string =
     if line.startsWith("@@"):
       return styleCyan(line)
     if line.startsWith("+"):
-      return styleGreen(line)
+      return styleDiffAdded(line)
     if line.startsWith("-"):
-      return styleRed(line)
+      return styleDiffRemoved(line)
     return styleDim(line)
 
   if normLang in ["json", "jsonl", "jsonc"]:
@@ -333,7 +333,7 @@ proc renderInlineMarkdown*(text: string): string =
       let closeAngle = text.find('>', i + 1)
       if closeAngle > i + 4 and ' ' notin text[i + 1 ..< closeAngle]:
         let url = text[i + 1 ..< closeAngle]
-        result.add(styleHyperlink(url, styleUnderline(styleCyan(url))))
+        result.add(styleHyperlink(url, url))
         i = closeAngle + 1
         continue
 
@@ -356,7 +356,7 @@ proc renderInlineMarkdown*(text: string): string =
       while p > i + 8 and text[p - 1] == ')' and text[i ..< p].count(')') > text[i ..< p].count('('):
         dec p
       let url = text[i ..< p]
-      result.add(styleHyperlink(url, styleUnderline(styleCyan(url))))
+      result.add(styleHyperlink(url, url))
       i = p
       continue
 
@@ -542,7 +542,7 @@ proc renderGfmTable(headerCells: seq[string], alignments: seq[TableAlign], bodyR
     var parts: seq[string] = @[]
     for c in 0 ..< colCount:
       parts.add("─".repeat(colWidths[c] + 2))
-    styleDim(leftCh & parts.join(midCh) & rightCh)
+    styleBorder(leftCh & parts.join(midCh) & rightCh)
 
   proc renderLogicalRow(cells: seq[string]): seq[string] =
     var wrappedCols = newSeq[seq[string]](colCount)
@@ -553,7 +553,7 @@ proc renderGfmTable(headerCells: seq[string], alignments: seq[TableAlign], bodyR
         wrappedCols[c] = @[""]
       rowHeight = max(rowHeight, wrappedCols[c].len)
 
-    let vbar = styleDim("│")
+    let vbar = styleBorder("│")
     for r in 0 ..< rowHeight:
       var line = vbar
       for c in 0 ..< colCount:
@@ -722,10 +722,10 @@ proc renderMarkdown*(markdown: string, maxWidth = 88): seq[string] =
 
       let badge = if fence.lang.len > 0: " " & fence.lang & " " else: ""
       let topRuleLen = max(4, min(width - 4, 48) - visibleWidth(badge))
-      result.add("  " & styleDim("───" & badge & "─".repeat(topRuleLen)))
+      result.add("  " & styleBorder("───" & badge & "─".repeat(topRuleLen)))
       for cl in codeLines:
         result.add("  " & highlightCodeLine(cl, fence.lang))
-      result.add("  " & styleDim("─".repeat(min(width - 4, 51))))
+      result.add("  " & styleBorder("─".repeat(min(width - 4, 51))))
       prevBlank = false
       continue
 
@@ -739,7 +739,7 @@ proc renderMarkdown*(markdown: string, maxWidth = 88): seq[string] =
         for wl in wrapAnsiText(styleBold(styleCyan(inlineStyled)), width):
           result.add(wl)
         let ulen = min(width, max(8, visibleWidth(inlineStyled)))
-        result.add(styleDim("═".repeat(ulen)))
+        result.add(styleBorder("═".repeat(ulen)))
       of 2:
         for wl in wrapAnsiText(styleBold(styleCyan(inlineStyled)), width):
           result.add(wl)
@@ -756,7 +756,7 @@ proc renderMarkdown*(markdown: string, maxWidth = 88): seq[string] =
     # 3. Horizontal rule (`---`, `***`, `___`)
     if isHorizontalRule(line):
       emitBlankSeparator()
-      result.add(styleDim("─".repeat(min(width, 64))))
+      result.add(styleBorder("─".repeat(min(width, 64))))
       prevBlank = false
       inc i
       continue
@@ -795,19 +795,19 @@ proc renderMarkdown*(markdown: string, maxWidth = 88): seq[string] =
         let firstTrim = quoteRawLines[0].strip()
         case firstTrim.toUpperAscii()
         of "[!NOTE]":
-          bar = styleCyan("  │ ")
+          bar = styleTool("  │ ")
           quoteRawLines[0] = "**Note**"
         of "[!TIP]":
-          bar = styleGreen("  │ ")
+          bar = styleSuccess("  │ ")
           quoteRawLines[0] = "**Tip**"
         of "[!IMPORTANT]":
-          bar = styleMagenta("  │ ")
+          bar = styleSpecial("  │ ")
           quoteRawLines[0] = "**Important**"
         of "[!WARNING]":
-          bar = styleYellow("  │ ")
+          bar = styleWarning("  │ ")
           quoteRawLines[0] = "**Warning**"
         of "[!CAUTION]":
-          bar = styleRed("  │ ")
+          bar = styleError("  │ ")
           quoteRawLines[0] = "**Caution**"
         else:
           discard

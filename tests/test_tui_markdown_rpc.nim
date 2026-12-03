@@ -1,7 +1,7 @@
 # Comprehensive unit & E2E tests for TUI width/wrapping, InputEditor, Markdown/Syntax renderer, Gemini SSE, Prompt Templates, Fuzzy Edit, Session Tree/Export, and `--mode rpc`.
 
 import std/[json, options, os, osproc, streams, strutils, tables, unittest]
-import ../src/ni/[types, config, trust, provider, tools, skills, mcp, session, agent, terminal_io, keybindings, editor, markdown, viewport, tui]
+import ../src/ni/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, terminal_io, keybindings, editor, markdown, viewport, tui]
 
 proc readRpcOutput(stream: Stream): string =
   ## Windows pipes can return a short read between two JSONL responses.
@@ -132,8 +132,8 @@ suite "TUI Layout, Multi-line Input Editor, and Terminal Markdown Renderer":
     var caret: EditorCaret
     let single = renderEditorFrame(ed, status, 40, caret = addr caret)
     check "Bash" in stripAnsi(single[0])
-    check single[0].startsWith("\x1b[33m")
-    check "\x1b[33m$ " in single[1]
+    check single[0] == styleTool(stripAnsi(single[0]))
+    check styleTool("$ ") in single[1]
     check caret == (1, 3)
     check ed.handleKeyEvent(KeyEvent(kind: kkEnter)).isNone
     check ed.currentText() == "!"
@@ -369,7 +369,7 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     check "first question" in stripAnsi(bottom[0])
     check "assistant" notin stripAnsi(bottom[0])
     check "model-x" notin stripAnsi(bottom[0])
-    check "\x1b[48;5;236m" in bottom[0]
+    check bottom[0].startsWith("\x1b[" & fg(AmberToken.text) & ";" & bg(AmberToken.surface) & "m")
     check "─" notin stripAnsi(bottom[0])
     check "End" notin stripAnsi(bottom[0])
     check "a29" in stripAnsi(bottom[^1])
@@ -401,7 +401,7 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     check t.scrollUp == t.totalLines() - 10
     let top = t.renderHistory(60, 10)
     check top[0] == "banner 1"
-    check top[^1] == "q6"
+    check stripAnsi(top[^1]).strip() == "q6"
     t.scrollBy(3)
     check t.renderHistory(60, 10) == top
     t.scrollBy(-3)
@@ -517,7 +517,7 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     var frame = @["  " & styleCyan("中e\u0301") & " ", "draft followed by other text"]
     check frame.selectedText(selection, (-1, -1)) == "中e\u0301\ndraft"
     frame.highlightSelection(selection)
-    check frame[0].contains("\x1b[22;27;97;44m")
+    check frame[0].contains("\x1b[22;27;" & fg(AmberToken.text) & ";" & bg(AmberToken.selectedBg) & "m")
     check frame.selectedText(selection, (-1, -1)) == "中e\u0301\ndraft"
 
     setColorsEnabled(false)
@@ -526,6 +526,9 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     check draft.selectedText(wholeDraft, (0, 4)) == "input"
 
   test "paintDiff only repaints changed rows":
+    let prevColors = colorsActive()
+    setColorsEnabled(false)
+    defer: setColorsEnabled(prevColors)
     let frame = @["alpha", "beta", "gamma"]
     check paintDiff(frame, frame) == ""
     check paintDiff(@["alpha", "BETA", "gamma"], frame) == "\x1b[2;1Hbeta\x1b[K"
@@ -549,6 +552,9 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     check caret == (12, 4)
 
   test "paintDiff shifts matching history rows while leaving the dock in place":
+    let prevColors = colorsActive()
+    setColorsEnabled(false)
+    defer: setColorsEnabled(prevColors)
     let before = @["header", "one", "two", "three", "four", "five", "dock"]
     let after = @["header", "two", "three", "four", "five", "six", "dock"]
     check paintDiff(before, after, historyRows = 6, scrollRows = 1) ==
