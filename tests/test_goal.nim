@@ -31,6 +31,38 @@ suite "Goal state":
     check loaded.state.status == gsCancelled
     reopened.close()
 
+  test "goal sidecar reload preserves cache tokens and costTotal":
+    let tmp = getTempDir() / ("ni_goal_usage_" & $nowUnixMs())
+    createDir(tmp)
+    defer: removeDir(tmp)
+    let ws = tmp / "ws"
+    createDir(ws)
+    let sess = newSessionManager(ws, tmp / "sessions", persist = true)
+    let start = sess.appendMessage(newUserMessage("start"))
+    let sessionPath = sess.filePath
+    let store = openGoalStore(sess)
+    store.setGoal("preserve usage", start)
+    store.recordGoalCheck(GoalCheck(
+      checkedAt: 123,
+      satisfied: false,
+      confidence: 0.5,
+      feedback: "not yet",
+      usage: Usage(inputTokens: 100, outputTokens: 20, cacheReadTokens: 80, cacheWriteTokens: 15,
+        totalTokens: 215, costTotal: 0.042)
+    ))
+    sess.close()
+
+    let reopened = loadSessionFile(sessionPath, persist = false)
+    defer: reopened.close()
+    let loaded = openGoalStore(reopened)
+    require loaded.state.checks.len == 1
+    let u = loaded.state.checks[0].usage
+    check u.inputTokens == 100
+    check u.outputTokens == 20
+    check u.cacheReadTokens == 80
+    check u.cacheWriteTokens == 15
+    check u.costTotal > 0.041 and u.costTotal < 0.043
+
   test "in-memory goal has no sidecar":
     let tmp = getTempDir() / ("ni_goal_memory_" & $nowUnixMs())
     createDir(tmp)
@@ -107,3 +139,35 @@ suite "Goal verifier loop":
     check notices.anyIt("satisfied" in it)
     check rt.goalStore.state.checks.len == 2
     check bodies.len == 4
+
+  test "compaction, goal verifier, and auxiliary usage persist across session reloads":
+    let tmp = getTempDir() / ("ni_usage_persist_" & $nowUnixMs())
+    let ws = tmp / "ws"
+    let agentDir = tmp / "agent"
+    createDir(ws)
+    createDir(agentDir)
+    defer: removeDir(tmp)
+
+    let sess = newSessionManager(ws, tmp / "sessions", persist = true)
+    let sessPath = sess.filePath
+    let u1 = sess.appendMessage(newUserMessage("hello"))
+    let a1 = sess.appendMessage(AgentMessage(
+      role: mrAssistant,
+      assistantBlocks: @[textBlock("world")],
+      usage: Usage(inputTokens: 100, outputTokens: 20, totalTokens: 120, costTotal: 0.01)
+    ))
+    discard a1
+    discard sess.appendCompaction("summary", u1, 120,
+      Usage(inputTokens: 50, outputTokens: 10, totalTokens: 60, costTotal: 0.005))
+    sess.recordAuxiliaryUsage(Usage(inputTokens: 30, outputTokens: 5, totalTokens: 35, costTotal: 0.002))
+    check sess.totalUsage.totalTokens == 215
+    check sess.totalUsage.inputTokens == 180
+    check sess.totalUsage.outputTokens == 35
+    sess.close()
+
+    let reloaded = loadSessionFile(sessPath, persist = false)
+    defer: reloaded.close()
+    check reloaded.totalUsage.totalTokens == 215
+    check reloaded.totalUsage.inputTokens == 180
+    check reloaded.totalUsage.outputTokens == 35
+    check abs(reloaded.totalUsage.costTotal - 0.017) < 0.0001

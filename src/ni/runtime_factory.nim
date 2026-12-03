@@ -35,13 +35,16 @@ type
     sandboxConfigured*: bool
     closed*: bool
 
+proc applyConfigOverrides(cfg: ConfigBundle, opts: RuntimeBuildOptions) =
+  if opts.overrides.systemPrompt.isSome:
+    cfg.customSystemPrompt = opts.overrides.systemPrompt.get
+  if opts.overrides.securityMode.isSome:
+    cfg.settings.securityMode = opts.overrides.securityMode.get
+
 proc prepareConfig*(opts: RuntimeBuildOptions): ConfigBundle =
   result = loadConfigBundle(opts.cwd, opts.agentDir, opts.projectTrusted,
     loadContext = not opts.overrides.noContextFiles)
-  if opts.overrides.systemPrompt.isSome:
-    result.customSystemPrompt = opts.overrides.systemPrompt.get
-  if opts.overrides.securityMode.isSome:
-    result.settings.securityMode = opts.overrides.securityMode.get
+  applyConfigOverrides(result, opts)
 
 proc buildRuntimeBundle*(opts: RuntimeBuildOptions, session: SessionManager,
                          cfg: ConfigBundle = nil): RuntimeBundle =
@@ -50,74 +53,88 @@ proc buildRuntimeBundle*(opts: RuntimeBuildOptions, session: SessionManager,
   if session.isNil:
     raise newException(ValueError, "buildRuntimeBundle requires a session")
   let effectiveCfg = if cfg.isNil: prepareConfig(opts) else: cfg
+  if not cfg.isNil:
+    applyConfigOverrides(effectiveCfg, opts)
   let security = newSecurityPolicy(effectiveCfg.cwd, effectiveCfg.agentDir,
     effectiveCfg.settings.securityMode, opts.securityPrompt)
   var sandboxConfigured = false
-  if opts.sandboxMode != sandboxOff:
-    security.configureSandbox(opts.sandboxMode)
-    sandboxConfigured = true
+  var mcpManager: McpManager = nil
+  var rt: AgentRuntime = nil
+  try:
+    if opts.sandboxMode != sandboxOff:
+      security.configureSandbox(opts.sandboxMode)
+      sandboxConfigured = true
 
-  let providerRegistry = newProviderRegistry(effectiveCfg, opts.transport)
-  let discoveredProfiles = discoverSubagentProfiles(effectiveCfg.agentDir,
-    effectiveCfg.cwd, effectiveCfg.projectTrusted)
-  let extraTools = if opts.subagentsEnabled: subagentTools(discoveredProfiles.profiles) else: @[]
-  let (toolRegistry, mcpManager) = configureRuntimeTools(effectiveCfg, opts.toolOverrides,
-    opts.noTools, opts.noMcp, security, extraTools)
-  let (skillList, promptTemplates, resourceDiagnostics) =
-    discoverRuntimeResources(effectiveCfg, opts.overrides)
+    let providerRegistry = newProviderRegistry(effectiveCfg, opts.transport)
+    let discoveredProfiles = discoverSubagentProfiles(effectiveCfg.agentDir,
+      effectiveCfg.cwd, effectiveCfg.projectTrusted)
+    let extraTools = if opts.subagentsEnabled: subagentTools(discoveredProfiles.profiles) else: @[]
+    var toolRegistry: ToolRegistry
+    (toolRegistry, mcpManager) = configureRuntimeTools(effectiveCfg, opts.toolOverrides,
+      opts.noTools, opts.noMcp, security, extraTools)
+    let (skillList, promptTemplates, resourceDiagnostics) =
+      discoverRuntimeResources(effectiveCfg, opts.overrides)
 
-  let (resolvedModel, suffixThinking) = providerRegistry.resolveModel(effectiveCfg,
-    opts.modelPattern, opts.providerOverride, opts.cliApiKey)
-  var thinking = effectiveCfg.settings.defaultThinkingLevel
-  let fullModelKey = resolvedModel.provider & "/" & resolvedModel.id
-  if effectiveCfg.settings.modelThinkingLevels.hasKey(fullModelKey):
-    thinking = effectiveCfg.settings.modelThinkingLevels[fullModelKey]
-  if suffixThinking.isSome:
-    thinking = suffixThinking.get
-  if opts.thinking.isSome:
-    thinking = opts.thinking.get
+    let (resolvedModel, suffixThinking) = providerRegistry.resolveModel(effectiveCfg,
+      opts.modelPattern, opts.providerOverride, opts.cliApiKey)
+    var thinking = effectiveCfg.settings.defaultThinkingLevel
+    let fullModelKey = resolvedModel.provider & "/" & resolvedModel.id
+    if effectiveCfg.settings.modelThinkingLevels.hasKey(fullModelKey):
+      thinking = effectiveCfg.settings.modelThinkingLevels[fullModelKey]
+    if suffixThinking.isSome:
+      thinking = suffixThinking.get
+    if opts.thinking.isSome:
+      thinking = opts.thinking.get
 
-  let maxTurns = if opts.maxTurns > 0: opts.maxTurns else: MaxAgentTurnsPerRun
-  let rt = newAgentRuntime(
-    cfg = effectiveCfg,
-    providerRegistry = providerRegistry,
-    toolRegistry = toolRegistry,
-    mcpManager = mcpManager,
-    skills = skillList,
-    security = security,
-    session = session,
-    initialModel = resolvedModel,
-    thinkingLevel = thinking,
-    cliApiKey = opts.cliApiKey,
-    cliAppendPrompts = opts.appendPrompts,
-    askQuestion = opts.askQuestion,
-    promptTemplates = promptTemplates,
-    keepModel = opts.modelPattern.len > 0 or opts.providerOverride.len > 0,
-    keepThinking = opts.thinking.isSome or suffixThinking.isSome,
-    maxTurnsPerRun = maxTurns
-  )
-  rt.configOverrides = opts.overrides
-  rt.toolOverrides = opts.toolOverrides
-  rt.noTools = opts.noTools
-  rt.noMcp = opts.noMcp
-  rt.subagentsEnabled = opts.subagentsEnabled and not opts.noTools
-  rt.subagentProfiles = discoveredProfiles.profiles
-  rt.subagentProfileDiagnostics = discoveredProfiles.diagnostics
+    let maxTurns = if opts.maxTurns > 0: opts.maxTurns else: MaxAgentTurnsPerRun
+    rt = newAgentRuntime(
+      cfg = effectiveCfg,
+      providerRegistry = providerRegistry,
+      toolRegistry = toolRegistry,
+      mcpManager = mcpManager,
+      skills = skillList,
+      security = security,
+      session = session,
+      initialModel = resolvedModel,
+      thinkingLevel = thinking,
+      cliApiKey = opts.cliApiKey,
+      cliAppendPrompts = opts.appendPrompts,
+      askQuestion = opts.askQuestion,
+      promptTemplates = promptTemplates,
+      keepModel = opts.modelPattern.len > 0 or opts.providerOverride.len > 0,
+      keepThinking = opts.thinking.isSome or suffixThinking.isSome,
+      maxTurnsPerRun = maxTurns
+    )
+    rt.configOverrides = opts.overrides
+    rt.toolOverrides = opts.toolOverrides
+    rt.noTools = opts.noTools
+    rt.noMcp = opts.noMcp
+    rt.subagentsEnabled = opts.subagentsEnabled and not opts.noTools
+    rt.subagentProfiles = discoveredProfiles.profiles
+    rt.subagentProfileDiagnostics = discoveredProfiles.diagnostics
 
-  result = RuntimeBundle(
-    rt: rt,
-    cfg: effectiveCfg,
-    providerRegistry: providerRegistry,
-    toolRegistry: toolRegistry,
-    mcpManager: mcpManager,
-    security: security,
-    skills: skillList,
-    promptTemplates: promptTemplates,
-    subagentProfiles: discoveredProfiles.profiles,
-    sandboxConfigured: sandboxConfigured
-  )
-  result.diagnostics = effectiveCfg.diagnostics & discoveredProfiles.diagnostics &
-    resourceDiagnostics & mcpManager.diagnostics
+    result = RuntimeBundle(
+      rt: rt,
+      cfg: effectiveCfg,
+      providerRegistry: providerRegistry,
+      toolRegistry: toolRegistry,
+      mcpManager: mcpManager,
+      security: security,
+      skills: skillList,
+      promptTemplates: promptTemplates,
+      subagentProfiles: discoveredProfiles.profiles,
+      sandboxConfigured: sandboxConfigured
+    )
+    result.diagnostics = effectiveCfg.diagnostics & discoveredProfiles.diagnostics &
+      resourceDiagnostics & mcpManager.diagnostics
+  except CatchableError:
+    if not rt.isNil:
+      rt.close()
+    if not mcpManager.isNil:
+      mcpManager.closeAll()
+    if sandboxConfigured:
+      security.closeSandbox()
+    raise
 
 proc close*(bundle: RuntimeBundle) =
   if bundle.isNil or bundle.closed:
@@ -129,5 +146,10 @@ proc close*(bundle: RuntimeBundle) =
     bundle.mcpManager.closeAll()
   if not bundle.rt.isNil and not bundle.rt.session.isNil:
     bundle.rt.session.close()
+  if not bundle.security.isNil:
+    bundle.security.prompt = nil
   if bundle.sandboxConfigured and not bundle.security.isNil:
     bundle.security.closeSandbox()
+  if not bundle.rt.isNil:
+    bundle.rt.askQuestion = nil
+    bundle.rt.close()

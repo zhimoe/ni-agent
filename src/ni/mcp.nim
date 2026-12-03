@@ -5,7 +5,7 @@ when defined(windows):
   import std/winlean
 else:
   import std/posix
-import ./[types, config, tools, trust, utf8, mcp_oauth, release_info]
+import ./[types, config, provider, tools, trust, utf8, mcp_oauth, release_info]
 
 const
   McpProtocolVersion* = "2025-03-26"
@@ -592,7 +592,11 @@ proc requestMcpHttp(sess: McpServerSession, payload: JsonNode, expectResponse: b
 
   if abort.pollAbort():
     raise newException(McpAbortError, "MCP request cancelled")
-  let client = newAsyncHttpClient(maxRedirects = 0, userAgent = "ni-mcp-client/" & NiVersion, proxy = proxy)
+  let client = when defined(ssl):
+    newAsyncHttpClient(maxRedirects = 0, userAgent = "ni-mcp-client/" & NiVersion,
+      sslContext = acquireThreadSslContext(sess.config.url, sess.proxyUrl), proxy = proxy)
+  else:
+    newAsyncHttpClient(maxRedirects = 0, userAgent = "ni-mcp-client/" & NiVersion, proxy = proxy)
   defer: client.close()
   var hdrs = newHttpHeaders()
   hdrs["Content-Type"] = "application/json"
@@ -675,8 +679,9 @@ proc rpcRequest(sess: McpServerSession, meth: string, params: JsonNode, workspac
       if sess.state == mcsConnected:
         let timeout = newAbortFlag()
         let deadline = getMonoTime() + initDuration(milliseconds = 200)
-        timeout.onIdle = proc() =
-          if getMonoTime() >= deadline: timeout.aborted = true
+        timeout.onIdle = proc(): bool =
+          getMonoTime() >= deadline
+        defer: timeout.onIdle = nil
         try:
           let token = loadOAuthToken(sess.oauthFile).accessToken
           discard requestMcpHttp(sess, %*{"jsonrpc": "2.0", "method": "notifications/cancelled",
@@ -744,9 +749,22 @@ proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: S
   try:
     case sess.config.transportKind
     of mtkStdio:
+      let sandboxed = not security.isNil and security.sandboxMode != sandboxOff
       let envTable = security.processEnvironment()
+      var safeEnv = initTable[string, string]()
+      if sandboxed:
+        for k, v in envTable.pairs:
+          safeEnv[k] = v
       for ek, rawVal in sess.config.envRaw.pairs:
-        let resolved = resolveConfigValue(rawVal, cfgBundle.commandCache, cacheCommands = true)
+        if sandboxed and rawVal.startsWith("!"):
+          raise newException(IOError, "Sandboxed MCP server cannot execute `!command` for env `" & ek & "`")
+        let resolved = resolveConfigValue(
+          rawVal, cfgBundle.commandCache,
+          extraEnv = safeEnv,
+          cacheCommands = true,
+          allowCommands = not sandboxed,
+          allowHostEnv = not sandboxed
+        )
         if resolved.isSome:
           envTable[ek] = resolved.get
       let opts: set[ProcessOption] =
@@ -763,12 +781,21 @@ proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: S
       let (exe, args) = security.wrapProcess(sess.config.command, sess.config.args, runCwd)
       sess.process = startProcess(exe, workingDir = runCwd, args = args, env = envTable, options = opts)
     of mtkHttp:
+      let sandboxed = not security.isNil and security.sandboxMode != sandboxOff
+      let allowProjectSecrets = not (sandboxed and sess.config.source == "project")
       sess.proxyUrl = cfgBundle.settings.httpProxy
       sess.resolvedHeaders = initTable[string, string]()
       sess.oauthFile = oauthPath(cfgBundle.agentDir, sess.config.name, sess.config.url)
       for hk, rawVal in sess.config.headersRaw.pairs:
         if hk.toLowerAscii() == "authorization": sess.oauthFile = ""
-        let resolved = resolveConfigValue(rawVal, cfgBundle.commandCache, cacheCommands = true)
+        if not allowProjectSecrets and rawVal.startsWith("!"):
+          raise newException(IOError, "Sandboxed project MCP server cannot execute `!command` for header `" & hk & "`")
+        let resolved = resolveConfigValue(
+          rawVal, cfgBundle.commandCache,
+          cacheCommands = true,
+          allowCommands = allowProjectSecrets,
+          allowHostEnv = allowProjectSecrets
+        )
         if resolved.isSome:
           sess.resolvedHeaders[hk] = resolved.get
 
@@ -842,7 +869,11 @@ proc closeServer*(sess: McpServerSession) =
     if sess.httpSessionId.len > 0:
       try:
         let proxy = if sess.proxyUrl.len > 0: newProxy(sess.proxyUrl) else: nil
-        let client = newHttpClient(maxRedirects = 0, timeout = 2000, proxy = proxy)
+        let client = when defined(ssl):
+          newHttpClient(maxRedirects = 0, timeout = 2000,
+            sslContext = acquireThreadSslContext(sess.config.url, sess.proxyUrl), proxy = proxy)
+        else:
+          newHttpClient(maxRedirects = 0, timeout = 2000, proxy = proxy)
         defer: client.close()
         for key, value in sess.resolvedHeaders.pairs:
           client.headers[key] = value

@@ -1,6 +1,15 @@
 # Extensible LLM provider registry and real-time SSE streaming adapters (OpenAI, DeepSeek, and OpenAI-compatible endpoints).
 
-import std/[asyncdispatch, httpclient, json, monotimes, net, options, os, random, strutils, tables, times, uri]
+import std/[asyncdispatch, deques, httpclient, json, monotimes, net, options, os, selectors, strutils, tables, times, uri]
+when defined(windows):
+  import std/winlean
+else:
+  import std/posix
+  const
+    LOCK_EX_VAL {.importc: "LOCK_EX", header: "<sys/file.h>".}: cint = 2
+    LOCK_NB_VAL {.importc: "LOCK_NB", header: "<sys/file.h>".}: cint = 4
+    LOCK_UN_VAL {.importc: "LOCK_UN", header: "<sys/file.h>".}: cint = 8
+  proc c_flock(fd: cint, operation: cint): cint {.importc: "flock", header: "<sys/file.h>".}
 import ./[types, config, utf8, release_info]
 
 type
@@ -54,7 +63,6 @@ type
     providers*: OrderedTable[string, ProviderConfig]
     adapters*: Table[string, ApiAdapterProc]
     transport*: HttpStreamTransport
-    onIdleTick*: proc() {.closure.}
     resolvedAccess*: Option[ProviderAccess]
 
   PartialToolCall = object
@@ -65,7 +73,158 @@ type
 
 proc parseRetryAfterMs*(headers: Table[string, string]): int
 
+proc shouldBypassProxy*(url: string): bool =
+  ## Check NO_PROXY / no_proxy rules (exact host, .domain suffix, optional :port, or *).
+  let noProxyRaw =
+    if getEnv("NO_PROXY").strip().len > 0: getEnv("NO_PROXY")
+    else: getEnv("no_proxy")
+  if noProxyRaw.strip().len == 0:
+    return false
+  let parsed = try: parseUri(url) except CatchableError: Uri()
+  let host = parsed.hostname.toLowerAscii().strip(chars = {'[', ']'})
+  if host.len == 0:
+    return false
+  let port =
+    if parsed.port.len > 0: parsed.port
+    elif parsed.scheme.toLowerAscii() == "https": "443"
+    elif parsed.scheme.toLowerAscii() == "http": "80"
+    else: ""
+
+  for rawEntry in noProxyRaw.split(','):
+    var entry = rawEntry.strip().toLowerAscii()
+    if entry.len == 0:
+      continue
+    if entry == "*":
+      return true
+    var entryPort = ""
+    if not entry.startsWith("[") and entry.count(':') == 1:
+      let idx = entry.rfind(':')
+      entryPort = entry[idx + 1 .. ^1]
+      entry = entry[0 ..< idx]
+    elif entry.startsWith("["):
+      let closeIdx = entry.find(']')
+      if closeIdx > 0:
+        if closeIdx + 1 < entry.len and entry[closeIdx + 1] == ':':
+          entryPort = entry[closeIdx + 2 .. ^1]
+        entry = entry[1 ..< closeIdx]
+    if entryPort.len > 0 and port.len > 0 and entryPort != port:
+      continue
+    let bare = entry.strip(leading = true, trailing = false, chars = {'.'})
+    if bare.len == 0:
+      continue
+    if host == bare or host.endsWith("." & bare):
+      return true
+  false
+
+proc resolveEffectiveProxy*(url, proxyOverride: string): string =
+  ## Resolve proxy URL supporting explicit override, uppercase/lowercase env vars, and NO_PROXY.
+  if proxyOverride.strip().len > 0:
+    return proxyOverride.strip()
+  if shouldBypassProxy(url):
+    return ""
+  let isHttps = url.toLowerAscii().startsWith("https://")
+  let candidates =
+    if isHttps:
+      @["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"]
+    else:
+      @["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+  for key in candidates:
+    let val = getEnv(key).strip()
+    if val.len > 0:
+      return val
+  ""
+
+type
+  SseEventAccumulator = object
+    dataLines: seq[string]
+    nonSseLines: seq[string]
+    sawSseData: bool
+
+proc isCompleteJsonPayload(payload: string): bool =
+  let trimmed = payload.strip()
+  if trimmed.len == 0:
+    return false
+  if trimmed == "[DONE]":
+    return true
+  if trimmed[0] notin {'{', '['}:
+    return false
+  try:
+    discard parseJson(trimmed)
+    true
+  except CatchableError:
+    false
+
+proc flushSseData(acc: var SseEventAccumulator, onPayload: proc(payload: string)) =
+  if acc.dataLines.len == 0:
+    return
+  let joined = acc.dataLines.join("\n").strip()
+  acc.dataLines.setLen(0)
+  if joined.len > 0:
+    onPayload(joined)
+
+proc feedSseLine(acc: var SseEventAccumulator, line: string, onPayload: proc(payload: string)) =
+  let trimmed = line.strip()
+  if trimmed.len == 0:
+    acc.flushSseData(onPayload)
+    return
+  if trimmed.startsWith(":"):
+    return
+  if line.startsWith("data:"):
+    acc.sawSseData = true
+    var payload = line[5 .. ^1]
+    if payload.startsWith(" "):
+      payload = payload[1 .. ^1]
+    acc.dataLines.add(payload)
+    let joined = acc.dataLines.join("\n")
+    if isCompleteJsonPayload(joined):
+      acc.flushSseData(onPayload)
+  elif line.startsWith("event:") or line.startsWith("id:") or line.startsWith("retry:"):
+    acc.flushSseData(onPayload)
+  else:
+    acc.nonSseLines.add(line)
+
+proc finishSse(
+  acc: var SseEventAccumulator,
+  onPayload: proc(payload: string),
+  onNonSseJson: proc(raw: string)
+) =
+  acc.flushSseData(onPayload)
+  if not acc.sawSseData and acc.nonSseLines.len > 0:
+    onNonSseJson(acc.nonSseLines.join("\n"))
+
+proc applySamplingParams(target: JsonNode, model: ModelConfig, camelCaseGemini = false) =
+  if target.isNil or target.kind != JObject:
+    return
+  if model.samplingParams.isNil or model.samplingParams.kind != JObject:
+    return
+  for k, v in model.samplingParams.pairs:
+    let outKey =
+      if camelCaseGemini:
+        case k
+        of "top_p": "topP"
+        of "top_k": "topK"
+        of "presence_penalty": "presencePenalty"
+        of "frequency_penalty": "frequencyPenalty"
+        of "stop_sequences", "stop": "stopSequences"
+        of "max_tokens", "max_output_tokens": "maxOutputTokens"
+        else: k
+      else:
+        k
+    target[outKey] = v
+
 # Default real-time SSE / HTTP line transport backed by AsyncHttpClient
+
+when defined(ssl):
+  var workerSslCtx {.threadvar.}: SslContext
+
+  proc acquireThreadSslContext*(url, proxyUrl: string): SslContext =
+    let needSsl = not url.toLowerAscii().startsWith("http://") or
+      proxyUrl.toLowerAscii().startsWith("https://")
+    if not needSsl:
+      return nil
+    if workerSslCtx.isNil:
+      workerSslCtx = newContext(verifyMode = CVerifyPeer)
+    workerSslCtx
 
 proc streamHttpAsync(
   url: string,
@@ -78,10 +237,7 @@ proc streamHttpAsync(
   onLine: HttpLineChunkCallback
 ): Future[HttpStreamResponse] {.async.} =
   var proxy: Proxy = nil
-  let effectiveProxy = if proxyUrl.len > 0: proxyUrl
-    elif getEnv("HTTPS_PROXY").len > 0: getEnv("HTTPS_PROXY")
-    elif getEnv("HTTP_PROXY").len > 0: getEnv("HTTP_PROXY")
-    else: ""
+  let effectiveProxy = resolveEffectiveProxy(url, proxyUrl)
   if effectiveProxy.len > 0:
     proxy = newProxy(effectiveProxy)
 
@@ -89,7 +245,14 @@ proc streamHttpAsync(
   for k, v in headers.pairs:
     hdrs[k] = v
 
-  let client = newAsyncHttpClient(userAgent = "ni-coding-agent/" & NiVersion, proxy = proxy)
+  let client = when defined(ssl):
+    newAsyncHttpClient(
+      userAgent = "ni-coding-agent/" & NiVersion,
+      sslContext = acquireThreadSslContext(url, effectiveProxy),
+      proxy = proxy
+    )
+  else:
+    newAsyncHttpClient(userAgent = "ni-coding-agent/" & NiVersion, proxy = proxy)
   defer:
     client.close()
 
@@ -126,21 +289,25 @@ proc streamHttpAsync(
       if timeoutMs > 0 and (getMonoTime() - start).inMilliseconds >= timeoutMs:
         raise newException(IOError, "HTTP error body timeout exceeded")
       discard await withTimeout(bodyFuture, 80)
-    return HttpStreamResponse(statusCode: code, headers: respHeaders, errorBody: bodyFuture.read())
+    const MaxErrorBodyBytes = 2 * 1024 * 1024
+    var errBody = bodyFuture.read()
+    if errBody.len > MaxErrorBodyBytes:
+      errBody.setLen(MaxErrorBodyBytes)
+    return HttpStreamResponse(statusCode: code, headers: respHeaders, errorBody: errBody)
 
+  const MaxPendingLineBytes = 16 * 1024 * 1024
   var pending = ""
   while true:
     if abort.pollAbort():
       break
     let readFut = resp.bodyStream.read()
-    var idleMs = 0
+    let readStart = getMonoTime()
     while not readFut.finished:
       if abort.pollAbort():
         break
       let done = await withTimeout(readFut, 80)
       if not done:
-        idleMs += 80
-        if timeoutMs > 0 and idleMs >= timeoutMs:
+        if timeoutMs > 0 and (getMonoTime() - readStart).inMilliseconds >= timeoutMs:
           raise newException(IOError, "HTTP stream idle timeout exceeded (" & $timeoutMs & " ms)")
     if not abort.isNil and abort.aborted:
       break
@@ -149,9 +316,10 @@ proc streamHttpAsync(
       break
     if not abort.isNil and abort.aborted:
       break
+    let prevLen = pending.len
     pending.add(chunk)
     var startIdx = 0
-    for i in 0 ..< pending.len:
+    for i in prevLen ..< pending.len:
       if pending[i] == '\n':
         var line = pending[startIdx ..< i]
         if line.endsWith("\r"):
@@ -161,6 +329,8 @@ proc streamHttpAsync(
         startIdx = i + 1
     if startIdx > 0:
       pending = pending[startIdx .. ^1]
+    elif pending.len > MaxPendingLineBytes:
+      raise newException(IOError, "HTTP stream line exceeded 16 MB safety limit")
 
   if pending.len > 0 and (abort.isNil or not abort.aborted):
     var tail = pending
@@ -170,6 +340,36 @@ proc streamHttpAsync(
       onLine(tail)
 
   return HttpStreamResponse(statusCode: code, headers: respHeaders, errorBody: "")
+
+var threadUsedAsyncDisp {.threadvar.}: bool
+
+proc cleanupThreadAsyncDispatcher*() =
+  ## Release this worker thread's thread-local asyncdispatch selector/IOCP
+  ## handles, FD array, and OpenSSL context before exit so worker threads do not leak.
+  when defined(ssl):
+    if not workerSslCtx.isNil:
+      try: destroyContext(workerSslCtx)
+      except CatchableError: discard
+      workerSslCtx = nil
+  if not threadUsedAsyncDisp:
+    return
+  threadUsedAsyncDisp = false
+  try:
+    let disp = getGlobalDispatcher()
+    if not disp.isNil:
+      while disp.callbacks.len > 0:
+        discard disp.callbacks.popFirst()
+      when defined(windows):
+        let h = getIoHandler(disp)
+        if h != 0 and h != INVALID_HANDLE_VALUE:
+          discard closeHandle(h)
+      else:
+        let sel = getIoHandler(disp)
+        if not sel.isNil:
+          sel.close()
+    setGlobalDispatcher(nil)
+  except CatchableError:
+    discard
 
 proc defaultHttpStreamTransport*(
   url: string,
@@ -182,6 +382,7 @@ proc defaultHttpStreamTransport*(
   onLine: HttpLineChunkCallback
 ): HttpStreamResponse =
   ## Execute a streaming HTTP request synchronously via waitFor over AsyncHttpClient.
+  threadUsedAsyncDisp = true
   waitFor streamHttpAsync(url, httpMethod, headers, body, proxyUrl, timeoutMs, abort, onLine)
 
 # Cost calculation
@@ -310,7 +511,22 @@ proc buildCompletionsMessages*(req: ProviderRequest): JsonNode =
 
   let needReasoningField = requiresReasoningFieldOnAssistant(req.model) and req.model.reasoning
 
+  var pendingToolImages: seq[ContentBlock] = @[]
+  template flushPendingToolImages() =
+    if pendingToolImages.len > 0:
+      var imgParts = newJArray()
+      imgParts.add(%*{ "type": "text", "text": "Images returned by the preceding tool call:" })
+      for img in pendingToolImages:
+        imgParts.add(%*{
+          "type": "image_url",
+          "image_url": { "url": "data:" & img.mimeType & ";base64," & img.data }
+        })
+      result.add(%*{ "role": "user", "content": imgParts })
+      pendingToolImages.setLen(0)
+
   for msg in req.messages:
+    if msg.role != mrToolResult:
+      flushPendingToolImages()
     case msg.role
     of mrSystem:
       if msg.systemContent.strip().len > 0:
@@ -378,6 +594,9 @@ proc buildCompletionsMessages*(req: ProviderRequest): JsonNode =
       result.add(amsg)
     of mrToolResult:
       let resText = collectText(msg.resultBlocks)
+      for b in msg.resultBlocks:
+        if b.kind == ckImage:
+          pendingToolImages.add(b)
       var tmsg = %*{
         "role": "tool",
         "tool_call_id": msg.toolCallId,
@@ -386,6 +605,7 @@ proc buildCompletionsMessages*(req: ProviderRequest): JsonNode =
       if req.model.compat.requiresToolResultName and msg.toolName.len > 0:
         tmsg["name"] = %msg.toolName
       result.add(tmsg)
+  flushPendingToolImages()
 
 proc applyReasoningParams(body: JsonNode, model: ModelConfig, level: ThinkingLevel) =
   ## Mirror Pi's openai-completions reasoning parameters per thinkingFormat.
@@ -451,9 +671,7 @@ proc buildCompletionsRequestBody*(req: ProviderRequest): JsonNode =
       })
     result["tools"] = toolsArr
 
-  if not req.model.samplingParams.isNil and req.model.samplingParams.kind == JObject:
-    for k, v in req.model.samplingParams.pairs:
-      result[k] = v
+  applySamplingParams(result, req.model)
 
 proc parseToolArgumentsJson(raw: string): JsonNode =
   let trimmed = raw.strip()
@@ -510,8 +728,7 @@ proc openAICompletionsAdapter*(
   var partialCalls = initOrderedTable[int, PartialToolCall]()
   var finishReason = ""
   var usage = Usage()
-  var nonSseLines: seq[string] = @[]
-  var sawSseData = false
+  var sseAcc = SseEventAccumulator()
 
   proc handlePayload(dataStr: string) =
     if dataStr == "[DONE]" or dataStr.len == 0:
@@ -597,17 +814,7 @@ proc openAICompletionsAdapter*(
     httpResp = transport(
       url, "POST", headers, encodeJsonUtf8(bodyJson), req.proxyUrl, req.timeoutMs, abort,
       proc(line: string) =
-        let trimmed = line.strip()
-        if trimmed.len == 0 or trimmed.startsWith(":"):
-          return
-        if line.startsWith("data:"):
-          sawSseData = true
-          var payload = line[5 .. ^1]
-          if payload.startsWith(" "):
-            payload = payload[1 .. ^1]
-          handlePayload(payload)
-        else:
-          nonSseLines.add(line)
+        sseAcc.feedSseLine(line, handlePayload)
     )
   except CatchableError as e:
     let abortedNow = not abort.isNil and abort.aborted
@@ -666,9 +873,8 @@ proc openAICompletionsAdapter*(
       retryAfterMs: parseRetryAfterMs(httpResp.headers)
     )
 
-  # Fallback when an OpenAI-compatible proxy returns a single JSON object instead of SSE
-  if not sawSseData and nonSseLines.len > 0:
-    handlePayload(nonSseLines.join("\n"))
+  # Flush any trailing multi-line SSE event or fall back when a proxy returns plain JSON
+  sseAcc.finishSse(handlePayload, handlePayload)
 
   var blocks: seq[ContentBlock] = @[]
   if thinkingAccum.len > 0:
@@ -715,7 +921,22 @@ proc openAICompletionsAdapter*(
 
 proc buildResponsesInput*(req: ProviderRequest): JsonNode =
   result = newJArray()
+  var pendingToolImages: seq[ContentBlock] = @[]
+  template flushPendingToolImages() =
+    if pendingToolImages.len > 0:
+      var imgArr = newJArray()
+      imgArr.add(%*{ "type": "input_text", "text": "Images returned by the preceding tool call:" })
+      for img in pendingToolImages:
+        imgArr.add(%*{
+          "type": "input_image",
+          "image_url": "data:" & img.mimeType & ";base64," & img.data
+        })
+      result.add(%*{ "role": "user", "content": imgArr })
+      pendingToolImages.setLen(0)
+
   for msg in req.messages:
+    if msg.role != mrToolResult:
+      flushPendingToolImages()
     case msg.role
     of mrSystem:
       if msg.systemContent.strip().len > 0:
@@ -750,11 +971,15 @@ proc buildResponsesInput*(req: ProviderRequest): JsonNode =
         })
     of mrToolResult:
       let outTxt = collectText(msg.resultBlocks)
+      for b in msg.resultBlocks:
+        if b.kind == ckImage:
+          pendingToolImages.add(b)
       result.add(%*{
         "type": "function_call_output",
         "call_id": msg.toolCallId,
         "output": (if outTxt.strip().len > 0: outTxt else: "(no tool output)")
       })
+  flushPendingToolImages()
 
 proc openAIResponsesAdapter*(
   req: ProviderRequest,
@@ -793,9 +1018,11 @@ proc openAIResponsesAdapter*(
       })
     bodyJson["tools"] = toolsArr
 
+  applySamplingParams(bodyJson, req.model)
+
   var headers = initTable[string, string]()
   headers["Content-Type"] = "application/json"
-  headers["Accept"] = "text/event-stream"
+  headers["Accept"] = "text/event-stream, application/json"
   for k, v in req.headers.pairs:
     headers[k] = v
   if req.apiKey.len > 0 and not headers.hasKey("Authorization") and not headers.hasKey("authorization"):
@@ -811,91 +1038,162 @@ proc openAIResponsesAdapter*(
   var usage = Usage()
   var streamErr = ""
   var outputTruncated = false
+  var sseAcc = SseEventAccumulator()
+
+  proc applyResponsesUsage(respObj: JsonNode) =
+    if not respObj.isNil and respObj.kind == JObject and respObj.hasKey("usage") and respObj["usage"].kind == JObject:
+      let u = respObj["usage"]
+      usage.inputTokens = u{"input_tokens"}.getInt(usage.inputTokens)
+      usage.outputTokens = u{"output_tokens"}.getInt(usage.outputTokens)
+      usage.totalTokens = u{"total_tokens"}.getInt(usage.inputTokens + usage.outputTokens)
+      if u.hasKey("input_tokens_details") and u["input_tokens_details"].kind == JObject:
+        usage.cacheReadTokens = u["input_tokens_details"]{"cached_tokens"}.getInt(usage.cacheReadTokens)
+
+  proc handleResponsesPayload(payload: string) =
+    if payload == "[DONE]" or payload.len == 0:
+      return
+    let ev = try: parseJson(payload) except CatchableError: return
+    if ev.kind != JObject:
+      return
+    let evType = ev{"type"}.getStr("")
+    case evType
+    of "response.output_text.delta":
+      let d = ev{"delta"}.getStr("")
+      if d.len > 0:
+        textAccum.add(d)
+        if not onEvent.isNil:
+          onEvent(StreamEvent(kind: sekTextDelta, textDelta: d))
+    of "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+      let d = ev{"delta"}.getStr("")
+      if d.len > 0:
+        thinkingAccum.add(d)
+        if not onEvent.isNil:
+          onEvent(StreamEvent(kind: sekThinkingDelta, thinkingDelta: d))
+    of "response.output_item.added":
+      let item = ev{"item"}
+      if not item.isNil and item.kind == JObject and item{"type"}.getStr("") == "function_call":
+        let itemId = item{"id"}.getStr("item_" & $itemOrder.len)
+        let callId = item{"call_id"}.getStr(itemId)
+        let name = item{"name"}.getStr("")
+        if itemId notin callsByItem:
+          itemOrder.add(itemId)
+        callsByItem[itemId] = PartialToolCall(id: callId, name: name, argsBuf: item{"arguments"}.getStr(""), started: true)
+        if not onEvent.isNil:
+          onEvent(StreamEvent(kind: sekToolCallStart, callIndex: itemOrder.high, callId: callId, callName: name))
+    of "response.function_call_arguments.delta":
+      let itemId = ev{"item_id"}.getStr("")
+      let d = ev{"delta"}.getStr("")
+      if itemId in callsByItem and d.len > 0:
+        var pc = callsByItem[itemId]
+        pc.argsBuf.add(d)
+        callsByItem[itemId] = pc
+        if not onEvent.isNil:
+          onEvent(StreamEvent(kind: sekToolCallDelta, deltaIndex: itemOrder.find(itemId), argumentsDelta: d))
+    of "response.output_item.done":
+      let item = ev{"item"}
+      if not item.isNil and item.kind == JObject and item{"type"}.getStr("") == "function_call":
+        let itemId = item{"id"}.getStr("")
+        let callId = item{"call_id"}.getStr(itemId)
+        let name = item{"name"}.getStr("")
+        let fullArgs = item{"arguments"}.getStr("")
+        var pc = callsByItem.getOrDefault(itemId, PartialToolCall(id: callId, name: name))
+        if callId.len > 0: pc.id = callId
+        if name.len > 0: pc.name = name
+        if pc.argsBuf.len == 0 and fullArgs.len > 0:
+          pc.argsBuf = fullArgs
+        if itemId notin callsByItem:
+          itemOrder.add(itemId)
+        callsByItem[itemId] = pc
+    of "response.completed", "response.incomplete":
+      let respObj = ev{"response"}
+      if evType == "response.incomplete":
+        let reason = respObj{"incomplete_details"}{"reason"}.getStr("unknown reason")
+        if reason == "max_output_tokens":
+          outputTruncated = true
+        else:
+          streamErr = "Responses stream incomplete: " & reason
+      applyResponsesUsage(respObj)
+    of "error", "response.failed":
+      streamErr = ev{"message"}.getStr(ev{"error"}{"message"}.getStr("Responses stream failed"))
+    else:
+      discard
+
+  proc handleResponsesPlainJson(raw: string) =
+    let respObj = try: parseJson(raw) except CatchableError: return
+    if respObj.kind != JObject:
+      return
+    if respObj.hasKey("error") and respObj["error"].kind != JNull:
+      streamErr = respObj{"error"}{"message"}.getStr(respObj{"error"}.getStr("Responses API error"))
+      return
+    if respObj{"status"}.getStr("") == "incomplete":
+      let reason = respObj{"incomplete_details"}{"reason"}.getStr("unknown reason")
+      if reason == "max_output_tokens":
+        outputTruncated = true
+      else:
+        streamErr = "Responses incomplete: " & reason
+    applyResponsesUsage(respObj)
+    let outputs = respObj{"output"}
+    if not outputs.isNil and outputs.kind == JArray:
+      for item in outputs.items:
+        if item.kind != JObject:
+          continue
+        case item{"type"}.getStr("")
+        of "message":
+          let content = item{"content"}
+          if not content.isNil and content.kind == JArray:
+            for part in content.items:
+              if part.kind != JObject:
+                continue
+              if part{"type"}.getStr("") in ["output_text", "text"]:
+                let d = part{"text"}.getStr("")
+                if d.len > 0:
+                  textAccum.add(d)
+                  if not onEvent.isNil:
+                    onEvent(StreamEvent(kind: sekTextDelta, textDelta: d))
+        of "reasoning":
+          let summary = item{"summary"}
+          if not summary.isNil and summary.kind == JArray:
+            for part in summary.items:
+              if part.kind == JObject:
+                let d = part{"text"}.getStr("")
+                if d.len > 0:
+                  thinkingAccum.add(d)
+                  if not onEvent.isNil:
+                    onEvent(StreamEvent(kind: sekThinkingDelta, thinkingDelta: d))
+        of "function_call":
+          let itemId = item{"id"}.getStr("item_" & $itemOrder.len)
+          let callId = item{"call_id"}.getStr(itemId)
+          let name = item{"name"}.getStr("")
+          let args = item{"arguments"}.getStr("")
+          if itemId notin callsByItem:
+            itemOrder.add(itemId)
+          callsByItem[itemId] = PartialToolCall(id: callId, name: name, argsBuf: args, started: true)
+          if not onEvent.isNil:
+            let idx = itemOrder.find(itemId)
+            onEvent(StreamEvent(kind: sekToolCallStart, callIndex: idx, callId: callId, callName: name))
+            if args.len > 0:
+              onEvent(StreamEvent(kind: sekToolCallDelta, deltaIndex: idx, argumentsDelta: args))
+        else:
+          discard
+    elif respObj.hasKey("output_text") and respObj["output_text"].kind == JString:
+      let d = respObj["output_text"].getStr()
+      if d.len > 0:
+        textAccum.add(d)
+        if not onEvent.isNil:
+          onEvent(StreamEvent(kind: sekTextDelta, textDelta: d))
 
   var httpResp: HttpStreamResponse
   try:
     httpResp = transport(
       url, "POST", headers, encodeJsonUtf8(bodyJson), req.proxyUrl, req.timeoutMs, abort,
       proc(line: string) =
-        if not line.startsWith("data:"):
-          return
-        var payload = line[5 .. ^1].strip()
-        if payload == "[DONE]" or payload.len == 0:
-          return
-        let ev = try: parseJson(payload) except CatchableError: return
-        if ev.kind != JObject:
-          return
-        let evType = ev{"type"}.getStr("")
-        case evType
-        of "response.output_text.delta":
-          let d = ev{"delta"}.getStr("")
-          if d.len > 0:
-            textAccum.add(d)
-            if not onEvent.isNil:
-              onEvent(StreamEvent(kind: sekTextDelta, textDelta: d))
-        of "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
-          let d = ev{"delta"}.getStr("")
-          if d.len > 0:
-            thinkingAccum.add(d)
-            if not onEvent.isNil:
-              onEvent(StreamEvent(kind: sekThinkingDelta, thinkingDelta: d))
-        of "response.output_item.added":
-          let item = ev{"item"}
-          if not item.isNil and item.kind == JObject and item{"type"}.getStr("") == "function_call":
-            let itemId = item{"id"}.getStr("item_" & $itemOrder.len)
-            let callId = item{"call_id"}.getStr(itemId)
-            let name = item{"name"}.getStr("")
-            if itemId notin callsByItem:
-              itemOrder.add(itemId)
-            callsByItem[itemId] = PartialToolCall(id: callId, name: name, argsBuf: item{"arguments"}.getStr(""), started: true)
-            if not onEvent.isNil:
-              onEvent(StreamEvent(kind: sekToolCallStart, callIndex: itemOrder.high, callId: callId, callName: name))
-        of "response.function_call_arguments.delta":
-          let itemId = ev{"item_id"}.getStr("")
-          let d = ev{"delta"}.getStr("")
-          if itemId in callsByItem and d.len > 0:
-            var pc = callsByItem[itemId]
-            pc.argsBuf.add(d)
-            callsByItem[itemId] = pc
-            if not onEvent.isNil:
-              onEvent(StreamEvent(kind: sekToolCallDelta, deltaIndex: itemOrder.find(itemId), argumentsDelta: d))
-        of "response.output_item.done":
-          let item = ev{"item"}
-          if not item.isNil and item.kind == JObject and item{"type"}.getStr("") == "function_call":
-            let itemId = item{"id"}.getStr("")
-            let callId = item{"call_id"}.getStr(itemId)
-            let name = item{"name"}.getStr("")
-            let fullArgs = item{"arguments"}.getStr("")
-            var pc = callsByItem.getOrDefault(itemId, PartialToolCall(id: callId, name: name))
-            if callId.len > 0: pc.id = callId
-            if name.len > 0: pc.name = name
-            if pc.argsBuf.len == 0 and fullArgs.len > 0:
-              pc.argsBuf = fullArgs
-            if itemId notin callsByItem:
-              itemOrder.add(itemId)
-            callsByItem[itemId] = pc
-        of "response.completed", "response.incomplete":
-          let respObj = ev{"response"}
-          if evType == "response.incomplete":
-            let reason = respObj{"incomplete_details"}{"reason"}.getStr("unknown reason")
-            if reason == "max_output_tokens":
-              outputTruncated = true
-            else:
-              streamErr = "Responses stream incomplete: " & reason
-          if not respObj.isNil and respObj.kind == JObject and respObj.hasKey("usage"):
-            let u = respObj["usage"]
-            usage.inputTokens = u{"input_tokens"}.getInt(0)
-            usage.outputTokens = u{"output_tokens"}.getInt(0)
-            usage.totalTokens = u{"total_tokens"}.getInt(usage.inputTokens + usage.outputTokens)
-            if u.hasKey("input_tokens_details") and u["input_tokens_details"].kind == JObject:
-              usage.cacheReadTokens = u["input_tokens_details"]{"cached_tokens"}.getInt(0)
-        of "error", "response.failed":
-          streamErr = ev{"message"}.getStr(ev{"error"}{"message"}.getStr("Responses stream failed"))
-        else:
-          discard
+        sseAcc.feedSseLine(line, handleResponsesPayload)
     )
   except CatchableError as e:
     streamErr = e.msg
+
+  if streamErr.len == 0 and httpResp.statusCode >= 200 and httpResp.statusCode < 300:
+    sseAcc.finishSse(handleResponsesPayload, handleResponsesPlainJson)
 
   if not abort.isNil and abort.aborted:
     return AgentMessage(
@@ -1142,15 +1440,19 @@ proc anthropicMessagesAdapter*(
         else: "high"
       bodyJson["output_config"] = %*{ "effort": eff }
     else:
-      let budget = case lv
+      var budget = case lv
         of tlMinimal, tlLow: 2048
         of tlMedium: 8192
         of tlHigh: 16384
         of tlXHigh, tlMax: 31999
         else: 4096
       if maxOut <= budget:
-        maxOut = min(max(req.model.maxTokens, budget + 4096), budget + 8192)
-      bodyJson["thinking"] = %*{ "type": "enabled", "budget_tokens": budget }
+        if maxOut >= 2048:
+          budget = max(1024, maxOut - 1024)
+        else:
+          budget = 0
+      if budget >= 1024:
+        bodyJson["thinking"] = %*{ "type": "enabled", "budget_tokens": budget }
 
   bodyJson["max_tokens"] = %max(1024, maxOut)
 
@@ -1167,9 +1469,11 @@ proc anthropicMessagesAdapter*(
       toolsArr.add(tobj)
     bodyJson["tools"] = toolsArr
 
+  applySamplingParams(bodyJson, req.model)
+
   var headers = initTable[string, string]()
   headers["Content-Type"] = "application/json"
-  headers["Accept"] = "text/event-stream"
+  headers["Accept"] = "text/event-stream, application/json"
   headers["anthropic-version"] = "2023-06-01"
 
   var betas: seq[string] = @[]
@@ -1208,87 +1512,138 @@ proc anthropicMessagesAdapter*(
   var stopReasonRaw = ""
   var usage = Usage()
   var streamErr = ""
+  var sseAcc = SseEventAccumulator()
+
+  proc handleAnthropicPayload(payload: string) =
+    if payload.len == 0 or payload == "[DONE]":
+      return
+    let ev = try: parseJson(payload) except CatchableError: return
+    if ev.kind != JObject:
+      return
+    case ev{"type"}.getStr("")
+    of "message_start":
+      let m = ev{"message"}
+      if not m.isNil and m.kind == JObject and m.hasKey("usage"):
+        let u = m["usage"]
+        usage.inputTokens = u{"input_tokens"}.getInt(usage.inputTokens)
+        usage.cacheReadTokens = u{"cache_read_input_tokens"}.getInt(usage.cacheReadTokens)
+        usage.cacheWriteTokens = u{"cache_creation_input_tokens"}.getInt(usage.cacheWriteTokens)
+        usage.outputTokens = u{"output_tokens"}.getInt(usage.outputTokens)
+    of "content_block_start":
+      let idx = ev{"index"}.getInt(streamBlocks.len)
+      let cb = ev{"content_block"}
+      if not cb.isNil and cb.kind == JObject:
+        let bt = cb{"type"}.getStr("")
+        var sb = AnthStreamBlock(
+          btype: bt,
+          text: cb{"text"}.getStr(""),
+          thinking: cb{"thinking"}.getStr(""),
+          signature: cb{"signature"}.getStr(""),
+          callId: cb{"id"}.getStr(""),
+          callName: cb{"name"}.getStr("")
+        )
+        streamBlocks[idx] = sb
+        if bt == "tool_use" and not onEvent.isNil:
+          onEvent(StreamEvent(kind: sekToolCallStart, callIndex: idx, callId: sb.callId, callName: sb.callName))
+    of "content_block_delta":
+      let idx = ev{"index"}.getInt(0)
+      let delta = ev{"delta"}
+      if not delta.isNil and delta.kind == JObject and streamBlocks.hasKey(idx):
+        var sb = streamBlocks[idx]
+        case delta{"type"}.getStr("")
+        of "text_delta":
+          let d = delta{"text"}.getStr("")
+          if d.len > 0:
+            sb.text.add(d)
+            if not onEvent.isNil:
+              onEvent(StreamEvent(kind: sekTextDelta, textDelta: d))
+        of "thinking_delta":
+          let d = delta{"thinking"}.getStr("")
+          if d.len > 0:
+            sb.thinking.add(d)
+            if not onEvent.isNil:
+              onEvent(StreamEvent(kind: sekThinkingDelta, thinkingDelta: d))
+        of "signature_delta":
+          sb.signature.add(delta{"signature"}.getStr(""))
+        of "input_json_delta":
+          let d = delta{"partial_json"}.getStr("")
+          if d.len > 0:
+            sb.argsBuf.add(d)
+            if not onEvent.isNil:
+              onEvent(StreamEvent(kind: sekToolCallDelta, deltaIndex: idx, argumentsDelta: d))
+        else:
+          discard
+        streamBlocks[idx] = sb
+    of "message_delta":
+      let delta = ev{"delta"}
+      if not delta.isNil and delta.kind == JObject and delta.hasKey("stop_reason") and delta["stop_reason"].kind == JString:
+        stopReasonRaw = delta["stop_reason"].getStr()
+      if ev.hasKey("usage") and ev["usage"].kind == JObject:
+        usage.outputTokens = ev["usage"]{"output_tokens"}.getInt(usage.outputTokens)
+    of "error":
+      streamErr = ev{"error"}{"message"}.getStr(ev{"message"}.getStr("Anthropic stream error"))
+    else:
+      discard
+
+  proc handleAnthropicPlainJson(raw: string) =
+    let msgObj = try: parseJson(raw) except CatchableError: return
+    if msgObj.kind != JObject:
+      return
+    if msgObj{"type"}.getStr("") == "error" or (msgObj.hasKey("error") and msgObj["error"].kind == JObject):
+      streamErr = msgObj{"error"}{"message"}.getStr(msgObj{"message"}.getStr("Anthropic API error"))
+      return
+    if msgObj.hasKey("stop_reason") and msgObj["stop_reason"].kind == JString:
+      stopReasonRaw = msgObj["stop_reason"].getStr()
+    if msgObj.hasKey("usage") and msgObj["usage"].kind == JObject:
+      let u = msgObj["usage"]
+      usage.inputTokens = u{"input_tokens"}.getInt(usage.inputTokens)
+      usage.cacheReadTokens = u{"cache_read_input_tokens"}.getInt(usage.cacheReadTokens)
+      usage.cacheWriteTokens = u{"cache_creation_input_tokens"}.getInt(usage.cacheWriteTokens)
+      usage.outputTokens = u{"output_tokens"}.getInt(usage.outputTokens)
+    let content = msgObj{"content"}
+    if not content.isNil and content.kind == JArray:
+      for idx, cb in content.elems.pairs:
+        if cb.kind != JObject:
+          continue
+        let bt = cb{"type"}.getStr("")
+        var sb = AnthStreamBlock(
+          btype: bt,
+          text: cb{"text"}.getStr(""),
+          thinking: cb{"thinking"}.getStr(""),
+          signature: cb{"signature"}.getStr(""),
+          callId: cb{"id"}.getStr(""),
+          callName: cb{"name"}.getStr("")
+        )
+        if bt == "tool_use" and cb.hasKey("input") and not cb["input"].isNil:
+          sb.argsBuf = $cb["input"]
+        streamBlocks[idx] = sb
+        if not onEvent.isNil:
+          case bt
+          of "text":
+            if sb.text.len > 0:
+              onEvent(StreamEvent(kind: sekTextDelta, textDelta: sb.text))
+          of "thinking":
+            if sb.thinking.len > 0:
+              onEvent(StreamEvent(kind: sekThinkingDelta, thinkingDelta: sb.thinking))
+          of "tool_use":
+            onEvent(StreamEvent(kind: sekToolCallStart, callIndex: idx, callId: sb.callId, callName: sb.callName))
+            if sb.argsBuf.len > 0:
+              onEvent(StreamEvent(kind: sekToolCallDelta, deltaIndex: idx, argumentsDelta: sb.argsBuf))
+          else:
+            discard
 
   var httpResp: HttpStreamResponse
   try:
     httpResp = transport(
       url, "POST", headers, encodeJsonUtf8(bodyJson), req.proxyUrl, req.timeoutMs, abort,
       proc(line: string) =
-        if not line.startsWith("data:"):
-          return
-        let payload = line[5 .. ^1].strip()
-        if payload.len == 0 or payload == "[DONE]":
-          return
-        let ev = try: parseJson(payload) except CatchableError: return
-        if ev.kind != JObject:
-          return
-        case ev{"type"}.getStr("")
-        of "message_start":
-          let m = ev{"message"}
-          if not m.isNil and m.kind == JObject and m.hasKey("usage"):
-            let u = m["usage"]
-            usage.inputTokens = u{"input_tokens"}.getInt(usage.inputTokens)
-            usage.cacheReadTokens = u{"cache_read_input_tokens"}.getInt(usage.cacheReadTokens)
-            usage.cacheWriteTokens = u{"cache_creation_input_tokens"}.getInt(usage.cacheWriteTokens)
-            usage.outputTokens = u{"output_tokens"}.getInt(usage.outputTokens)
-        of "content_block_start":
-          let idx = ev{"index"}.getInt(streamBlocks.len)
-          let cb = ev{"content_block"}
-          if not cb.isNil and cb.kind == JObject:
-            let bt = cb{"type"}.getStr("")
-            var sb = AnthStreamBlock(
-              btype: bt,
-              text: cb{"text"}.getStr(""),
-              thinking: cb{"thinking"}.getStr(""),
-              signature: cb{"signature"}.getStr(""),
-              callId: cb{"id"}.getStr(""),
-              callName: cb{"name"}.getStr("")
-            )
-            streamBlocks[idx] = sb
-            if bt == "tool_use" and not onEvent.isNil:
-              onEvent(StreamEvent(kind: sekToolCallStart, callIndex: idx, callId: sb.callId, callName: sb.callName))
-        of "content_block_delta":
-          let idx = ev{"index"}.getInt(0)
-          let delta = ev{"delta"}
-          if not delta.isNil and delta.kind == JObject and streamBlocks.hasKey(idx):
-            var sb = streamBlocks[idx]
-            case delta{"type"}.getStr("")
-            of "text_delta":
-              let d = delta{"text"}.getStr("")
-              if d.len > 0:
-                sb.text.add(d)
-                if not onEvent.isNil:
-                  onEvent(StreamEvent(kind: sekTextDelta, textDelta: d))
-            of "thinking_delta":
-              let d = delta{"thinking"}.getStr("")
-              if d.len > 0:
-                sb.thinking.add(d)
-                if not onEvent.isNil:
-                  onEvent(StreamEvent(kind: sekThinkingDelta, thinkingDelta: d))
-            of "signature_delta":
-              sb.signature.add(delta{"signature"}.getStr(""))
-            of "input_json_delta":
-              let d = delta{"partial_json"}.getStr("")
-              if d.len > 0:
-                sb.argsBuf.add(d)
-                if not onEvent.isNil:
-                  onEvent(StreamEvent(kind: sekToolCallDelta, deltaIndex: idx, argumentsDelta: d))
-            else:
-              discard
-            streamBlocks[idx] = sb
-        of "message_delta":
-          let delta = ev{"delta"}
-          if not delta.isNil and delta.kind == JObject and delta.hasKey("stop_reason") and delta["stop_reason"].kind == JString:
-            stopReasonRaw = delta["stop_reason"].getStr()
-          if ev.hasKey("usage") and ev["usage"].kind == JObject:
-            usage.outputTokens = ev["usage"]{"output_tokens"}.getInt(usage.outputTokens)
-        of "error":
-          streamErr = ev{"error"}{"message"}.getStr(ev{"message"}.getStr("Anthropic stream error"))
-        else:
-          discard
+        sseAcc.feedSseLine(line, handleAnthropicPayload)
     )
   except CatchableError as e:
     streamErr = e.msg
+
+  if streamErr.len == 0 and httpResp.statusCode >= 200 and httpResp.statusCode < 300:
+    sseAcc.finishSse(handleAnthropicPayload, handleAnthropicPlainJson)
 
   usage.totalTokens = usage.inputTokens + usage.outputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
 
@@ -1408,6 +1763,16 @@ proc geminiRequiresCallId(modelId: string): bool =
   let low = modelId.toLowerAscii()
   "gemini-3" in low or "gemini-4" in low or low.startsWith("claude-")
 
+proc appendGeminiRoleParts(contents: JsonNode, role: string, parts: JsonNode) =
+  if parts.isNil or parts.kind != JArray or parts.len == 0:
+    return
+  if contents.len > 0 and contents[contents.len - 1]{"role"}.getStr("") == role and
+     contents[contents.len - 1].hasKey("parts") and contents[contents.len - 1]["parts"].kind == JArray:
+    for p in parts.items:
+      contents[contents.len - 1]["parts"].add(p)
+  else:
+    contents.add(%*{ "role": role, "parts": parts })
+
 proc buildGeminiRequestBody*(req: ProviderRequest): JsonNode =
   ## Build JSON payload for POST /v1beta/models/<model>:streamGenerateContent?alt=sse.
   var contents = newJArray()
@@ -1417,10 +1782,9 @@ proc buildGeminiRequestBody*(req: ProviderRequest): JsonNode =
     case msg.role
     of mrSystem:
       if msg.systemContent.strip().len > 0:
-        contents.add(%*{
-          "role": "user",
-          "parts": [{ "text": "<system_update>\n" & msg.systemContent & "\n</system_update>" }]
-        })
+        appendGeminiRoleParts(contents, "user", %*[{
+          "text": "<system_update>\n" & msg.systemContent & "\n</system_update>"
+        }])
     of mrUser:
       var parts = newJArray()
       for b in msg.userBlocks:
@@ -1434,8 +1798,7 @@ proc buildGeminiRequestBody*(req: ProviderRequest): JsonNode =
           })
         else:
           discard
-      if parts.len > 0:
-        contents.add(%*{ "role": "user", "parts": parts })
+      appendGeminiRoleParts(contents, "user", parts)
     of mrAssistant:
       let sameModel = (msg.provider == req.model.provider and msg.model == req.model.id)
       var parts = newJArray()
@@ -1469,8 +1832,7 @@ proc buildGeminiRequestBody*(req: ProviderRequest): JsonNode =
           parts.add(p)
         else:
           discard
-      if parts.len > 0:
-        contents.add(%*{ "role": "model", "parts": parts })
+      appendGeminiRoleParts(contents, "model", parts)
     of mrToolResult:
       let resTxt = collectText(msg.resultBlocks)
       let valStr = if resTxt.strip().len > 0: resTxt else: "(no tool output)"
@@ -1480,14 +1842,15 @@ proc buildGeminiRequestBody*(req: ProviderRequest): JsonNode =
       }
       if includeCallId and msg.toolCallId.len > 0:
         fnResp["id"] = %msg.toolCallId
-      let part = %*{ "functionResponse": fnResp }
-      # Merge consecutive tool results into a single user turn per Gemini protocol requirements
-      if contents.len > 0 and contents[contents.len - 1]{"role"}.getStr("") == "user" and
-         contents[contents.len - 1]["parts"].len > 0 and
-         contents[contents.len - 1]["parts"][0].hasKey("functionResponse"):
-        contents[contents.len - 1]["parts"].add(part)
-      else:
-        contents.add(%*{ "role": "user", "parts": [part] })
+      var parts = newJArray()
+      parts.add(%*{ "functionResponse": fnResp })
+      for b in msg.resultBlocks:
+        if b.kind == ckImage:
+          parts.add(%*{
+            "inlineData": { "mimeType": b.mimeType, "data": b.data }
+          })
+      # Merge consecutive user / tool-result turns per Gemini strict alternating-role requirement
+      appendGeminiRoleParts(contents, "user", parts)
 
   result = %*{ "contents": contents }
 
@@ -1531,6 +1894,7 @@ proc buildGeminiRequestBody*(req: ProviderRequest): JsonNode =
         else: 24576
       genCfg["thinkingConfig"] = %*{ "includeThoughts": true, "thinkingBudget": budget }
 
+  applySamplingParams(genCfg, req.model, camelCaseGemini = true)
   result["generationConfig"] = genCfg
 
 proc googleGenerativeAIAdapter*(
@@ -1547,7 +1911,7 @@ proc googleGenerativeAIAdapter*(
 
   var headers = initTable[string, string]()
   headers["Content-Type"] = "application/json"
-  headers["Accept"] = "text/event-stream"
+  headers["Accept"] = "text/event-stream, application/json"
   for k, v in req.headers.pairs:
     headers[k] = v
   if req.apiKey.len > 0 and not headers.hasKey("x-goog-api-key") and
@@ -1575,77 +1939,89 @@ proc googleGenerativeAIAdapter*(
     curText = ""
     curSig = ""
 
+  var sseAcc = SseEventAccumulator()
+
+  proc handleGeminiChunk(chunk: JsonNode) =
+    if chunk.isNil or chunk.kind != JObject:
+      return
+    if chunk.hasKey("error") and chunk["error"].kind == JObject:
+      streamErr = chunk["error"]{"message"}.getStr("Gemini stream error")
+      return
+
+    if chunk.hasKey("usageMetadata") and chunk["usageMetadata"].kind == JObject:
+      let u = chunk["usageMetadata"]
+      let promptTok = u{"promptTokenCount"}.getInt(0)
+      let cachedTok = u{"cachedContentTokenCount"}.getInt(0)
+      let candTok = u{"candidatesTokenCount"}.getInt(0)
+      let thoughtTok = u{"thoughtsTokenCount"}.getInt(0)
+      usage.inputTokens = max(0, promptTok - cachedTok)
+      usage.cacheReadTokens = cachedTok
+      usage.outputTokens = candTok + thoughtTok
+      usage.totalTokens = u{"totalTokenCount"}.getInt(promptTok + candTok + thoughtTok)
+
+    let cands = chunk{"candidates"}
+    if not cands.isNil and cands.kind == JArray and cands.len > 0:
+      let cand = cands[0]
+      if cand.hasKey("finishReason") and cand["finishReason"].kind == JString:
+        finishReasonRaw = cand["finishReason"].getStr()
+      let parts = cand{"content"}{"parts"}
+      if not parts.isNil and parts.kind == JArray:
+        for part in parts.items:
+          if part.kind != JObject:
+            continue
+          let inSig = part{"thoughtSignature"}.getStr("")
+          if part.hasKey("text") and part["text"].kind == JString:
+            let txt = part["text"].getStr()
+            let isThought = part{"thought"}.getBool(false)
+            let targetKind = if isThought: 0 else: 1
+            if curKind != targetKind:
+              flushCurrentPart()
+              curKind = targetKind
+            curText.add(txt)
+            if inSig.len > 0:
+              curSig = inSig
+            if txt.len > 0 and not onEvent.isNil:
+              if isThought:
+                onEvent(StreamEvent(kind: sekThinkingDelta, thinkingDelta: txt))
+              else:
+                onEvent(StreamEvent(kind: sekTextDelta, textDelta: txt))
+          if part.hasKey("functionCall") and part["functionCall"].kind == JObject:
+            flushCurrentPart()
+            inc toolCallSeq
+            let fc = part["functionCall"]
+            let fname = fc{"name"}.getStr("")
+            let fid = fc{"id"}.getStr(fname & "_call_" & $toolCallSeq)
+            let fargs = if fc.hasKey("args") and fc["args"].kind == JObject: fc["args"] else: newJObject()
+            let tc = toolCallBlock(fid, fname, fargs, inSig)
+            let callIdx = blocks.len
+            blocks.add(tc)
+            if not onEvent.isNil:
+              onEvent(StreamEvent(kind: sekToolCallStart, callIndex: callIdx, callId: fid, callName: fname))
+              onEvent(StreamEvent(kind: sekToolCallDelta, deltaIndex: callIdx, argumentsDelta: $fargs))
+              onEvent(StreamEvent(kind: sekToolCallEnd, endIndex: callIdx, finishedCall: tc))
+
+  proc handleGeminiPayload(payload: string) =
+    if payload.len == 0 or payload == "[DONE]":
+      return
+    let node = try: parseJson(payload) except CatchableError: return
+    if node.kind == JObject:
+      handleGeminiChunk(node)
+    elif node.kind == JArray:
+      for elem in node.items:
+        handleGeminiChunk(elem)
+
   var httpResp: HttpStreamResponse
   try:
     httpResp = transport(
       url, "POST", headers, encodeJsonUtf8(bodyJson), req.proxyUrl, req.timeoutMs, abort,
       proc(line: string) =
-        if not line.startsWith("data:"):
-          return
-        let payload = line[5 .. ^1].strip()
-        if payload.len == 0 or payload == "[DONE]":
-          return
-        let chunk = try: parseJson(payload) except CatchableError: return
-        if chunk.kind != JObject:
-          return
-        if chunk.hasKey("error") and chunk["error"].kind == JObject:
-          streamErr = chunk["error"]{"message"}.getStr("Gemini stream error")
-          return
-
-        if chunk.hasKey("usageMetadata") and chunk["usageMetadata"].kind == JObject:
-          let u = chunk["usageMetadata"]
-          let promptTok = u{"promptTokenCount"}.getInt(0)
-          let cachedTok = u{"cachedContentTokenCount"}.getInt(0)
-          let candTok = u{"candidatesTokenCount"}.getInt(0)
-          let thoughtTok = u{"thoughtsTokenCount"}.getInt(0)
-          usage.inputTokens = max(0, promptTok - cachedTok)
-          usage.cacheReadTokens = cachedTok
-          usage.outputTokens = candTok + thoughtTok
-          usage.totalTokens = u{"totalTokenCount"}.getInt(promptTok + candTok + thoughtTok)
-
-        let cands = chunk{"candidates"}
-        if not cands.isNil and cands.kind == JArray and cands.len > 0:
-          let cand = cands[0]
-          if cand.hasKey("finishReason") and cand["finishReason"].kind == JString:
-            finishReasonRaw = cand["finishReason"].getStr()
-          let parts = cand{"content"}{"parts"}
-          if not parts.isNil and parts.kind == JArray:
-            for part in parts.items:
-              if part.kind != JObject:
-                continue
-              let inSig = part{"thoughtSignature"}.getStr("")
-              if part.hasKey("text") and part["text"].kind == JString:
-                let txt = part["text"].getStr()
-                let isThought = part{"thought"}.getBool(false)
-                let targetKind = if isThought: 0 else: 1
-                if curKind != targetKind:
-                  flushCurrentPart()
-                  curKind = targetKind
-                curText.add(txt)
-                if inSig.len > 0:
-                  curSig = inSig
-                if txt.len > 0 and not onEvent.isNil:
-                  if isThought:
-                    onEvent(StreamEvent(kind: sekThinkingDelta, thinkingDelta: txt))
-                  else:
-                    onEvent(StreamEvent(kind: sekTextDelta, textDelta: txt))
-              if part.hasKey("functionCall") and part["functionCall"].kind == JObject:
-                flushCurrentPart()
-                inc toolCallSeq
-                let fc = part["functionCall"]
-                let fname = fc{"name"}.getStr("")
-                let fid = fc{"id"}.getStr(fname & "_call_" & $toolCallSeq)
-                let fargs = if fc.hasKey("args") and fc["args"].kind == JObject: fc["args"] else: newJObject()
-                let tc = toolCallBlock(fid, fname, fargs, inSig)
-                let callIdx = blocks.len
-                blocks.add(tc)
-                if not onEvent.isNil:
-                  onEvent(StreamEvent(kind: sekToolCallStart, callIndex: callIdx, callId: fid, callName: fname))
-                  onEvent(StreamEvent(kind: sekToolCallDelta, deltaIndex: callIdx, argumentsDelta: $fargs))
-                  onEvent(StreamEvent(kind: sekToolCallEnd, endIndex: callIdx, finishedCall: tc))
+        sseAcc.feedSseLine(line, handleGeminiPayload)
     )
   except CatchableError as e:
     streamErr = e.msg
+
+  if streamErr.len == 0 and httpResp.statusCode >= 200 and httpResp.statusCode < 300:
+    sseAcc.finishSse(handleGeminiPayload, handleGeminiPayload)
 
   flushCurrentPart()
 
@@ -2060,7 +2436,28 @@ proc refreshOAuthIfNeeded*(cfg: ConfigBundle, providerId: string): Option[string
   var cred = cfg.auth[providerId]
   if cred.kind != ckOAuth or oauthTokenFresh(cred):
     return none(string)
-  # Pi may have refreshed already; refresh tokens rotate, so re-read auth.json before spending ours.
+
+  # Serialize rotating refresh-token exchanges across concurrent Ni / Pi processes.
+  when not defined(windows):
+    var lockFd: cint = -1
+    try:
+      createDir(cfg.agentDir)
+      let lockPath = cfg.agentDir / "auth.json.lock"
+      lockFd = posix.open(lockPath.cstring, O_CREAT or O_RDWR, 0o600)
+      if lockFd >= 0:
+        let deadline = getMonoTime() + initDuration(seconds = 5)
+        while c_flock(lockFd, LOCK_EX_VAL or LOCK_NB_VAL) != 0:
+          if getMonoTime() >= deadline:
+            break
+          sleep(50)
+    except CatchableError:
+      discard
+    defer:
+      if lockFd >= 0:
+        discard c_flock(lockFd, LOCK_UN_VAL)
+        discard posix.close(lockFd)
+
+  # Another process may have refreshed already; refresh tokens rotate, so re-read auth.json under lock.
   var diags: seq[string] = @[]
   let onDisk = loadAuthFile(cfg.agentDir / "auth.json", diags)
   if onDisk.hasKey(providerId) and onDisk[providerId].kind == ckOAuth:
@@ -2071,11 +2468,15 @@ proc refreshOAuthIfNeeded*(cfg: ConfigBundle, providerId: string): Option[string
   if cred.refreshToken.len == 0:
     return some("Kimi Code OAuth token expired and no refresh token is stored. Run `pi`, then /login kimi-coding.")
 
-  let proxyUrl = if cfg.settings.httpProxy.len > 0: cfg.settings.httpProxy
-    elif getEnv("HTTPS_PROXY").len > 0: getEnv("HTTPS_PROXY")
-    else: getEnv("HTTP_PROXY")
+  let tokenUrl = kimiOAuthHost() & "/api/oauth/token"
+  let proxyUrl = resolveEffectiveProxy(tokenUrl, cfg.settings.httpProxy)
   try:
-    let client = newHttpClient(timeout = 30_000, proxy = (if proxyUrl.len > 0: newProxy(proxyUrl) else: nil))
+    let client = when defined(ssl):
+      newHttpClient(timeout = 15_000,
+        sslContext = acquireThreadSslContext(tokenUrl, proxyUrl),
+        proxy = (if proxyUrl.len > 0: newProxy(proxyUrl) else: nil))
+    else:
+      newHttpClient(timeout = 15_000, proxy = (if proxyUrl.len > 0: newProxy(proxyUrl) else: nil))
     defer: client.close()
     client.headers = newHttpHeaders({
       "Content-Type": "application/x-www-form-urlencoded",
@@ -2086,7 +2487,7 @@ proc refreshOAuthIfNeeded*(cfg: ConfigBundle, providerId: string): Option[string
       "grant_type": "refresh_token",
       "refresh_token": cred.refreshToken
     })
-    let resp = client.request(kimiOAuthHost() & "/api/oauth/token", httpMethod = HttpPost, body = form)
+    let resp = client.request(tokenUrl, httpMethod = HttpPost, body = form)
     let raw = resp.body
     let j = try: parseJson(raw) except CatchableError: newJObject()
     let access = j{"access_token"}.getStr("")
@@ -2446,11 +2847,6 @@ proc streamCompletion*(
   )
 
   let runAbort = if abort.isNil: newAbortFlag() else: abort
-  let prevTick = runAbort.onIdle
-  if prevTick.isNil:
-    runAbort.onIdle = reg.onIdleTick
-  defer:
-    runAbort.onIdle = prevTick
 
   let patient = cfg.settings.retry.patient
   let maxAttempts =
@@ -2470,21 +2866,41 @@ proc streamCompletion*(
     if runAbort.pollAbort():
       return finishRetry(AgentMessage(role: mrAssistant, provider: model.provider, model: model.id,
         stopReason: srAborted, errorMessage: "Request aborted"))
-    let msg = adapter(req, reg.transport, onEvent, runAbort)
+    var streamedContent = false
+    var pendingError = none(StreamEvent)
+    let attemptOnEvent = proc(ev: StreamEvent) =
+      case ev.kind
+      of sekError:
+        pendingError = some(ev)
+      of sekTextDelta, sekThinkingDelta, sekToolCallStart, sekToolCallDelta, sekToolCallEnd:
+        streamedContent = true
+        if not onEvent.isNil:
+          onEvent(ev)
+      else:
+        if not onEvent.isNil:
+          onEvent(ev)
+    let msg = adapter(req, reg.transport, attemptOnEvent, runAbort)
     if msg.stopReason != srError or runAbort.aborted:
+      if pendingError.isSome and not onEvent.isNil and msg.stopReason == srError:
+        onEvent(pendingError.get)
       return finishRetry(msg)
     let kind = classifyProviderError(msg)
-    if not retryableError(kind, patient) or attempt >= maxAttempts:
+    if streamedContent or not retryableError(kind, patient) or attempt >= maxAttempts:
+      if pendingError.isSome and not onEvent.isNil:
+        onEvent(pendingError.get)
       return finishRetry(msg)
     var delayMs = min(cfg.settings.retry.baseDelayMs * (1 shl min(20, attempt - 1)), delayCap)
     if msg.retryAfterMs > 0:
       if msg.retryAfterMs > delayCap and not patient:
         # Waiting less than the server asked for only burns another request.
+        if pendingError.isSome and not onEvent.isNil:
+          onEvent(pendingError.get)
         return finishRetry(msg)
       delayMs = max(delayMs, min(msg.retryAfterMs, delayCap))
-    # Spread retries from concurrent sessions instead of retrying in lockstep.
-    delayMs += rand(max(1, delayMs div 5))
-    delayMs = min(delayMs, delayCap)
+    # Spread retries from concurrent sessions without touching global unsynchronized PRNG state.
+    let jitterSpan = max(1, delayMs div 5)
+    let jitter = int((uint64(getMonoTime().ticks) xor uint64(attempt * 2654435761)) mod uint64(jitterSpan))
+    delayMs = min(delayMs + jitter, delayCap)
     let deadline = getMonoTime() + initDuration(milliseconds = delayMs)
     runAbort.retrying = true
     if not onEvent.isNil:

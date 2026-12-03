@@ -36,6 +36,14 @@ class Server(http.server.ThreadingHTTPServer):
         self.errors = []
 
 
+def unwrap_untrusted(text):
+    prefix = '<untrusted-data source="tool:wait_agent">\n'
+    suffix = '\n</untrusted-data>'
+    if text.startswith(prefix) and text.endswith(suffix):
+        return text[len(prefix):-len(suffix)]
+    return text
+
+
 class Provider(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "NiAdvancedFixture"
@@ -107,7 +115,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             elif len(results) == 1:
                 self.send_stream({"tool_calls": [call("wait_agent", {"ids": ["agent-1"]})]}, "tool_calls")
             else:
-                job = json.loads(results[-1])["agents"][0]
+                assert results[-1].startswith('<untrusted-data source="tool:wait_agent">'), results[-1]
+                job = json.loads(unwrap_untrusted(results[-1]))["agents"][0]
                 assert job["status"] == "completed", job
                 assert job["profile"] == "general", job
                 assert job["structured"]["findings"] == ["child wrote"], job
@@ -120,7 +129,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             elif len(results) == 1:
                 self.send_stream({"tool_calls": [call("wait_agent", {"ids": ["agent-1"]})]}, "tool_calls")
             else:
-                job = json.loads(results[-1])["agents"][0]
+                assert results[-1].startswith('<untrusted-data source="tool:wait_agent">'), results[-1]
+                job = json.loads(unwrap_untrusted(results[-1]))["agents"][0]
                 assert job["status"] == "completed", job
                 assert job["worktree"]["branch"].startswith("ni/"), job
                 assert job["worktree"]["changed"], job

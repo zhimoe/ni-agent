@@ -96,13 +96,20 @@ proc isPathWithinDir*(baseDir, candidatePath: string): bool =
   candNorm.startsWith(prefix)
 
 proc isSensitivePath*(policy: SecurityPolicy, targetPath: string): tuple[sensitive: bool, reason: string]
+proc askOrDeny(policy: SecurityPolicy, action: PermissionAction, target, reason: string): string
 
 proc checkFileRead*(policy: SecurityPolicy, path: string): string =
-  if not policy.isNil and (policy.sandboxMode != sandboxOff or policy.workspaceReadsOnly):
+  if policy.isNil:
+    return ""
+  if policy.sandboxMode != sandboxOff or policy.workspaceReadsOnly:
     if not isPathWithinDir(policy.cwd, path) or isPathWithinDir(policy.agentDir, path):
       return "Sandbox only allows file tools to access the workspace: " & path
     if policy.workspaceReadsOnly and policy.isSensitivePath(path).sensitive:
       return "Subagents cannot read sensitive workspace files: " & path
+  if policy.mode == smStrict:
+    let (sens, sensReason) = policy.isSensitivePath(path)
+    if sens:
+      return policy.askOrDeny(paSensitiveFile, path, sensReason)
   ""
 
 proc processEnvironment*(policy: SecurityPolicy): StringTableRef =
@@ -196,7 +203,7 @@ proc saveProjectTrust*(agentDir, dirPath: string, decision: Option[bool]) =
       outObj[k] = %v.get
     else:
       outObj[k] = newJNull()
-  writeFile(path, outObj.pretty() & "\n")
+  writeFileAtomic(path, outObj.pretty() & "\n")
 
 proc lookupSavedTrust*(agentDir, cwd: string): Option[bool] =
   ## Find nearest saved boolean trust decision for cwd or any parent directory.
@@ -269,8 +276,10 @@ proc isSensitivePath*(policy: SecurityPolicy, targetPath: string): tuple[sensiti
   let base = extractFilename(canon).toLowerAscii()
   let posixCanon = canon.replace('\\', '/').toLowerAscii()
 
-  if isPathWithinDir(policy.agentDir, targetPath) and base in ["auth.json", "mcp-auth.json", "trust.json"]:
-    return (true, "Modifies protected agent credential/trust store (" & base & ")")
+  if policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir, targetPath) and
+      (base in ["auth.json", "mcp-auth.json", "trust.json", "settings.json", "mcp.json", "models.json"] or
+       isPathWithinDir(policy.agentDir / "mcp-credentials", targetPath)):
+    return (true, "Modifies protected agent credential/config store (" & base & ")")
   if "/.ssh/" in posixCanon or base in ["id_rsa", "id_ed25519", "authorized_keys"]:
     return (true, "Touches SSH key or configuration (" & base & ")")
   if base == ".env" or base.startsWith(".env."):
@@ -316,12 +325,59 @@ proc checkFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool
 
   ""
 
+proc normalizeCommandForCheck(cmd: string): string =
+  ## Lowercase, strip simple shell quote obfuscation, and collapse whitespace.
+  var buf = newStringOfCap(cmd.len)
+  var prevSpace = true
+  for ch in cmd:
+    if ch in {'"', '\'', '\\'}:
+      continue
+    if ch in {' ', '\t', '\r', '\n'}:
+      if not prevSpace:
+        buf.add(' ')
+        prevSpace = true
+    else:
+      buf.add(ch.toLowerAscii())
+      prevSpace = false
+  buf.strip()
+
+proc hasDestructiveRm(norm: string): bool =
+  ## Detect `rm` with recursive + force flags targeting `/`, `/*`, `~`, or `$home`
+  ## regardless of flag ordering or splitting (e.g. `rm -r -f /`, `rm --force -R ~`).
+  for seg in norm.split({';', '&', '|'}):
+    let toks = seg.strip().splitWhitespace()
+    if toks.len < 3: continue
+    var i = 0
+    while i < toks.len and toks[i] in ["sudo", "env", "command", "nohup"]:
+      inc i
+    if i >= toks.len or (toks[i] != "rm" and not toks[i].endsWith("/rm")):
+      continue
+    var hasRec = false
+    var hasForce = false
+    var hasDangerousTarget = false
+    for j in i + 1 ..< toks.len:
+      let t = toks[j]
+      if t == "--recursive": hasRec = true
+      elif t == "--force": hasForce = true
+      elif t.startsWith("-") and not t.startsWith("--"):
+        if 'r' in t: hasRec = true
+        if 'f' in t: hasForce = true
+      elif t in ["/", "/*", "~", "~/", "~/*", "$home", "$home/", "$home/*", "${home}", "${home}/", "${home}/*"]:
+        hasDangerousTarget = true
+    if hasRec and hasForce and hasDangerousTarget:
+      return true
+  false
+
 proc classifyDangerousCommand*(cmd: string): tuple[dangerous: bool, reason: string] =
   ## Identify destructive filesystem/git commands or credential-store exfiltration.
-  let lower = cmd.toLowerAscii().strip()
+  let norm = normalizeCommandForCheck(cmd)
+  if hasDestructiveRm(norm):
+    return (true, "Recursive root or home directory deletion (`rm`)")
   let patterns = [
     ("rm -rf /", "Recursive root/system deletion (`rm -rf /`)"),
+    ("rm -fr /", "Recursive root/system deletion (`rm -fr /`)"),
     ("rm -rf ~", "Recursive home directory deletion (`rm -rf ~`)"),
+    ("rm -fr ~", "Recursive home directory deletion (`rm -fr ~`)"),
     ("rm -rf $home", "Recursive home directory deletion"),
     ("git reset --hard", "Destructive `git reset --hard` discards uncommitted changes"),
     ("git clean -fd", "Destructive `git clean -fd` deletes untracked files"),
@@ -334,10 +390,16 @@ proc classifyDangerousCommand*(cmd: string): tuple[dangerous: bool, reason: stri
     ("remove-item -recurse -force c:\\", "Recursive root deletion in PowerShell"),
     ("auth.json", "Command accesses stored API credentials (`auth.json`)"),
     ("mcp-auth.json", "Command accesses stored MCP OAuth tokens (`mcp-auth.json`)"),
-    ("/.ssh/id_", "Command accesses private SSH keys")
+    ("mcp-credentials", "Command accesses stored MCP OAuth credentials (`mcp-credentials`)"),
+    ("/.ssh/id_", "Command accesses private SSH keys"),
+    ("id_rsa", "Command accesses private SSH key (`id_rsa`)"),
+    ("id_ed25519", "Command accesses private SSH key (`id_ed25519`)"),
+    (".aws/credentials", "Command accesses AWS credentials"),
+    (".kube/config", "Command accesses Kubernetes credentials"),
+    (".netrc", "Command accesses `.netrc` credentials")
   ]
   for (pat, why) in patterns:
-    if pat in lower:
+    if pat in norm:
       return (true, why)
   (false, "")
 

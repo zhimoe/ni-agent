@@ -1,7 +1,7 @@
 # Interactive multi-line TUI input editor: UTF-8/CJK cursor editing, undo/kill-ring, persistent history, bracketed paste markers, $EDITOR, and /command + @file autocomplete.
 
-import std/[algorithm, json, options, os, osproc, parseutils, strutils, tables, unicode]
-import ./[brand, terminal_io]
+import std/[algorithm, json, monotimes, options, os, osproc, parseutils, sets, strutils, tables, tempfiles, times, unicode]
+import ./[brand, terminal_io, trust]
 
 const
   MaxHistoryEntries* = 200
@@ -426,8 +426,14 @@ proc ensureWorkspaceFilesCached(ed: InputEditor) =
   ed.cachedFiles.setLen(0)
   const skipDirs = [".git", "node_modules", ".hg", ".svn", "nimcache", "dist", "target", ".next"]
   const maxIndexed = 4000
+  const maxScanMs = 100
+  let deadline = getMonoTime() + initDuration(milliseconds = maxScanMs)
+  var visitedDirs = initHashSet[string]()
+  visitedDirs.incl(safeCanonicalPath(ed.workspaceRoot))
   var stack: seq[string] = @[ed.workspaceRoot]
   while stack.len > 0 and ed.cachedFiles.len < maxIndexed:
+    if getMonoTime() >= deadline:
+      break
     let cur = stack.pop()
     var subDirs: seq[string] = @[]
     var entries: seq[tuple[relPath: string, isDir: bool]] = @[]
@@ -437,6 +443,10 @@ proc ensureWorkspaceFilesCached(ed: InputEditor) =
         if kind in {pcDir, pcLinkToDir}:
           if name in skipDirs:
             continue
+          let canon = safeCanonicalPath(full)
+          if canon in visitedDirs:
+            continue
+          visitedDirs.incl(canon)
           let rel = relativePath(full, ed.workspaceRoot).replace('\\', '/') & "/"
           entries.add((rel, true))
           subDirs.add(full)
@@ -629,25 +639,41 @@ proc openExternalEditor(ed: InputEditor): bool =
   if editorCmd.len == 0:
     editorCmd = when defined(windows): "notepad" else: "vi"
 
-  let tmpPath = getTempDir() / ("ni_prompt_" & $getCurrentProcessId() & ".md")
+  var tmpPath = ""
   try:
-    writeFile(tmpPath, ed.expandedText())
+    let (tmpFile, path) = createTempFile("ni-prompt-", ".md")
+    tmpPath = path
+    when not defined(windows):
+      try:
+        setFilePermissions(tmpPath, {fpUserRead, fpUserWrite})
+      except CatchableError:
+        discard
+    try:
+      tmpFile.write(ed.expandedText())
+      tmpFile.flushFile()
+    finally:
+      tmpFile.close()
+
     disableBracketedPaste()
-    if colorsActive():
-      stdout.write("\x1b[?25h")
-      stdout.flushFile()
-    let exitCode = execCmd(editorCmd & " " & quoteShell(tmpPath))
-    enableBracketedPaste()
+    var exitCode = -1
+    try:
+      if colorsActive():
+        stdout.write("\x1b[?25h")
+        stdout.flushFile()
+      exitCode = execCmd(editorCmd & " " & quoteShell(tmpPath))
+    finally:
+      enableBracketedPaste()
     if exitCode == 0 and fileExists(tmpPath):
       let updated = readFile(tmpPath).strip(chars = {'\r', '\n'}, leading = false, trailing = true)
       ed.saveUndoSnapshot()
       ed.pastes.clear()
       ed.setText(updated)
-      try: removeFile(tmpPath) except CatchableError: discard
       return true
   except CatchableError:
     discard
-  try: removeFile(tmpPath) except CatchableError: discard
+  finally:
+    if tmpPath.len > 0:
+      try: removeFile(tmpPath) except CatchableError: discard
   false
 
 # Deterministic single-key dispatcher (directly unit-testable without a TTY!)

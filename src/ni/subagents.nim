@@ -19,6 +19,8 @@ const
   SubagentMaxWaitMs = 30000
   SubagentMaxDepth* = 2
   SubagentMaxFollowups = 8
+  SubagentMaxIdleWorkers* = 4
+  SubagentIdleTimeoutSeconds* = 300
   WorkerMaxReplyBytes = 160 * 1024
 
 type
@@ -76,6 +78,7 @@ type
     background: bool
     child: Process
     started: MonoTime
+    completedAt: MonoTime
     timeoutSeconds: int
     pending: string
     turns: int
@@ -114,11 +117,21 @@ type
     nextId*: int
     runSpawnCount*: int
     pendingReports*: seq[SubagentReport]
+    maxIdleWorkers*: int
+    idleTimeoutSeconds*: int
 
 proc newSubagentManager*(cwd, agentDir, sessionId: string,
                          safety = SafetySettings(taintData: true, redactSecrets: true)): SubagentManager =
-  SubagentManager(cwd: cwd, agentDir: agentDir, sessionId: sessionId, safety: safety,
-    jobs: initOrderedTable[string, SubagentJob](), nextId: 0)
+  SubagentManager(
+    cwd: cwd,
+    agentDir: agentDir,
+    sessionId: sessionId,
+    safety: safety,
+    jobs: initOrderedTable[string, SubagentJob](),
+    nextId: 0,
+    maxIdleWorkers: SubagentMaxIdleWorkers,
+    idleTimeoutSeconds: SubagentIdleTimeoutSeconds
+  )
 
 proc toolReply(node: JsonNode): ToolOutput =
   ToolOutput(content: @[textBlock(encodeJsonUtf8(node))])
@@ -160,9 +173,23 @@ proc closeChild(job: SubagentJob, terminate: bool) =
   if child.isNil: return
   job.child = nil
   try:
-    if terminate and child.peekExitCode() == -1:
+    # Close stdin first so the worker observes EOF and runs its defer cleanup (sandbox/locks).
+    try:
+      if not child.inputStream.isNil:
+        child.inputStream.close()
+    except CatchableError:
+      discard
+    let deadline = getMonoTime() + initDuration(milliseconds = 500)
+    while child.peekExitCode() == -1 and getMonoTime() < deadline:
+      sleep(10)
+    if child.peekExitCode() == -1:
       killProcessTree(child)
-    discard child.waitForExit()
+    discard child.waitForExit(timeout = 1000)
+    if child.peekExitCode() == -1:
+      killProcessTree(child)
+      discard child.waitForExit(timeout = 500)
+  except CatchableError:
+    discard
   finally:
     child.close()
     job.pending.setLen(0)
@@ -215,6 +242,7 @@ proc queueReport(m: SubagentManager, job: SubagentJob) =
 
 proc stop(m: SubagentManager, job: SubagentJob, state: SubagentState, reason: string) =
   job.state = state
+  job.completedAt = getMonoTime()
   job.error = reason
   job.runsOutstanding = 0
   job.results.setLen(0)
@@ -310,6 +338,7 @@ proc finishRun(m: SubagentManager, job: SubagentJob) =
       of $srStop: saCompleted
       of "timeout": saTimedOut
       else: saFailed
+    job.completedAt = getMonoTime()
     if job.schemaError.len > 0 and job.error.len == 0:
       job.error = job.schemaError
       job.state = saFailed
@@ -318,6 +347,49 @@ proc finishRun(m: SubagentManager, job: SubagentJob) =
     if job.background:
       m.queueReport(job)
     break
+
+proc evictIdleWorkers*(m: SubagentManager) =
+  ## Reclaim completed idle subagent worker processes that exceeded the TTL or idle pool cap.
+  if m.isNil:
+    return
+  let now = getMonoTime()
+  let maxIdle = max(0, m.maxIdleWorkers)
+  let ttlSecs = max(0, m.idleTimeoutSeconds)
+  var liveIdle: seq[SubagentJob] = @[]
+  for job in m.jobs.values:
+    if job.state == saRunning or job.child.isNil:
+      continue
+    if ttlSecs == 0 or (now - job.completedAt).inSeconds >= ttlSecs:
+      job.closeChild(terminate = false)
+      if not job.worktreeFinalized:
+        job.finalizeWorktree()
+    else:
+      liveIdle.add(job)
+  while liveIdle.len > maxIdle:
+    var oldestIdx = 0
+    for i in 1 ..< liveIdle.len:
+      if liveIdle[i].completedAt < liveIdle[oldestIdx].completedAt:
+        oldestIdx = i
+    let victim = liveIdle[oldestIdx]
+    liveIdle.delete(oldestIdx)
+    victim.closeChild(terminate = false)
+    if not victim.worktreeFinalized:
+      victim.finalizeWorktree()
+
+proc drainUnreportedUsage*(m: SubagentManager): Usage =
+  ## Collect any subagent token/cost usage not yet accounted on the parent session.
+  if m.isNil:
+    return
+  for job in m.jobs.values:
+    let delta = usageDelta(job.usage, job.reportedUsage)
+    if delta.totalTokens > 0 or delta.inputTokens > 0 or delta.outputTokens > 0 or delta.costTotal > 0:
+      job.reportedUsage = job.usage
+      result.inputTokens += delta.inputTokens
+      result.outputTokens += delta.outputTokens
+      result.cacheReadTokens += delta.cacheReadTokens
+      result.cacheWriteTokens += delta.cacheWriteTokens
+      result.totalTokens += delta.totalTokens
+      result.costTotal += delta.costTotal
 
 proc poll*(m: SubagentManager) =
   for job in m.jobs.values:
@@ -332,6 +404,7 @@ proc poll*(m: SubagentManager) =
         job.closeChild(terminate = false)
         if job.state == saRunning:
           job.state = saFailed
+          job.completedAt = getMonoTime()
           job.error = "Subagent process exited without a result (exit code " & $code & ")"
           job.runsOutstanding = 0
           job.results.setLen(0)
@@ -343,6 +416,7 @@ proc poll*(m: SubagentManager) =
         m.stop(job, saTimedOut, "Subagent exceeded its runtime limit")
     except CatchableError:
       m.stop(job, saFailed, "Could not read the subagent result")
+  m.evictIdleWorkers()
 
 proc beginRun*(m: SubagentManager) =
   m.runSpawnCount = 0
@@ -366,7 +440,12 @@ proc close*(m: SubagentManager) =
   m.poll()
   for job in m.jobs.values:
     if not job.child.isNil:
-      m.stop(job, saCancelled, "Subagent manager closed")
+      if job.state == saRunning:
+        m.stop(job, saCancelled, "Subagent manager closed")
+      else:
+        job.closeChild(terminate = false)
+        if not job.worktreeFinalized:
+          job.finalizeWorktree()
     elif not job.worktreeFinalized:
       job.finalizeWorktree()
 
@@ -413,11 +492,19 @@ proc spawn*(m: SubagentManager, profile: AgentProfile, task, description: string
   # Pass only the runtime environment needed by the worker. Credentials go over the private pipe.
   let env = newStringTable(when defined(windows): modeCaseInsensitive else: modeCaseSensitive)
   for key, value in envPairs():
-    if key.toUpperAscii() in ["PATH", "SYSTEMROOT", "WINDIR", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    if key.toUpperAscii() in ["PATH", "HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP",
+        "SYSTEMROOT", "WINDIR", "COMSPEC", "PROGRAMFILES", "PROGRAMFILES(X86)",
+        "APPDATA", "LOCALAPPDATA", "SSL_CERT_FILE", "SSL_CERT_DIR",
         "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "LANG", "TZ"]:
       env[key] = value
-  let child = startProcess(getAppFilename(), workingDir = jobCwd, args = [SubagentWorkerArg],
-    env = env, options = {poDaemon, poStdErrToStdOut})
+  var child: Process = nil
+  try:
+    child = startProcess(getAppFilename(), workingDir = jobCwd, args = [SubagentWorkerArg],
+      env = env, options = {poDaemon, poStdErrToStdOut})
+  except CatchableError as e:
+    if worktreeInfo.ok:
+      discard finalizeWorktree(m.cwd, worktreeInfo, keepIfChanged = false)
+    return subagentToolError("Could not launch subagent worker: " & e.msg)
   let preview = if task.len <= 240: task else: task[0 ..< utf8BoundaryBefore(task, 240)] & "…"
   let job = SubagentJob(
     id: id,

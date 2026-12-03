@@ -12,9 +12,13 @@ type
 
 const MaxUntrackedPreviews = 20
 
+proc makePollForwarder(parent: AbortFlag): AbortIdleCallback =
+  proc(): bool =
+    parent.pollAbort()
+
 proc readWorkspaceDiff*(cwd: string, policy: SecurityPolicy,
                         abort: AbortFlag = nil,
-                        onIdle: proc() {.closure.} = nil): seq[WorkspaceDiffSection] =
+                        onIdle: AbortIdleCallback = nil): seq[WorkspaceDiffSection] =
   ## Read tracked changes and new files within the current workspace without using a shell.
   let git = findExe("git")
   if git.len == 0:
@@ -22,7 +26,9 @@ proc readWorkspaceDiff*(cwd: string, policy: SecurityPolicy,
   let env = policy.processEnvironment()
   env["GIT_OPTIONAL_LOCKS"] = "0"
   let runAbort = if abort.isNil: newAbortFlag() else: abort
+  let prevIdle = runAbort.onIdle
   runAbort.onIdle = onIdle
+  defer: runAbort.onIdle = prevIdle
 
   proc capture(args: seq[string], maxBytes = DefaultMaxBytes): GitOutput =
     let flags = @["--no-pager", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false"]
@@ -30,9 +36,8 @@ proc readWorkspaceDiff*(cwd: string, policy: SecurityPolicy,
     var bytes = 0
     var limitHit = false
     var captureAbort = newAbortFlag()
-    captureAbort.onIdle = proc() =
-      if runAbort.pollAbort():
-        captureAbort.aborted = true
+    captureAbort.onIdle = makePollForwarder(runAbort)
+    defer: captureAbort.onIdle = nil
     let reply = runProcessCapture(exe, argv, cwd, env, 5, captureAbort, onOutput = proc(delta: string) =
       bytes += delta.len
       if bytes > maxBytes:

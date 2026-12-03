@@ -1,8 +1,10 @@
 # Interactive Docked TUI (persistent bottom input bar, live status border, searchable /model selector, streaming Markdown), print & JSONL modes.
 
 import std/[algorithm, atomics, json, monotimes, options, os, sequtils, sets, strutils, tables, times]
+when not defined(windows):
+  from std/posix import STDOUT_FILENO, SIGTERM, SIGHUP, write, exitnow, signal
 from std/unicode import toLower
-import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, session_ops]
+import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, session_ops, turn_runner]
 
 type
   DockViewport* = ref object
@@ -35,29 +37,46 @@ type
     chosenModel: ModelConfig
     saveAsDefault: bool
 
-var activeRunAbort: AbortFlag = nil
-var sigintCount = 0
+var activeTurnRunning: Atomic[bool]
+var sigintAbortRequested: Atomic[bool]
+var sigintCount: Atomic[int]
 var sigintExitRequested: Atomic[bool]
 
+when not defined(windows):
+  const TermResetSeq = "\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b[?1049l\n"
+
+  proc handleTermSignal(sig: cint) {.noconv.} =
+    # Async-signal-safe: immediately restore terminal modes and request graceful exit;
+    # a second termination signal exits immediately so stuck processes cannot hang.
+    let first = not sigintExitRequested.exchange(true, moAcquireRelease)
+    sigintAbortRequested.store(true, moRelease)
+    if not first or sig == SIGHUP:
+      discard posix.write(STDOUT_FILENO, cstring(TermResetSeq), TermResetSeq.len)
+      exitnow(128 + sig)
+
 proc installCtrlCHandler() =
-  sigintCount = 0
+  activeTurnRunning.store(false, moRelaxed)
+  sigintAbortRequested.store(false, moRelaxed)
+  sigintCount.store(0, moRelaxed)
   sigintExitRequested.store(false, moRelaxed)
+  when not defined(windows):
+    discard posix.signal(SIGTERM, handleTermSignal)
+    discard posix.signal(SIGHUP, handleTermSignal)
   setControlCHook(proc() {.noconv.} =
-    if not activeRunAbort.isNil and not activeRunAbort.aborted:
-      activeRunAbort.aborted = true
-      sigintCount = 0
+    if activeTurnRunning.load(moAcquire) and not sigintAbortRequested.exchange(true, moAcquireRelease):
+      sigintCount.store(0, moRelease)
     else:
-      inc sigintCount
-      if sigintCount == 2:
+      let count = sigintCount.fetchAdd(1, moAcquireRelease) + 1
+      if count == 2:
         # Request graceful exit so defer blocks still release session locks, MCP, and sandbox scratch.
         sigintExitRequested.store(true, moRelease)
-        if not activeRunAbort.isNil:
-          activeRunAbort.aborted = true
-      elif sigintCount >= 3:
-        exitFullScreen()
-        exitRawTerminalMode()
-        restoreTerminal()
-        quit(130)
+        sigintAbortRequested.store(true, moRelease)
+      elif count >= 3:
+        when not defined(windows):
+          discard posix.write(STDOUT_FILENO, cstring(TermResetSeq), TermResetSeq.len)
+          exitnow(130)
+        else:
+          quit(130)
   )
 
 # Git branch & editor command / model autocomplete helpers
@@ -159,31 +178,23 @@ proc buildModelAutocompleteItems*(rt: AgentRuntime): seq[AutocompleteItem] =
       score: (if isCfg: 100 else: 10)
     ))
 
-proc estimateEditorContextPct(rt: AgentRuntime): int =
-  let (msgs, _, _) = rt.session.buildActiveContext()
-  if rt.currentModel.contextWindow > 0 and msgs.len > 0:
-    let estTok = estimateContextTokens(rt.runtimeSystemPrompt(), msgs)
-    clamp((estTok * 100) div rt.currentModel.contextWindow, 1, 100)
-  else:
-    0
-
 proc buildEditorStatus*(rt: AgentRuntime, gitBranch: string, workingStatus = "", contextPct = -1): EditorStatusInfo =
-  let u = rt.session.totalUsage
-  let isSub = rt.currentModel.provider == "kimi-coding" or
-              (rt.cfg.auth.hasKey(rt.currentModel.provider) and rt.cfg.auth[rt.currentModel.provider].kind == ckOAuth)
+  let snap = rt.statusSnapshot()
+  let u = snap.totalUsage
+  let isSub = snap.oauthBacked
 
-  var queued: seq[string] = @[]
-  for prompt in rt.steeringQueue: queued.add(prompt.text)
-  for prompt in rt.followUpQueue: queued.add(prompt.text)
+  let (steering, followUp) = rt.queuedTexts()
+  var queued = steering
+  for item in followUp: queued.add(item)
 
   EditorStatusInfo(
     cwd: rt.cfg.cwd,
     gitBranch: gitBranch,
-    sessionName: rt.session.displayName,
-    modelLabel: rt.currentModel.id,
-    thinkingLabel: (if rt.currentModel.reasoning: $rt.thinkingLevel else: "off"),
-    contextPct: (if contextPct >= 0: contextPct else: rt.estimateEditorContextPct()),
-    contextWindow: rt.currentModel.contextWindow,
+    sessionName: snap.sessionName,
+    modelLabel: snap.model.id,
+    thinkingLabel: (if snap.model.reasoning: $snap.thinkingLevel else: "off"),
+    contextPct: (if contextPct >= 0: contextPct else: snap.contextPct),
+    contextWindow: snap.model.contextWindow,
     inputTokens: u.inputTokens,
     outputTokens: u.outputTokens,
     cacheReadTokens: u.cacheReadTokens,
@@ -231,7 +242,7 @@ proc formatWorkingStatus(vp: DockViewport, tick: int64): string =
   let thinking = vp.workingPhase == "Thinking"
   let seconds = if thinking: tick * ThinkingFrameMs div 1000 else: tick
   let mark = if thinking: ThinkingFrames[tick mod ThinkingFrames.len] else: "·"
-  let interruptHint = if activeRunAbort.isNil: "" else: " · Esc to interrupt"
+  let interruptHint = if not activeTurnRunning.load(moAcquire): "" else: " · Esc to interrupt"
   styleBrand(mark & " " & vp.workingPhase) & styleMuted(" (" & $seconds & "s" & interruptHint & ")" &
     (if vp.workingDetail.len > 0: " · " & vp.workingDetail else: ""))
 
@@ -245,12 +256,10 @@ proc paintScreen(vp: DockViewport) =
     vp.drawnFrame.setLen(0)
     vp.mouseSelection = none(ScreenSelection)
   let rt = vp.rt
-  let revision = (rt.session, rt.session.leafId, rt.cfg, rt.currentModel.contextWindow)
-  if revision != vp.contextRevision:
-    vp.contextPct = rt.estimateEditorContextPct()
-    vp.contextRevision = revision
+  let snap = rt.statusSnapshot()
+  vp.contextPct = snap.contextPct
   let tick = vp.workingTick()
-  var status = buildEditorStatus(rt, vp.gitBranch, vp.formatWorkingStatus(tick), vp.contextPct)
+  var status = buildEditorStatus(rt, vp.gitBranch, vp.formatWorkingStatus(tick), snap.contextPct)
   status.queuedMessages.add(vp.queuedShellCommands)
   var caret: EditorCaret
   var frame = vp.transcript.composeScreen(vp.ed, status, cols, rows, addr caret)
@@ -456,7 +465,7 @@ proc summarizeToolArgs(name: string, args: JsonNode): string =
     args{"path"}.getStr("")
   of "bash", "powershell":
     let c = args{"command"}.getStr("").strip().replace("\n", " ")
-    if c.len > 72: c[0 ..< 69] & "..." else: c
+    if c.len > 72: c[0 ..< utf8BoundaryBefore(c, 69)] & "..." else: c
   of "grep", "find":
     args{"pattern"}.getStr("") & (if args.hasKey("path"): " in " & args{"path"}.getStr("") else: "")
   of "ls":
@@ -471,7 +480,7 @@ proc summarizeToolArgs(name: string, args: JsonNode): string =
       "question"
   else:
     let s = $args
-    if s.len > 72: s[0 ..< 69] & "..." else: s
+    if s.len > 72: s[0 ..< utf8BoundaryBefore(s, 69)] & "..." else: s
 
 proc toolCaption(name, args: string): string =
   let title = if name in ["read", "write", "edit", "bash", "powershell"]: name.capitalizeAscii() else: name
@@ -531,7 +540,7 @@ proc renderColoredDiff*(diff: string) =
     stdout.writeLine(l)
 
 proc handleWorkspaceDiff(vp: DockViewport, abort: AbortFlag = nil,
-                         onIdle: proc() {.closure.} = nil) =
+                         onIdle: AbortIdleCallback = nil) =
   try:
     let sections = readWorkspaceDiff(vp.rt.cfg.cwd, vp.rt.security, abort, onIdle)
     let width = max(8, terminalSize().cols - 1)
@@ -829,11 +838,11 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       let current = vp.transcript.currentSegment()
       if ev.observedMessage.role == mrUser:
         if vp.transcript.segments[current].kind == segUser and vp.transcript.segments[current].entryId.len == 0:
-          vp.transcript.segments[current].entryId = vp.rt.session.leafId
+          vp.transcript.segments[current].entryId = ev.observedEntryId
         vp.redrawDock()
       elif ev.observedMessage.role == mrToolResult and vp.transcript.segments[current].kind == segTool and
           vp.transcript.segments[current].entryId.len == 0:
-        vp.transcript.segments[current].entryId = vp.rt.session.leafId
+        vp.transcript.segments[current].entryId = ev.observedEntryId
 
     of aekTurnStart:
       firstTurnSegment = vp.transcript.prunedSegments + vp.transcript.segments.len
@@ -863,7 +872,8 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
           discard vp.transcript.beginSegment(segAssistant, vp.rt.currentModel.id)
         inText = true
         vp.setWorkingStatus("Generating")
-        let (committed, activeTail) = mdStream.stepStreamMarkdown(sev.textDelta, maxErasable)
+        let (committed, activeTail) = mdStream.stepStreamMarkdown(sev.textDelta,
+          if vp.fullScreen: 0 else: maxErasable)
         vp.activeTailLines = indentLines(activeTail, "  ")
         vp.redrawDock(indentLines(committed, "  "))
 
@@ -1133,7 +1143,7 @@ proc interactiveProjectTrustPrompt*(projectPath: string): Option[tuple[trusted: 
 proc interactiveSecurityPrompt*(action: PermissionAction, target: string, reason: string): PermissionDecision =
   if not isInteractiveTerminal():
     return pdDeny
-  let shortTarget = if target.len > 100: target[0 ..< 97] & "..." else: target
+  let shortTarget = if target.len > 100: target[0 ..< utf8BoundaryBefore(target, 97)] & "..." else: target
   let ans = promptQuestionWidget(AskQuestionItem(
     id: "sec_prompt",
     header: "Security Guard",
@@ -1256,17 +1266,19 @@ proc handleCopyCommand*(rt: AgentRuntime, argStr: string, vp: DockViewport = nil
         let preview = cb.strip().splitLines()[0]
         opts.add(QuestionOption(
           label: "Block #" & $(i + 1) & " (" & $cb.splitLines().len & " lines)",
-          description: (if preview.len > 60: preview[0 ..< 57] & "..." else: preview)
+          description: (if preview.len > 60: preview[0 ..< utf8BoundaryBefore(preview, 57)] & "..." else: preview)
         ))
-      let pick = promptQuestionWidget(AskQuestionItem(
-        id: "copy_code",
-        header: "Clipboard",
-        question: "Which code block do you want to copy?",
-        options: opts,
-        multiSelect: false,
-        allowOther: false
-      ))
-      if not vp.isNil: vp.resumeDock()
+      let pick = try:
+          promptQuestionWidget(AskQuestionItem(
+            id: "copy_code",
+            header: "Clipboard",
+            question: "Which code block do you want to copy?",
+            options: opts,
+            multiSelect: false,
+            allowOther: false
+          ))
+        finally:
+          if not vp.isNil: vp.resumeDock()
       if pick.cancelled or pick.selected.len == 0:
         return
       for i, opt in opts.pairs:
@@ -1353,42 +1365,73 @@ proc reloadRuntimeResources(rt: AgentRuntime, vp: DockViewport) =
   vp.printAboveDock(lines)
 
 proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArray[string] = []) =
-  ## Run an agent prompt while keeping the bottom input bar docked, animating status, and accepting live Esc / queued follow-ups.
+  ## Run an agent prompt on a background worker thread while the main thread drives
+  ## live keyboard/mouse input, rendering, status animation, and modal dialogs.
   let rt = vp.rt
   let runAbort = newAbortFlag()
-  activeRunAbort = runAbort
+  sigintAbortRequested.store(false, moRelease)
+  activeTurnRunning.store(true, moRelease)
   vp.workingStarted = getMonoTime()
 
-  # Wrap ask_question & security prompt so modal selectors cleanly suspend/resume the docked bar
+  let interactive = isInteractiveTerminal()
   let origAsk = rt.askQuestion
   let origSecPrompt = rt.security.prompt
-  if isInteractiveTerminal():
-    rt.askQuestion = proc(questions: seq[AskQuestionItem]): seq[AskQuestionAnswer] =
-      vp.suspendDock()
-      exitRawTerminalMode()
-      defer:
-        enterRawTerminalMode()
-        vp.resumeDock()
-      if origAsk.isNil: promptAskQuestionsInteractive(questions) else: origAsk(questions)
-    rt.security.prompt = proc(action: PermissionAction, target, reason: string): PermissionDecision =
-      vp.suspendDock()
-      exitRawTerminalMode()
-      defer:
-        enterRawTerminalMode()
-        vp.resumeDock()
-      if origSecPrompt.isNil: interactiveSecurityPrompt(action, target, reason)
-      else: origSecPrompt(action, target, reason)
+  let eventPrinter = makeInteractiveEventPrinter(rt.cfg.settings.hideThinkingBlock, vp)
+  let runner = startTurn(
+    rt,
+    prompt,
+    explicitFiles = explicitFiles,
+    abort = runAbort,
+    bridgeAsk = interactive,
+    bridgePermission = interactive
+  )
 
-  let prevIdleTick = rt.providerRegistry.onIdleTick
-  rt.providerRegistry.onIdleTick = proc() =
-    if sigintExitRequested.load(moAcquire):
-      runAbort.aborted = true
+  defer:
+    runAbort.aborted = true
+    discard runner.waitAndClose()
+    activeTurnRunning.store(false, moRelease)
+    sigintAbortRequested.store(false, moRelease)
+    vp.setWorkingStatus()
+    vp.activeTailLines.setLen(0)
+
+  proc handleModal(req: TurnInteraction) =
+    if req.isNil:
       return
-    # Poll non-blocking user keys while waiting on LLM SSE stream
-    while true:
-      let kevOpt = vp.pollDockKey(0)
-      if kevOpt.isNone:
-        break
+    vp.suspendDock()
+    exitRawTerminalMode()
+    defer:
+      enterRawTerminalMode()
+      vp.resumeDock()
+    case req.kind
+    of tikAskQuestion:
+      let ans = if origAsk.isNil: promptAskQuestionsInteractive(req.questions)
+        else: origAsk(req.questions)
+      runner.replyAsk(req, ans)
+    of tikPermission:
+      let dec = if origSecPrompt.isNil: interactiveSecurityPrompt(req.action, req.target, req.reason)
+        else: origSecPrompt(req.action, req.target, req.reason)
+      runner.replyPermission(req, dec)
+
+  while true:
+    for ev in runner.drainEvents():
+      eventPrinter(ev)
+
+    let modal = runner.takeInteraction()
+    if not modal.isNil:
+      handleModal(modal)
+
+    if sigintAbortRequested.load(moAcquire) or sigintExitRequested.load(moAcquire):
+      runAbort.aborted = true
+
+    if runner.isFinished():
+      for ev in runner.drainEvents():
+        eventPrinter(ev)
+      break
+
+    let waitMs = if vp.isDockedActive() and vp.paintPending:
+      max(1, min(16, (vp.nextPaint - getMonoTime()).inMilliseconds.int + 1)) else: 16
+    var kevOpt = vp.pollDockKey(waitMs)
+    while kevOpt.isSome:
       let kev = kevOpt.get
       if kev.kind == kkEof:
         runAbort.aborted = true
@@ -1405,30 +1448,18 @@ proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArr
           if shellPrefixLen(outOpt.get.text) > 0:
             vp.queuedShellCommands.add(outOpt.get.text)
           elif followUp:
-            rt.followUpQueue.add(QueuedPrompt(text: outOpt.get.text))
+            rt.enqueueFollowUp(QueuedPrompt(text: outOpt.get.text))
           else:
-            rt.steeringQueue.add(QueuedPrompt(text: outOpt.get.text))
+            rt.enqueueSteering(QueuedPrompt(text: outOpt.get.text))
       vp.redrawDock()
+      kevOpt = vp.pollDockKey(0)
 
     vp.refreshWorkingPaint()
+    vp.flushPaint()
 
-  defer:
-    rt.providerRegistry.onIdleTick = prevIdleTick
-    rt.askQuestion = origAsk
-    rt.security.prompt = origSecPrompt
-    activeRunAbort = nil
-    vp.setWorkingStatus()
-    vp.activeTailLines.setLen(0)
-
-  discard rt.runPrompt(
-    prompt,
-    explicitFiles,
-    onEvent = makeInteractiveEventPrinter(rt.cfg.settings.hideThinkingBlock, vp),
-    abort = runAbort
-  )
   vp.ed.invalidateFileCache()
 
-proc pollKeysDuringCommand(vp: DockViewport, abort: AbortFlag, deferredText: var string) =
+proc pollKeysDuringCommand(vp: DockViewport, deferredText: var string): bool =
   ## Keep the editor and Esc alive while a slow slash command is on the main
   ## thread. A submitted prompt is held aside and run after the command.
   while true:
@@ -1437,17 +1468,31 @@ proc pollKeysDuringCommand(vp: DockViewport, abort: AbortFlag, deferredText: var
       break
     let kev = kevOpt.get
     if kev.kind == kkEof:
-      abort.aborted = true
-      break
+      return true
     if (kev.kind == kkEscape and vp.ed.acKind == ackNone) or
         (kev.kind == kkCtrlC and vp.ed.currentText().len == 0):
-      abort.aborted = true
+      result = true
     else:
       let outcome = vp.handleDockKey(kev)
       if outcome.isSome and outcome.get.kind == eokSubmit and
           outcome.get.text.strip().len > 0:
         deferredText = outcome.get.text
     vp.redrawDock()
+
+proc wrapHerdrAsk(reporter: HerdrReporter, ask: AskQuestionCallback): AskQuestionCallback =
+  proc(questions: seq[AskQuestionItem]): seq[AskQuestionAnswer] =
+    let previous = reporter.state
+    reporter.report(hsBlocked)
+    defer: reporter.report(previous)
+    ask(questions)
+
+proc wrapHerdrPermission(reporter: HerdrReporter,
+                         permission: PermissionPromptCallback): PermissionPromptCallback =
+  proc(action: PermissionAction, target, reason: string): PermissionDecision =
+    let previous = reporter.state
+    reporter.report(hsBlocked)
+    defer: reporter.report(previous)
+    permission(action, target, reason)
 
 proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq[string] = @[],
                          noAltScreen = false): int =
@@ -1458,17 +1503,9 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
   let permission = rt.security.prompt
   if not reporter.isNil:
     if not ask.isNil:
-      rt.askQuestion = proc(questions: seq[AskQuestionItem]): seq[AskQuestionAnswer] =
-        let previous = reporter.state
-        reporter.report(hsBlocked)
-        defer: reporter.report(previous)
-        ask(questions)
+      rt.askQuestion = wrapHerdrAsk(reporter, ask)
     if not permission.isNil:
-      rt.security.prompt = proc(action: PermissionAction, target, reason: string): PermissionDecision =
-        let previous = reporter.state
-        reporter.report(hsBlocked)
-        defer: reporter.report(previous)
-        permission(action, target, reason)
+      rt.security.prompt = wrapHerdrPermission(reporter, permission)
   defer:
     rt.askQuestion = ask
     rt.security.prompt = permission
@@ -1522,22 +1559,30 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
 
     reporter.report(hsWorking)
     let runAbort = newAbortFlag()
-    activeRunAbort = runAbort
+    sigintAbortRequested.store(false, moRelease)
+    activeTurnRunning.store(true, moRelease)
     defer:
-      activeRunAbort = nil
+      runAbort.onIdle = nil
+      activeTurnRunning.store(false, moRelease)
+      sigintAbortRequested.store(false, moRelease)
       vp.setWorkingStatus()
       vp.activeTailLines.setLen(0)
       vp.redrawDock()
       reporter.report(hsIdle)
-    if vp.fullScreen:
-      runAbort.onIdle = proc() =
-        let key = vp.pollDockKey(0)
-        if key.isSome:
-          if key.get.kind in {kkEscape, kkCtrlC, kkEof}: runAbort.aborted = true
+    runAbort.onIdle = proc(): bool =
+      var shouldAbort = sigintAbortRequested.load(moAcquire) or sigintExitRequested.load(moAcquire)
+      if vp.fullScreen:
+        for _ in 0 ..< 16:
+          let key = vp.pollDockKey(0)
+          if key.isNone: break
+          if key.get.kind in {kkEscape, kkCtrlC, kkEof}:
+            shouldAbort = true
+            break
           elif key.get.kind notin {kkEnter, kkAltEnter}:
             discard vp.handleDockKey(key.get)
             vp.redrawDock()
         vp.refreshWorkingPaint()
+      shouldAbort
 
     let commandLines = stripAnsi(command).split('\n')
     var header = @["  " & styleTool("$ " & commandLines[0])]
@@ -1615,8 +1660,14 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         discard tryRunShell(command)
     else:
       let runAbort = newAbortFlag()
-      activeRunAbort = runAbort
-      defer: activeRunAbort = nil
+      sigintAbortRequested.store(false, moRelease)
+      activeTurnRunning.store(true, moRelease)
+      runAbort.onIdle = proc(): bool =
+        sigintAbortRequested.load(moAcquire) or sigintExitRequested.load(moAcquire)
+      defer:
+        runAbort.onIdle = nil
+        activeTurnRunning.store(false, moRelease)
+        sigintAbortRequested.store(false, moRelease)
       discard rt.runPrompt(prompt, explicitFiles,
         onEvent = makeInteractiveEventPrinter(rt.cfg.settings.hideThinkingBlock), abort = runAbort)
     let receipt = formatUsageReceipt(usageDelta(rt.session.totalUsage, usageBefore),
@@ -1671,12 +1722,15 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       let ev = event.get
       if ev.kind == kkCtrlG and not ed.searchingHistory():
         suspendEditor()
+        if vp.fullScreen: exitFullScreen()
         try: discard ed.handleKeyEvent(ev, allowExternalEditor = true)
-        finally: resumeEditor()
+        finally:
+          if vp.fullScreen: enterFullScreen()
+          resumeEditor()
         continue
       let outcome = vp.handleDockKey(ev)
       if outcome.isSome: return outcome.get
-      sigintCount = 0
+      sigintCount.store(0, moRelease)
       vp.redrawDock()
 
   while true:
@@ -1693,14 +1747,14 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       vp.suspendDock()
       break
     of eokCancel:
-      inc sigintCount
-      if sigintCount >= 2:
+      let count = sigintCount.fetchAdd(1, moAcquireRelease) + 1
+      if count >= 2:
         vp.suspendDock()
         return 130
       vp.printAboveDock(styleMuted("  (Press Ctrl+C again or Ctrl+D to exit)"))
       continue
     of eokSubmit:
-      sigintCount = 0
+      sigintCount.store(0, moRelease)
 
     let rawInput = outcome.text
     let trimmed = rawInput.strip()
@@ -1742,8 +1796,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.setWorkingStatus("Reading diff")
           vp.redrawDock()
           vp.flushPaint(immediate = true)
-          handleWorkspaceDiff(vp, diffAbort, proc() =
-            pollKeysDuringCommand(vp, diffAbort, deferredDiff)
+          handleWorkspaceDiff(vp, diffAbort, proc(): bool =
+            result = pollKeysDuringCommand(vp, deferredDiff)
             vp.refreshWorkingPaint())
           vp.setWorkingStatus()
           if diffAbort.aborted:
@@ -1805,15 +1859,17 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           for lv in availLevels:
             let curTag = if lv == rt.thinkingLevel: " [current]" else: ""
             opts.add(QuestionOption(label: $lv & curTag, description: "Set reasoning effort to " & $lv))
-          let ans = promptQuestionWidget(AskQuestionItem(
-            id: "thinking",
-            header: "Thinking",
-            question: "Choose reasoning effort level for " & rt.currentModel.id & ":",
-            options: opts,
-            multiSelect: false,
-            allowOther: false
-          ))
-          resumeEditor()
+          let ans = try:
+              promptQuestionWidget(AskQuestionItem(
+                id: "thinking",
+                header: "Thinking",
+                question: "Choose reasoning effort level for " & rt.currentModel.id & ":",
+                options: opts,
+                multiSelect: false,
+                allowOther: false
+              ))
+            finally:
+              resumeEditor()
           if not ans.cancelled and ans.selected.len > 0:
             let rawLv = ans.selected[0].split(' ')[0]
             let res = opSetThinkingLevel(rt, rawLv)
@@ -1821,15 +1877,21 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       of "/login":
         let prov = if arg.len > 0: arg else: rt.currentModel.provider
         suspendEditor()
-        stdout.write("  " & styleBrand("Enter API key for '" & prov & "' (or !command / $ENV_VAR): "))
-        stdout.flushFile()
-        var k = ""
-        if readTerminalLine(k) and k.strip().len > 0:
-          saveApiKeyCredential(rt.cfg.agentDir, prov, k.strip())
-          rt.cfg.auth = loadAuthFile(rt.cfg.agentDir / "auth.json", rt.cfg.diagnostics)
-          ed.modelItems = buildModelAutocompleteItems(rt)
-          stdout.writeLine("  " & styleSuccess("✓ Saved credential for '" & prov & "' in " & (rt.cfg.agentDir / "auth.json")))
-        resumeEditor()
+        var savedMsg = ""
+        try:
+          stdout.write("  " & styleBrand("Enter API key for '" & prov & "' (or !command / $ENV_VAR): "))
+          stdout.flushFile()
+          var k = ""
+          if readSecretTerminalLine(k) and k.strip().len > 0:
+            saveApiKeyCredential(rt.cfg.agentDir, prov, k.strip())
+            rt.cfg.auth = loadAuthFile(rt.cfg.agentDir / "auth.json", rt.cfg.diagnostics)
+            rt.refreshStatusSnapshot()
+            ed.modelItems = buildModelAutocompleteItems(rt)
+            savedMsg = "  " & styleSuccess("✓ Saved credential for '" & prov & "' in " & (rt.cfg.agentDir / "auth.json"))
+        finally:
+          resumeEditor()
+        if savedMsg.len > 0:
+          vp.printAboveDock(savedMsg)
       of "/logout":
         let prov = if arg.len > 0: arg else: rt.currentModel.provider
         if removeStoredCredential(rt.cfg.agentDir, prov):
@@ -1962,13 +2024,15 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.printAboveDock("  " & styleMuted("Session tree is empty."))
         else:
           suspendEditor()
-          var opts: seq[QuestionOption] = @[]
-          for item in items:
-            let indent = "  ".repeat(min(6, item.depth))
-            let leafTag = if item.isCurrentLeaf: " ← current" elif item.isActivePath: " ●" else: ""
-            opts.add(QuestionOption(label: indent & "[" & item.entryId & "] " & item.roleLabel & leafTag, description: item.preview))
-          let chosen = selectSearchableOption("Session tree", opts)
-          resumeEditor()
+          let chosen = try:
+            var opts: seq[QuestionOption] = @[]
+            for item in items:
+              let indent = "  ".repeat(min(6, item.depth))
+              let leafTag = if item.isCurrentLeaf: " ← current" elif item.isActivePath: " ●" else: ""
+              opts.add(QuestionOption(label: indent & "[" & item.entryId & "] " & item.roleLabel & leafTag, description: item.preview))
+            selectSearchableOption("Session tree", opts)
+          finally:
+            resumeEditor()
           if chosen >= 0:
             let res = opBranchTo(rt, items[chosen].entryId)
             if not res.ok:
@@ -1977,22 +2041,115 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
               vp.restoreTranscript()
               vp.printAboveDock("  " & styleSuccess("✓ Switched branch leaf to ") & styleBold(items[chosen].entryId))
       of "/rewind":
+        let rewindParts = arg.strip().splitWhitespace()
+        let firstWord = if rewindParts.len > 0: rewindParts[0].toLowerAscii() else: ""
+        let forceRecover = "--force" in rewindParts
+        proc runJournalRecovery(action: string): bool =
+          case action
+          of "clear":
+            if opClearRewindJournal(rt):
+              vp.printAboveDock("  " & styleSuccess("✓ Cleared pending rewind journal."))
+            else:
+              vp.printAboveDock("  " & styleMuted("No pending rewind journal."))
+            true
+          of "resume", "retry", "rollback", "abort":
+            let mode = if action in ["resume", "retry"]: rrmResume else: rrmRollback
+            let recRes = opRecoverRewindJournal(rt, mode, force = forceRecover)
+            if not recRes.ok:
+              vp.printAboveDock("  " & styleError("✗ " & recRes.error))
+            else:
+              let res = recRes.value
+              for file in res.files:
+                vp.printAboveDock("  " & $file.status & "  " & file.displayPath &
+                  (if file.reason.len > 0: " — " & file.reason else: ""))
+              if res.errorMessage.len > 0:
+                vp.printAboveDock("  " & styleError("✗ " & res.errorMessage))
+              elif mode == rrmResume and res.branchMoved:
+                vp.restoreTranscript()
+                vp.printAboveDock("  " & styleSuccess("✓ Resumed rewind to ") & styleBold(res.targetEntryId))
+              elif mode == rrmRollback:
+                vp.printAboveDock("  " & styleSuccess("✓ Rolled back partial rewind and cleared journal."))
+            true
+          else:
+            false
+
+        if firstWord in ["resume", "retry", "rollback", "abort", "clear"]:
+          discard runJournalRecovery(firstWord)
+          continue
+        if firstWord == "recover":
+          let sub = if rewindParts.len >= 2: rewindParts[1].toLowerAscii() else: ""
+          if sub.len > 0 and runJournalRecovery(sub):
+            continue
+          let journal = opGetRewindJournal(rt)
+          if not journal.pending:
+            vp.printAboveDock("  " & styleMuted("No pending rewind journal."))
+            continue
+          suspendEditor()
+          let choice = try:
+            promptQuestionWidget(AskQuestionItem(
+              id: "rewind_recover",
+              header: "Rewind Recovery",
+              question: "Pending rewind journal (" & journal.status & ", target " & journal.targetEntryId & "). How would you like to reconcile?",
+              options: @[
+                QuestionOption(label: "Resume", description: "Retry remaining files and move branch to " & journal.targetEntryId),
+                QuestionOption(label: "Rollback", description: "Restore partially moved files back to pre-rewind state"),
+                QuestionOption(label: "Clear", description: "Dismiss journal without changing files"),
+                QuestionOption(label: "Cancel", description: "Do nothing")
+              ],
+              multiSelect: false,
+              allowOther: false
+            ))
+          finally:
+            resumeEditor()
+          if not choice.cancelled and choice.selected.len > 0:
+            discard runJournalRecovery(choice.selected[0].toLowerAscii())
+          continue
+
         var targetId = arg.strip()
         if targetId.len == 0:
+          let pending = opGetRewindJournal(rt)
+          if pending.pending:
+            suspendEditor()
+            let choice = try:
+              promptQuestionWidget(AskQuestionItem(
+                id: "rewind_pending",
+                header: "Pending Rewind",
+                question: "A previous rewind did not finish (" & pending.status & ", target " & pending.targetEntryId & ").",
+                options: @[
+                  QuestionOption(label: "Resume", description: "Finish the interrupted rewind"),
+                  QuestionOption(label: "Rollback", description: "Undo partially moved files"),
+                  QuestionOption(label: "Clear", description: "Clear journal and pick a new rewind target"),
+                  QuestionOption(label: "Cancel", description: "Do nothing")
+                ],
+                multiSelect: false,
+                allowOther: false
+              ))
+            finally:
+              resumeEditor()
+            if choice.cancelled or choice.selected.len == 0 or choice.selected[0] == "Cancel":
+              continue
+            let chosenAction = choice.selected[0].toLowerAscii()
+            if chosenAction in ["resume", "rollback"]:
+              discard runJournalRecovery(chosenAction)
+              continue
+            elif chosenAction == "clear":
+              discard runJournalRecovery("clear")
           let treeItems = rt.session.buildSessionTreeItems()
           if treeItems.len == 0:
             vp.printAboveDock("  " & styleMuted("Session tree is empty."))
             continue
           suspendEditor()
-          var opts: seq[QuestionOption] = @[]
-          for item in treeItems:
-            let indent = "  ".repeat(min(6, item.depth))
-            let leafTag = if item.isCurrentLeaf: " ← current" elif item.isActivePath: " ●" else: ""
-            opts.add(QuestionOption(
-              label: indent & "[" & item.entryId & "] " & item.roleLabel & leafTag,
-              description: item.preview))
-          let chosen = selectSearchableOption("Rewind conversation and files", opts)
-          resumeEditor()
+          let chosen = try:
+            var opts: seq[QuestionOption] = @[]
+            for item in treeItems:
+              let indent = "  ".repeat(min(6, item.depth))
+              let leafTag = if item.isCurrentLeaf: " ← current" elif item.isActivePath: " ●" else: ""
+              opts.add(QuestionOption(
+                label: indent & "[" & item.entryId & "] " & item.roleLabel & leafTag,
+                description: item.preview))
+            selectSearchableOption("Rewind conversation and files", opts)
+          finally:
+            resumeEditor()
           if chosen < 0:
             continue
           targetId = treeItems[chosen].entryId
@@ -2013,19 +2170,21 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         for skipped in plan.skipped:
           vp.printAboveDock("  " & styleWarning("skip  " & skipped))
         suspendEditor()
-        let confirm = promptQuestionWidget(AskQuestionItem(
-          id: "rewind_confirm",
-          header: "Rewind",
-          question: "Move the conversation branch and restore tracked files? " &
-            "Files changed outside Ni are left alone.",
-          options: @[
-            QuestionOption(label: "Rewind", description: "Apply this rewind"),
-            QuestionOption(label: "Cancel", description: "Do nothing")
-          ],
-          multiSelect: false,
-          allowOther: false
-        ))
-        resumeEditor()
+        let confirm = try:
+          promptQuestionWidget(AskQuestionItem(
+            id: "rewind_confirm",
+            header: "Rewind",
+            question: "Move the conversation branch and restore tracked files? " &
+              "Files changed outside Ni are left alone.",
+            options: @[
+              QuestionOption(label: "Rewind", description: "Apply this rewind"),
+              QuestionOption(label: "Cancel", description: "Do nothing")
+            ],
+            multiSelect: false,
+            allowOther: false
+          ))
+        finally:
+          resumeEditor()
         if confirm.cancelled or confirm.selected.len == 0 or confirm.selected[0] != "Rewind":
           continue
         let rwRes = opRewindSession(rt, targetId, moveFiles = true)
@@ -2160,15 +2319,17 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
               if item.roleLabel in ["user", "assistant"]:
                 opts.add(QuestionOption(label: "[" & item.entryId & "] " & item.roleLabel, description: item.preview))
                 entryIds.add(item.entryId)
-            let ans = promptQuestionWidget(AskQuestionItem(
-              id: "fork_entry",
-              header: "Fork Session",
-              question: "Fork into a new session from which point?",
-              options: opts,
-              multiSelect: false,
-              allowOther: false
-            ))
-            resumeEditor()
+            let ans = try:
+              promptQuestionWidget(AskQuestionItem(
+                id: "fork_entry",
+                header: "Fork Session",
+                question: "Fork into a new session from which point?",
+                options: opts,
+                multiSelect: false,
+                allowOther: false
+              ))
+            finally:
+              resumeEditor()
             if ans.cancelled or ans.selected.len == 0:
               continue
             for i, opt in opts.pairs:
@@ -2193,8 +2354,10 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.printAboveDock("  " & styleBrand("No saved sessions found for this workspace."))
         else:
           suspendEditor()
-          let chosen = pickSavedSession(sessions)
-          resumeEditor()
+          let chosen = try:
+            pickSavedSession(sessions)
+          finally:
+            resumeEditor()
           if chosen >= 0:
             let swRes = opSwitchSession(rt, sessions[chosen].filePath)
             if swRes.ok:
@@ -2213,10 +2376,14 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         vp.flushPaint(immediate = true)
         let compactAbort = newAbortFlag()
         var deferredCompact = ""
-        compactAbort.onIdle = proc() =
+        compactAbort.onIdle = proc(): bool =
+          var shouldAbort = sigintAbortRequested.load(moAcquire) or sigintExitRequested.load(moAcquire)
           if vp.fullScreen:
-            pollKeysDuringCommand(vp, compactAbort, deferredCompact)
+            if pollKeysDuringCommand(vp, deferredCompact):
+              shouldAbort = true
           vp.refreshWorkingPaint()
+          shouldAbort
+        defer: compactAbort.onIdle = nil
         let res = opCompactSession(rt, abort = compactAbort)
         vp.setWorkingStatus()
         if compactAbort.aborted:

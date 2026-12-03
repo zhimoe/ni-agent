@@ -1,7 +1,7 @@
 # Portable session + file-snapshot checkpoints (directory bundles).
 
 import std/[json, options, os, sets, strutils, tempfiles, times]
-import ./[types, config, session, file_snapshots, sha256, release_info, utf8, redaction, storage_paths]
+import ./[types, config, trust, session, file_snapshots, sha256, release_info, utf8, redaction, storage_paths]
 
 const
   CheckpointFormat* = "ni-checkpoint"
@@ -179,6 +179,51 @@ proc sessionIdsIn(path: string): HashSet[string] =
     except CatchableError:
       discard
 
+proc isSafeSessionId(id: string): bool =
+  if id.len == 0 or id.len > 128:
+    return false
+  if id == "." or id == ".." or ".." in id:
+    return false
+  for ch in id:
+    if ch in {'/', '\\', '\0', ':', '*', '?', '"', '<', '>', '|'}:
+      return false
+  true
+
+proc validateAndRewriteIndex(sourceIndex, destIndex, targetCwd: string) =
+  let sec = newSecurityPolicy(targetCwd, "", smBalanced)
+  var cleanedLines: seq[string] = @[]
+  for rawLine in readFile(sourceIndex).splitLines():
+    let line = rawLine.strip()
+    if line.len == 0:
+      continue
+    let node = try: parseJson(line)
+      except CatchableError:
+        raise newException(CheckpointError, "Corrupt checkpoint snapshot index JSON.")
+    if node.kind != JObject:
+      raise newException(CheckpointError, "Invalid checkpoint snapshot index record.")
+    let rel = node{"rel"}.getStr("").replace('\\', '/')
+    if rel.len == 0 or rel.startsWith("/") or isAbsolute(rel) or
+        rel == ".." or rel.startsWith("../") or "/../" in rel or rel.endsWith("/.."):
+      raise newException(CheckpointError, "Invalid snapshot relative path in checkpoint: " & rel)
+    let resolved = normalizedPath(targetCwd / rel)
+    if not isPathWithinDir(targetCwd, resolved) or isGitInternalPath(resolved) or isGitInternalPath(rel):
+      raise newException(CheckpointError, "Disallowed snapshot path in checkpoint: " & rel)
+    let (sensitive, _) = sec.isSensitivePath(resolved)
+    if sensitive:
+      raise newException(CheckpointError, "Sensitive snapshot path in checkpoint: " & rel)
+    let beforeHash = node{"before"}.getStr("")
+    let afterHash = node{"after"}.getStr("")
+    if beforeHash.len > 0 and not isValidBlobHash(beforeHash):
+      raise newException(CheckpointError, "Invalid snapshot before hash in checkpoint.")
+    if afterHash.len > 0 and not isValidBlobHash(afterHash):
+      raise newException(CheckpointError, "Invalid snapshot after hash in checkpoint.")
+    node["path"] = %resolved
+    node["rel"] = %rel
+    if node.hasKey("mode") and node["mode"].kind == JInt:
+      node["mode"] = %(node["mode"].getInt(0) and 0o777)
+    cleanedLines.add(encodeJsonUtf8(node))
+  writeFile(destIndex, if cleanedLines.len > 0: cleanedLines.join("\n") & "\n" else: "")
+
 proc uniqueSessionPath(sessionsRoot, cwd, id: string): string =
   let bucket = sessionsRoot / sanitizeCwdBucket(cwd)
   createStorageDir(bucket)
@@ -198,8 +243,8 @@ proc importCheckpoint*(dir, sessionsRoot, targetCwd: string, force = false): Che
     raise newException(CheckpointError, "Missing session.jsonl in " & dir)
   let header = readSessionHeader(sourceSession)
   result.originalSessionId = header{"id"}.getStr("")
-  if result.originalSessionId.len == 0:
-    raise newException(CheckpointError, "Checkpoint session header has no id.")
+  if not isSafeSessionId(result.originalSessionId):
+    raise newException(CheckpointError, "Checkpoint session header has an invalid id.")
   result.sessionId = result.originalSessionId
   let existing = findSessionByExactId(sessionsRoot, targetCwd, result.sessionId)
   if existing.isSome:
@@ -220,39 +265,48 @@ proc importCheckpoint*(dir, sessionsRoot, targetCwd: string, force = false): Che
   newHeader["cwd"] = %targetCwd
   let newRaw = encodeJsonUtf8(newHeader) & "\n" & rest
   let dest = uniqueSessionPath(sessionsRoot, targetCwd, result.sessionId)
-  writeFile(storagePath(dest), newRaw)
   result.sessionPath = dest
 
-  let filesDir = dir / "files"
-  if dirExists(storagePath(filesDir)):
-    let destFiles = dest & ".files"
-    createStorageDir(destFiles / "blobs")
-    let sourceIndex = storagePath(filesDir / "index.jsonl")
-    if fileExists(sourceIndex):
-      copyFile(sourceIndex, storagePath(destFiles / "index.jsonl"))
-    let blobsDir = storagePath(filesDir / "blobs")
-    if dirExists(blobsDir):
-      for kind, path in walkDir(blobsDir):
-        if kind != pcFile:
-          continue
-        let name = extractFilename(path)
-        let data = readFile(path)
-        if name.len != 64 or sha256Hex(data) != name:
-          raise newException(CheckpointError, "Corrupt checkpoint blob: " & name)
-        writeFile(storagePath(destFiles / "blobs" / name), data)
+  try:
+    writeFile(storagePath(dest), newRaw)
+    let filesDir = dir / "files"
+    if dirExists(storagePath(filesDir)):
+      let destFiles = dest & ".files"
+      createStorageDir(destFiles / "blobs")
+      let sourceIndex = storagePath(filesDir / "index.jsonl")
+      if fileExists(sourceIndex):
+        validateAndRewriteIndex(sourceIndex, storagePath(destFiles / "index.jsonl"), targetCwd)
+      let blobsDir = storagePath(filesDir / "blobs")
+      if dirExists(blobsDir):
+        for kind, path in walkDir(blobsDir):
+          if kind != pcFile:
+            continue
+          let name = extractFilename(path)
+          let data = readFile(path)
+          if not isValidBlobHash(name) or sha256Hex(data) != name:
+            raise newException(CheckpointError, "Corrupt checkpoint blob: " & name)
+          writeFile(storagePath(destFiles / "blobs" / name), data)
 
-  let leafPath = storagePath(dir / "session.jsonl.leaf")
-  if fileExists(leafPath):
+    let leafPath = storagePath(dir / "session.jsonl.leaf")
+    if fileExists(leafPath):
+      try:
+        var leaf = parseFile(leafPath)
+        let leafId = leaf{"leafId"}.getStr("")
+        let ids = sessionIdsIn(dest)
+        if leafId.len == 0 or leafId in ids:
+          leaf["lastEntryId"] = %lastEntryId(newRaw)
+          leaf["size"] = %newRaw.len
+          writeJsonAtomic(dest & ".leaf", leaf)
+      except CatchableError:
+        discard
+  except CatchableError:
     try:
-      var leaf = parseFile(leafPath)
-      let leafId = leaf{"leafId"}.getStr("")
-      let ids = sessionIdsIn(dest)
-      if leafId.len == 0 or leafId in ids:
-        leaf["lastEntryId"] = %lastEntryId(newRaw)
-        leaf["size"] = %newRaw.len
-        writeJsonAtomic(dest & ".leaf", leaf)
+      if fileExists(storagePath(dest)): removeFile(storagePath(dest))
+      if fileExists(storagePath(dest & ".leaf")): removeFile(storagePath(dest & ".leaf"))
+      if dirExists(storagePath(dest & ".files")): removeDir(storagePath(dest & ".files"))
     except CatchableError:
       discard
+    raise
 
 proc checkpointEntries*(dir: string): JsonNode =
   ## Read a checkpoint manifest for diagnostics/CLI output.

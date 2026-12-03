@@ -1,6 +1,6 @@
 # Comprehensive unit & E2E tests for TUI width/wrapping, InputEditor, Markdown/Syntax renderer, Gemini SSE, Prompt Templates, Fuzzy Edit, Session Tree/Export, and `--mode rpc`.
 
-import std/[json, options, os, osproc, streams, strutils, tables, unittest]
+import std/[json, options, os, osproc, sequtils, streams, strutils, tables, unittest]
 import ../src/ni/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, terminal_io, keybindings, editor, markdown, viewport, tui, session_ops, rewind]
 
 proc readRpcOutput(stream: Stream): string =
@@ -1190,3 +1190,70 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check forkRes.ok and forkRes.value.sessionId != sm.id
     let stats = opGetSessionStats(rt)
     check stats["sessionId"].getStr() == forkRes.value.sessionId
+
+  test "Unicode ZWJ/FE0F widths, Markdown comment preservation in code, Transcript setTail clamp, and cyclic session trees":
+    check visibleWidth("👩‍💻") == 2
+    check visibleWidth("👍🏽") == 2
+    check visibleWidth("✅") == 2
+    check visibleWidth("⚠️") == 2
+
+    # truncateVisible, wrapAnsiText, and selectScreenCells must stay cluster-consistent with visibleWidth
+    let emojiStr = "A👩‍💻👍🏽⚠️B"
+    check visibleWidth(emojiStr) == 8
+    let trunc4 = truncateVisible(emojiStr, 4, ellipsis = "…")
+    check visibleWidth(trunc4) <= 4
+    check "👩‍💻" in trunc4
+    check "👍" notin trunc4
+    let wrappedEmoji = wrapAnsiText(emojiStr, 4)
+    for wl in wrappedEmoji:
+      check visibleWidth(wl) <= 4
+    check wrappedEmoji.join("") == emojiStr
+    check selectScreenCells("A👩‍💻B", 1, 3) == "👩‍💻"
+
+    # Fullscreen streaming markdown (maxErasableLines = 0) must keep all lines of oversized non-code blocks visible
+    let fsStream = newStreamMarkdownRenderer(48)
+    let bigTable = "| A | B |\n| --- | --- |\n" & "| one | two |\n".repeat(25)
+    let fsStep = fsStream.stepStreamMarkdown(bigTable, maxErasableLines = 0)
+    check fsStep.committedLines.len == 0
+    check fsStep.activeTailLines.len == renderMarkdown(bigTable, 48).len
+
+    # Editor @file indexing must survive circular directory symlinks
+    when not defined(windows):
+      let symRoot = getTempDir() / ("ni_sym_loop_" & $nowUnixMs())
+      createDir(symRoot / "sub")
+      writeFile(symRoot / "sub" / "hello.txt", "hi")
+      createSymlink(symRoot, symRoot / "sub" / "loop")
+      defer: removeDir(symRoot)
+      let ed = newInputEditor(symRoot, "")
+      ed.setText("@hello")
+      ed.refreshAutocomplete()
+      check ed.acItems.len >= 1
+      check ed.acItems.anyIt("hello.txt" in it.display)
+
+    let md = "before <!-- hidden --> after\n```html\n<!-- kept in fence -->\n```\ninline `<!-- kept inline -->` end"
+    let stripped = stripMarkdownHtmlComments(md)
+    check "hidden" notin stripped
+    check "<!-- kept in fence -->" in stripped
+    check "<!-- kept inline -->" in stripped
+
+    let tr = newTranscript()
+    discard tr.beginSegment(segAssistant, "Reply")
+    tr.addLines(["a", "b", "c", "d"])
+    tr.setTail(["t1", "t2", "t3", "t4"])
+    tr.scrollUp = 1
+    tr.setTail([])
+    check tr.scrollUp >= 0
+
+    let sm = newSessionManager(getTempDir(), "", persist = false)
+    defer: sm.close()
+    sm.entries = @[
+      SessionEntry(id: "a", parentId: "b", kind: sekMessage, message: newUserMessage("one")),
+      SessionEntry(id: "b", parentId: "a", kind: sekMessage, message: newUserMessage("two"))
+    ]
+    sm.indexById["a"] = 0
+    sm.indexById["b"] = 1
+    let items = sm.buildSessionTreeItems()
+    check items.len == 2
+    let treeJson = sm.sessionTreeToJson()
+    check treeJson.kind == JArray
+    check ($treeJson).len > 0

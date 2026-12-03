@@ -29,6 +29,10 @@ proc reportInBackground(context: ReporterContext) {.thread.} =
       let child = startProcess(context.binary, args = args, options = {poStdErrToStdOut})
       defer: child.close()
       discard child.waitForExit(timeout = 350)
+      if child.peekExitCode() == -1:
+        try: child.kill()
+        except CatchableError: discard
+        discard child.waitForExit(timeout = 500)
     except CatchableError:
       discard
     if state == hsRelease: break

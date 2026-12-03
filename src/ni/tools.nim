@@ -1,11 +1,11 @@
 # Built-in coding agent tools (read, write, edit, bash, powershell, grep, find, ls, ask_question, tool_search).
 
-import std/[algorithm, base64, json, monotimes, options, os, osproc, sets, streams, strtabs, strutils, tables, times]
+import std/[algorithm, base64, json, monotimes, options, os, osproc, sets, streams, strtabs, strutils, tables, tempfiles, times]
 when defined(windows):
   import std/winlean
 else:
   import std/posix
-import ./[types, config, trust, provider, utf8]
+import ./[types, config, trust, provider, utf8, redaction]
 
 const
   DefaultMaxLines* = 2000
@@ -208,7 +208,10 @@ proc runProcessCapture*(
   if not timedOut and not wasAborted:
     code = p.waitForExit()
   else:
-    discard p.peekExitCode()
+    discard p.waitForExit(timeout = 1000)
+    if p.peekExitCode() == -1:
+      killProcessTree(p)
+      discard p.waitForExit(timeout = 500)
   if pending.len > 0:
     onOutput(pending)
 
@@ -245,13 +248,27 @@ proc truncateHead*(text: string, maxLines = DefaultMaxLines, maxBytes = DefaultM
 
   (outLines.join("\n"), true, outLines.len, totalLines, totalBytes)
 
-proc saveFullOutputTemp*(prefix, content: string): string =
-  ## Save large command/MCP output to a temporary file and return its path.
+proc saveFullOutputTemp*(prefix, content: string, redact = true): string =
+  ## Save large command/MCP output to a private temporary file and return its path.
   try:
-    let dir = getTempDir() / "ni-output"
+    let dir = when defined(posix):
+      getTempDir() / ("ni-output-" & $getuid())
+    else:
+      getTempDir() / "ni-output"
     createDir(dir)
-    let path = dir / (prefix & "-" & $nowUnixMs() & ".log")
-    writeFile(path, content)
+    when defined(posix):
+      try: setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
+      except OSError: discard
+    let (f, path) = createTempFile(prefix & "-", ".log", dir)
+    try:
+      when defined(posix):
+        try: setFilePermissions(path, {fpUserRead, fpUserWrite})
+        except OSError: discard
+      let payload = if redact: redactSecrets(content).text else: content
+      f.write(payload)
+      f.flushFile()
+    finally:
+      f.close()
     return path
   except CatchableError:
     return ""
@@ -881,6 +898,10 @@ proc shouldSkipWalkDir(name: string): bool =
 
 proc walkProjectFilesPureNim(searchRoot, pattern: string, maxResults: int, ctx: ToolContext): seq[string] =
   var stack: seq[string] = @[searchRoot]
+  var visitedDirs = initHashSet[string]()
+  let rootCanon = safeCanonicalPath(searchRoot)
+  if rootCanon.len > 0:
+    visitedDirs.incl(rootCanon)
   while stack.len > 0 and result.len < maxResults:
     if ctx.abort.pollAbort():
       break
@@ -894,7 +915,10 @@ proc walkProjectFilesPureNim(searchRoot, pattern: string, maxResults: int, ctx: 
         let name = extractFilename(p)
         if kind in {pcDir, pcLinkToDir}:
           if not shouldSkipWalkDir(name):
-            subDirs.add(p)
+            let canon = safeCanonicalPath(p)
+            if canon.len > 0 and canon notin visitedDirs:
+              visitedDirs.incl(canon)
+              subDirs.add(p)
         elif kind in {pcFile, pcLinkToFile}:
           files.add(p)
     except CatchableError:

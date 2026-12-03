@@ -199,12 +199,14 @@ proc runSubagentWorker*(): int =
     let started = getMonoTime()
     let timeoutSeconds = if request.timeoutSeconds > 0: request.timeoutSeconds else: SubagentRunSeconds
     var timedOut = false
-    abort.onIdle = proc() =
+    abort.onIdle = proc(): bool =
       if parentClosed.load(moAcquire):
-        abort.aborted = true
-      elif (getMonoTime() - started).inSeconds >= timeoutSeconds:
+        return true
+      if (getMonoTime() - started).inSeconds >= timeoutSeconds:
         timedOut = true
-        abort.aborted = true
+        return true
+      false
+    defer: abort.onIdle = nil
     var turns = 0
     let reply = rt.runPrompt(task, abort = abort, literalPrompt = true,
       onEvent = proc(ev: AgentEvent) =
@@ -214,7 +216,6 @@ proc runSubagentWorker*(): int =
         of aekAssistantEnd:
           sendFrame(%*{"type": "usage", "turns": turns, "usage": toJson(sm.totalUsage)})
         else: discard)
-    abort.onIdle = nil
     if parentClosed.load(moAcquire):
       break
 

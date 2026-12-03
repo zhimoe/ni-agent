@@ -98,7 +98,7 @@ proc addLines*(t: Transcript, newLines: openArray[string]) =
 proc setTail*(t: Transcript, tailLines: openArray[string]) =
   ## Replace the live tail rows of the current segment without moving a scrolled-up view.
   if t.scrollUp > 0:
-    t.scrollUp += tailLines.len - t.tail.len
+    t.scrollUp = max(0, t.scrollUp + tailLines.len - t.tail.len)
   t.tail = @tailLines
   t.tailSeg = t.segments.high
 

@@ -4,7 +4,7 @@ Ni is a terminal coding agent written in Nim. It streams model responses, runs w
 
 ## Build and run
 
-Use Nim 2.0 or later. The project has been tested with Nim 2.4.2. Build and run from the repository root on macOS or Linux.
+Use Nim 2.4 or later (required for `--mm:yrc`). The project has been tested with Nim 2.4.2. Build and run from the repository root on macOS or Linux.
 
 ```sh
 nim c -d:release -o:ni src/ni.nim
@@ -98,11 +98,14 @@ ni rewind <entry-id>                    # conversation + tracked files
 ni rewind <entry-id> --dry-run          # preview restored/deleted files
 ni rewind <entry-id> --no-files         # move the conversation only
 ni rewind <entry-id> --force            # also overwrite files you changed since
+ni rewind recover status                # inspect an unfinished rewind journal
+ni rewind recover resume                # finish an interrupted rewind
+ni rewind recover rollback              # restore partially moved files and clear journal
 ni checkpoint export <session> <dir>    # session + file snapshots
 ni checkpoint import <dir>              # resume on another machine/workspace
 ```
 
-Inside the TUI, `/rewind [entry-id]` opens the same flow and asks for confirmation. Files changed by you after Ni wrote them are skipped and reported; `--force` overrides that. If a file restore or deletion fails, Ni leaves the conversation branch unchanged and keeps the rewind journal for inspection. Snapshots live beside the JSONL in `<session>.jsonl.files/`, so the Pi session format stays unchanged. RPC clients can use `rewind`, `get_rewind_plan`, `get_rewind_journal`, and `clear_rewind_journal`.
+Inside the TUI, `/rewind [entry-id]` opens the same flow and asks for confirmation (use `/rewind resume`, `/rewind rollback`, `/rewind clear`, or `/rewind recover` to reconcile an unfinished journal). Files changed by you after Ni wrote them are skipped and reported; `--force` overrides that. If a file restore or deletion fails, Ni leaves the conversation branch unchanged and keeps the rewind journal for inspection. Snapshots live beside the JSONL in `<session>.jsonl.files/`, so the Pi session format stays unchanged. RPC clients can use `rewind`, `get_rewind_plan`, `get_rewind_journal`, `recover_rewind_journal`, and `clear_rewind_journal`.
 
 ### Editors and HTTP
 

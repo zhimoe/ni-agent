@@ -14,6 +14,9 @@
 
 ## 本次修复
 
+- 新增挂起 rewind journal 的一键恢复与回滚闭环（`ni rewind recover [status|resume|rollback|clear]`、TUI `/rewind resume|rollback|clear|recover`、RPC `recover_rewind_journal` 与 HTTP `POST /rewind/journal`）。
+- `serve.nim` 会话关闭改为非阻塞异步等待 worker 及活跃 SSE/RPC 调用退出后再释放 `commands` 通道与锁，避免阻塞事件循环或泄漏 OS 句柄。
+- 新增不完整工具事务自动恢复（重载时自动补齐缺失的 `toolResult` 并报诊断，下一轮提交前自动落盘修复）；新增 `turn_runner.nim` 将 TUI/RPC/ACP 执行循环与阻塞 I/O 解耦并移除 `ProviderRegistry.onIdleTick`；同轮连续内置只读工具（`read`/`ls`/`find`/`grep`）支持并发执行并按原顺序提交。
 - 抽取跨前端共享的 `session_ops.nim` 操作层并接入 TUI、RPC、HTTP、ACP 与 SDK；`AbortFlag` 原子化，`serve.nim` 所有会话读写均串行路由到单写者工作线程，修复 `/v1/models` 多会话重复返回，并在 SSE 队列溢出或旧游标超出历史窗口时推送 `resync_required`。
 - 回退遇到单文件恢复/删除失败（含目标变为目录）时不再移动会话游标，按逐文件结果写入 `partial_failure` journal，并通过 CLI/TUI/RPC/HTTP 提供 journal 查询与清理；TUI 双击 Ctrl+C 与子 Agent worker 遇父进程 EOF 改为优雅退出以执行 `defer` 清理。
 - 全屏 `Transcript` 增加 20,000 行有界裁剪，`SessionManager.buildActiveContext` 按 revision 缓存，`summarizeSessionFile` 改为逐行流式扫描与 `(mtime, size)` 缓存。
@@ -26,7 +29,7 @@
 
 | 环境 | 结果 |
 | --- | --- |
-| macOS ARM64 · Nim 2.4.2 | `nimble test` 通过 106 个用例，七组独立回归（HTTP/SSE、PTY 滚动、PTY 回退、ACP、子 Agent、进阶子 Agent、Goal/hooks）通过。ARM64 与 x64 发行版启动、ACP 与 HTTP/SSE 通过，x64 通过 Rosetta 运行。 |
+| macOS ARM64 · Nim 2.4.2 | `nimble test` 通过 111 个用例，七组独立回归（HTTP/SSE、PTY 滚动、PTY 回退、ACP、子 Agent、进阶子 Agent、Goal/hooks）通过。ARM64 与 x64 发行版启动、ACP 与 HTTP/SSE 通过，x64 通过 Rosetta 运行。 |
 | Ubuntu 24.04 ARM64 容器 · Nim 2.4.2 | 使用真实 bubblewrap 的 `nimble test` 通过 98 个用例，SDK 示例通过。Linux ARM64 和 x64 发行二进制均通过 PTY、rewind、进阶子 Agent、ACP、HTTP/SSE、Goal/hooks 回归。 |
 | Windows x64 / ARM64 | 两包的 PE 位宽、机器类型、OpenSSL DLL 与证书包已检查。x64 在 Wine 11.0 下通过启动、帮助、无效沙箱参数拒绝及本地模拟模型往返。Windows ARM64 运行和两种架构的原生控制台仍待复测。 |
 | GitHub Actions · `f0ea2c2` | Linux x64 与 Windows x64 的 Nim 套件失败。 [失败详情](docs/lessons/package-validation.md#推送后的源码-ci) · [CI 记录](https://github.com/zhimoe/ni-agent/actions/runs/46821380413) |
@@ -36,8 +39,8 @@
 
 | 待补 | 证据与验收 |
 | --- | --- |
-| 会话异常恢复 | 补充不完整工具事务、损坏父链和扩展条目跨协议对照。 [会话存储](src/ni/session.nim) |
-| 回退中断与部分失败恢复 | 单文件失败时已阻止移动会话游标、保留 `partial_failure` journal 并支持跨协议查询/清理；仍待补齐从挂起 journal 一键续跑/重放的交互恢复命令，以及跨多文件写中断的崩溃注入验收。 [回退执行](src/ni/rewind.nim) |
+| 会话异常恢复 | 不完整工具事务已自动补齐并可在下一轮落盘修复；继续补充损坏父链与扩展条目跨协议对照用例。 [会话存储](src/ni/session.nim) |
+| 回退中断与部分失败恢复 | 单文件失败已阻止游标撕裂、记录 `partial_failure` journal，并已补齐 CLI/TUI/RPC/HTTP 一键 `resume`/`rollback`/`clear` 恢复闭环；仍待在跨平台文件权限/只读卷场景补充崩溃注入验收。 [回退执行](src/ni/rewind.nim) |
 | 权限边界覆盖 | 进一步覆盖网络、凭据及模型工具、TUI `!`、RPC Bash、附件、配置命令、MCP 和 hooks 的权限路径。验证强制停止子 Agent 时沙箱临时目录的回收。 [沙箱](src/ni/sandbox.nim) |
 | 远端 CI 回归 | 补采 Linux x64 上 bubblewrap 的 stderr，确认工作区可写测试失败原因。复核 Windows x64 的长路径快照、子 Agent 输出与 hook stderr，随后跑完整源码矩阵。 [失败详情](docs/lessons/package-validation.md#推送后的源码-ci) |
 | Windows 原生验收 | 用待发布包核对受限模式的错误、ACP 管道、HTTP 端口发现、SSE 和权限卡，并记录原生 CMD/Windows Terminal 的 IME、剪贴板与退出恢复。 [发布验收](docs/lessons/release-checks.md) |

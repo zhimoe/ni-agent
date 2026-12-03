@@ -8,7 +8,7 @@ license       = "MIT"
 srcDir        = "src"
 bin           = @["ni"]
 
-requires "nim >= 2.0.0"
+requires "nim >= 2.4.0"
 
 task test, "Run the full ni unit and integration test suite":
   exec "nim c -d:release -o:" & addFileExt("ni", ExeExt) & " src/ni.nim"

@@ -55,12 +55,19 @@ proc statusFromString(value: string): GoalStatus =
 proc parseUsageNode(node: JsonNode): Usage =
   if node.isNil or node.kind != JObject:
     return
-  result.inputTokens = node{"inputTokens"}.getInt(node{"input"}.getInt(0))
-  result.outputTokens = node{"outputTokens"}.getInt(node{"output"}.getInt(0))
-  result.cacheReadTokens = node{"cacheReadTokens"}.getInt(0)
-  result.cacheWriteTokens = node{"cacheWriteTokens"}.getInt(0)
-  result.totalTokens = node{"totalTokens"}.getInt(0)
-  result.costTotal = node{"costTotal"}.getFloat(node{"cost"}.getFloat(0.0))
+  result = parseUsage(node)
+  if result.inputTokens == 0 and node.hasKey("inputTokens"):
+    result.inputTokens = node{"inputTokens"}.getInt(0)
+  if result.outputTokens == 0 and node.hasKey("outputTokens"):
+    result.outputTokens = node{"outputTokens"}.getInt(0)
+  if result.cacheReadTokens == 0 and node.hasKey("cacheReadTokens"):
+    result.cacheReadTokens = node{"cacheReadTokens"}.getInt(0)
+  if result.cacheWriteTokens == 0 and node.hasKey("cacheWriteTokens"):
+    result.cacheWriteTokens = node{"cacheWriteTokens"}.getInt(0)
+  if result.costTotal == 0.0 and node.hasKey("costTotal"):
+    result.costTotal = node{"costTotal"}.getFloat(0.0)
+  elif result.costTotal == 0.0 and node.hasKey("cost") and node["cost"].kind in {JFloat, JInt}:
+    result.costTotal = node["cost"].getFloat(0.0)
 
 proc stateFromJson(node: JsonNode): GoalState =
   result = emptyGoalState()

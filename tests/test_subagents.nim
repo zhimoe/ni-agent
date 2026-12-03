@@ -1,7 +1,7 @@
 # Unit tests for sub-agent profiles and permission narrowing.
 
 import std/[json, options, os, osproc, sequtils, sets, strutils, unittest]
-import ../src/ni/[types, trust, subagent_profiles, jsonschema, worktree]
+import ../src/ni/[types, trust, subagent_profiles, jsonschema, worktree, sandbox, subagents]
 
 proc profileMarkdown(body: string, extra = ""): string =
   "---\ndescription: Reviews code\ntools: [read, grep, bash]\nmode: read-only\n" &
@@ -187,3 +187,35 @@ suite "Worktree isolation":
       check not removed.changed
       check removed.removed
       check not dirExists(unchanged.path)
+
+      # Committed-only changes (clean working tree) must be treated as changed and preserved.
+      let committed = createWorktree(repo, agentDir, "session-1", "agent-3")
+      check committed.ok
+      writeFile(committed.path / "committed.txt", "done\n")
+      discard execCmdEx(quoteShellCommand([findExe("git"), "-C", committed.path, "add", "committed.txt"]))
+      let subCommit = execCmdEx(quoteShellCommand([findExe("git"), "-C", committed.path,
+        "-c", "user.name=Ni Test", "-c", "user.email=ni@example.invalid",
+        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" & nullDevice,
+        "commit", "-qm", "subagent work"]))
+      check subCommit.exitCode == 0
+      let keptCommit = finalizeWorktree(repo, committed, keepIfChanged = true)
+      check keptCommit.changed
+      check keptCommit.commits.len == 1
+      check not keptCommit.removed
+      check dirExists(committed.path)
+
+      # keepIfChanged = false must remove even changed worktrees.
+      let forcedRemove = finalizeWorktree(repo, committed, keepIfChanged = false)
+      check forcedRemove.removed
+      check not dirExists(committed.path)
+
+      # Worktree path must live outside agentDir so sandboxed worktree subagents do not collide with agentDir protection.
+      let sandboxedWt = createWorktree(repo, agentDir, "session-sb", "agent-sb")
+      check sandboxedWt.ok
+      defer: discard finalizeWorktree(repo, sandboxedWt, keepIfChanged = false)
+      check not isPathWithinDir(agentDir, sandboxedWt.path)
+      when defined(macosx):
+        let sbPolicy = newSecurityPolicy(sandboxedWt.path, agentDir, smBalanced)
+        sbPolicy.configureSandbox(sandboxWorkspaceWrite)
+        defer: sbPolicy.closeSandbox()
+        check sbPolicy.sandboxMode == sandboxWorkspaceWrite

@@ -1,5 +1,5 @@
 # NimScript compiler configuration for ni
-switch("mm", "orc")
+switch("mm", "yrc")
 switch("threads", "on")
 switch("define", "ssl")
 switch("path", "src")

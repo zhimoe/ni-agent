@@ -2,7 +2,7 @@
 
 import std/[json, options, os, strutils, tables, unittest]
 import ../src/ni/[types, config, trust, provider, tools, mcp, session, agent, loopguard, file_snapshots, rewind, sha256,
-                 storage_paths]
+                 storage_paths, turn_runner]
 
 suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
   test "OpenAI Completions SSE streaming with DeepSeek reasoning_content & multi-chunk tool_calls":
@@ -538,3 +538,350 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check reloaded.readPromptIdentity() == "hash-123"
     check not reloaded.writePromptIdentity("hash-456")
     check reloaded.readPromptIdentity() == "hash-123"
+
+  test "Incomplete tool transactions are repaired on reload and persisted before next prompt":
+    let tmp = getTempDir() / ("ni_incomplete_tx_" & $nowUnixMs())
+    createDir(tmp)
+    defer: removeDir(tmp)
+    let agentDir = tmp / "agent"
+    createDir(agentDir)
+    writeFile(agentDir / "models.json", $(%*{
+      "providers": {
+        "local": {
+          "baseUrl": "http://127.0.0.1:9/v1",
+          "api": "openai-completions",
+          "apiKey": "k",
+          "models": [{"id": "m", "maxTokens": 4096}]
+        }
+      }
+    }))
+
+    let sess = newSessionManager(tmp, tmp / "sessions", persist = true)
+    discard sess.appendMessage(newUserMessage("inspect two files"))
+    discard sess.appendMessage(AgentMessage(
+      role: mrAssistant,
+      stopReason: srToolUse,
+      assistantBlocks: @[
+        toolCallBlock("call_1", "read", %*{"path": "a.txt"}),
+        toolCallBlock("call_2", "read", %*{"path": "b.txt"})
+      ]
+    ))
+    # Simulate a crash after persisting only call_1's result.
+    discard sess.appendMessage(newToolResultMessage("call_1", "read",
+      ToolOutput(content: @[textBlock("alpha")])))
+    let sessionPath = sess.filePath
+    sess.close()
+
+    let reloaded = loadSessionFile(sessionPath, persist = true)
+    defer: reloaded.close()
+    check reloaded.diagnostics.len >= 1
+    check "Recovered 1 incomplete tool call" in reloaded.diagnostics[0]
+    let (ctxMsgs, _, _) = reloaded.buildActiveContext()
+    check ctxMsgs.len == 4
+    check ctxMsgs[2].role == mrToolResult and ctxMsgs[2].toolCallId == "call_1"
+    check ctxMsgs[3].role == mrToolResult and ctxMsgs[3].toolCallId == "call_2" and ctxMsgs[3].isError
+
+    var capturedMessages: JsonNode = nil
+    let mockTransport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string], body, proxyUrl: string,
+      timeoutMs: int, abort: AbortFlag, onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      capturedMessages = parseJson(body)["messages"]
+      onLine("data: " & $(%*{"choices": [{"delta": {"content": "recovered ok"}, "finish_reason": "stop"}]}))
+      onLine("data: [DONE]")
+      HttpStreamResponse(statusCode: 200)
+
+    let cfg = loadConfigBundle(tmp, agentDir, projectTrusted = true, loadContext = false)
+    let reg = newProviderRegistry(cfg, mockTransport)
+    let (model, _) = reg.resolveModel(cfg, "local/m", "", "")
+    let rt = newAgentRuntime(cfg, reg, newToolRegistry(["read"]), nil, @[],
+      newSecurityPolicy(tmp, agentDir, smPermissive), reloaded, model, tlOff)
+
+    var notices: seq[string] = @[]
+    let reply = rt.runPrompt("continue", onEvent = proc(ev: AgentEvent) =
+      if ev.kind == aekNotice: notices.add(ev.text))
+    check collectText(reply.assistantBlocks) == "recovered ok"
+    check notices.len >= 1 and "Recovered 1 incomplete tool call" in notices[0]
+    require not capturedMessages.isNil
+    var sawCall2Result = false
+    for m in capturedMessages.items:
+      if m{"role"}.getStr() == "tool" and m{"tool_call_id"}.getStr() == "call_2":
+        sawCall2Result = true
+    check sawCall2Result
+    check reloaded.trailingIncompleteToolCalls().len == 0
+
+  test "Consecutive read-only tool calls execute in parallel and commit results in deterministic order":
+    let tmp = getTempDir() / ("ni_parallel_tools_" & $nowUnixMs())
+    createDir(tmp)
+    defer: removeDir(tmp)
+    writeFile(tmp / "f1.txt", "content-one")
+    writeFile(tmp / "f2.txt", "content-two")
+    writeFile(tmp / "f3.txt", "content-three")
+    let agentDir = tmp / "agent"
+    createDir(agentDir)
+    writeFile(agentDir / "models.json", $(%*{
+      "providers": {
+        "local": {
+          "baseUrl": "http://127.0.0.1:9/v1",
+          "api": "openai-completions",
+          "apiKey": "k",
+          "models": [{"id": "m", "maxTokens": 4096}]
+        }
+      }
+    }))
+
+    var turnCalls = 0
+    let mockTransport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string], body, proxyUrl: string,
+      timeoutMs: int, abort: AbortFlag, onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      inc turnCalls
+      if turnCalls == 1:
+        let calls = %*[
+          {"index": 0, "id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"f1.txt\"}"}},
+          {"index": 1, "id": "c2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"f2.txt\"}"}},
+          {"index": 2, "id": "c3", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"f3.txt\"}"}}
+        ]
+        onLine("data: " & $(%*{"choices": [{"delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}]}))
+      else:
+        onLine("data: " & $(%*{"choices": [{"delta": {"content": "all three read"}, "finish_reason": "stop"}]}))
+      onLine("data: [DONE]")
+      HttpStreamResponse(statusCode: 200)
+
+    let cfg = loadConfigBundle(tmp, agentDir, projectTrusted = true, loadContext = false)
+    let reg = newProviderRegistry(cfg, mockTransport)
+    let (model, _) = reg.resolveModel(cfg, "local/m", "", "")
+    let sess = newSessionManager(tmp, tmp / "sessions", persist = false)
+    defer: sess.close()
+    let rt = newAgentRuntime(cfg, reg, newToolRegistry(["read", "ls", "find", "grep"]), nil, @[],
+      newSecurityPolicy(tmp, agentDir, smPermissive), sess, model, tlOff)
+
+    var endedIds: seq[string] = @[]
+    var endedTexts: seq[string] = @[]
+    let runner = startTurn(rt, "read all three")
+    while true:
+      for ev in runner.drainEvents():
+        if ev.kind == aekToolEnd:
+          endedIds.add(ev.endToolCallId)
+          endedTexts.add(collectText(ev.toolOutput.content))
+      if runner.isFinished():
+        for ev in runner.drainEvents():
+          if ev.kind == aekToolEnd:
+            endedIds.add(ev.endToolCallId)
+            endedTexts.add(collectText(ev.toolOutput.content))
+        break
+      sleep(5)
+    let (reply, errMsg) = runner.waitAndClose()
+    check errMsg.len == 0
+    check collectText(reply.assistantBlocks) == "all three read"
+    check endedIds == @["c1", "c2", "c3"]
+    check "content-one" in endedTexts[0]
+    check "content-two" in endedTexts[1]
+    check "content-three" in endedTexts[2]
+
+  test "streamCompletion suppresses premature sekError on retry and does not retry mid-stream":
+    let tmp = getTempDir() / ("ni_retry_events_" & $nowUnixMs())
+    let agentDir = tmp / "agent"
+    createDir(agentDir)
+    defer: removeDir(tmp)
+    saveApiKeyCredential(agentDir, "deepseek", "sk-retry-test")
+
+    var attempts = 0
+    let okAfterRetryTransport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      inc attempts
+      if attempts == 1:
+        return HttpStreamResponse(statusCode: 503, errorBody: "temporarily unavailable")
+      onLine("""data: {"choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]}""")
+      onLine("data: [DONE]")
+      HttpStreamResponse(statusCode: 200)
+
+    var cfg = loadConfigBundle(tmp, agentDir, projectTrusted = false, loadContext = false)
+    cfg.settings.retry.enabled = true
+    cfg.settings.retry.maxRetries = 2
+    cfg.settings.retry.baseDelayMs = 1
+    cfg.settings.retry.maxDelayMs = 10
+    let reg = newProviderRegistry(cfg, okAfterRetryTransport)
+    let (model, _) = reg.resolveModel(cfg, "deepseek/deepseek-chat")
+    var sawError = false
+    var sawRetryStart = false
+    let msg = reg.streamCompletion(cfg, model, "sys", @[newUserMessage("hi")], @[], tlOff,
+      onEvent = proc(ev: StreamEvent) =
+        if ev.kind == sekError: sawError = true
+        if ev.kind == sekRetryStart: sawRetryStart = true)
+    check attempts == 2
+    check msg.stopReason == srStop
+    check collectText(msg.assistantBlocks) == "recovered"
+    check sawRetryStart
+    check not sawError
+
+    var midAttempts = 0
+    let midStreamFailTransport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      inc midAttempts
+      onLine("""data: {"choices":[{"delta":{"content":"partial "}}]}""")
+      raise newException(IOError, "connection reset by peer")
+
+    let reg2 = newProviderRegistry(cfg, midStreamFailTransport)
+    var sawMidError = false
+    let msg2 = reg2.streamCompletion(cfg, model, "sys", @[newUserMessage("hi")], @[], tlOff,
+      onEvent = proc(ev: StreamEvent) =
+        if ev.kind == sekError: sawMidError = true)
+    check midAttempts == 1
+    check msg2.stopReason == srError
+    check sawMidError
+
+  test "Provider adapters support proxy/NO_PROXY, multi-line SSE & plain JSON fallback, samplingParams, Gemini turn merging, and tool images":
+    # 1. Case-insensitive proxy env vars + NO_PROXY
+    let prevHttps = getEnv("HTTPS_PROXY")
+    let prevHttpsLow = getEnv("https_proxy")
+    let prevNoProxy = getEnv("NO_PROXY")
+    defer:
+      putEnv("HTTPS_PROXY", prevHttps)
+      putEnv("https_proxy", prevHttpsLow)
+      putEnv("NO_PROXY", prevNoProxy)
+    delEnv("HTTPS_PROXY")
+    putEnv("https_proxy", "http://127.0.0.1:8888")
+    putEnv("NO_PROXY", "localhost, .internal.example, 127.0.0.1")
+    check resolveEffectiveProxy("https://api.openai.com/v1/responses", "") == "http://127.0.0.1:8888"
+    check resolveEffectiveProxy("https://svc.internal.example/v1", "") == ""
+    check resolveEffectiveProxy("http://127.0.0.1:9000/v1", "") == ""
+
+    let imgBlock = ContentBlock(kind: ckImage, mimeType: "image/png", data: "iVBORw0KGgo=")
+    let toolResWithImg = AgentMessage(
+      role: mrToolResult,
+      toolCallId: "call_img_1",
+      toolName: "screenshot",
+      resultBlocks: @[textBlock("captured"), imgBlock]
+    )
+
+    # 2. OpenAI Completions + Responses preserve tool-result images
+    let baseModel = ModelConfig(
+      id: "gpt-5",
+      provider: "openai",
+      api: "openai-responses",
+      baseUrl: "https://api.openai.com/v1",
+      maxTokens: 1024,
+      samplingParams: %*{"temperature": 0.2, "top_p": 0.9}
+    )
+    let reqWithImg = ProviderRequest(
+      model: baseModel,
+      messages: @[
+        newUserMessage("take screenshot"),
+        AgentMessage(role: mrAssistant, assistantBlocks: @[toolCallBlock("call_img_1", "screenshot", %*{})]),
+        toolResWithImg
+      ]
+    )
+    let compMsgs = buildCompletionsMessages(reqWithImg)
+    check compMsgs.len == 4 # user, assistant, tool, follow-up user image
+    check compMsgs[3]{"role"}.getStr() == "user"
+    check compMsgs[3]["content"][1]{"type"}.getStr() == "image_url"
+
+    let respInput = buildResponsesInput(reqWithImg)
+    check respInput.len == 4 # user, function_call, function_call_output, follow-up user input_image
+    check respInput[3]{"role"}.getStr() == "user"
+    check respInput[3]["content"][1]{"type"}.getStr() == "input_image"
+
+    # 3. Gemini merges consecutive user turns, keeps tool-result images, and maps samplingParams
+    let gemModel = ModelConfig(
+      id: "gemini-2.5-pro",
+      provider: "google",
+      api: "google-generative-ai",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      maxTokens: 1024,
+      samplingParams: %*{"temperature": 0.3, "top_p": 0.85}
+    )
+    let gemBody = buildGeminiRequestBody(ProviderRequest(
+      model: gemModel,
+      messages: @[
+        newUserMessage("first user msg"),
+        newUserMessage("second consecutive user msg"),
+        AgentMessage(role: mrAssistant, provider: "google", model: "gemini-2.5-pro",
+          assistantBlocks: @[toolCallBlock("c1", "screenshot", %*{})]),
+        toolResWithImg
+      ]
+    ))
+    check gemBody["contents"].len == 3 # merged user, model, toolResult+image user
+    check gemBody["contents"][0]["parts"].len == 2
+    check gemBody["contents"][2]["parts"].len == 2
+    check gemBody["contents"][2]["parts"][1].hasKey("inlineData")
+    check gemBody["generationConfig"]["temperature"].getFloat() == 0.3
+    check gemBody["generationConfig"]["topP"].getFloat() == 0.85
+
+    # 4. OpenAI Responses: multi-line data: SSE + samplingParams + non-SSE plain JSON fallback
+    var capturedRespBody: JsonNode
+    let multiLineRespTransport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      capturedRespBody = parseJson(body)
+      onLine("event: response.output_text.delta")
+      onLine("data: {\"type\":\"response.output_text.delta\",")
+      onLine("data: \"delta\":\"multi-line ok\"}")
+      onLine("")
+      onLine("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":3,\"total_tokens\":8}}}")
+      HttpStreamResponse(statusCode: 200)
+    let respMsg = openAIResponsesAdapter(ProviderRequest(model: baseModel, messages: @[newUserMessage("hi")]),
+      multiLineRespTransport, nil, nil)
+    check respMsg.stopReason == srStop
+    check collectText(respMsg.assistantBlocks) == "multi-line ok"
+    check respMsg.usage.totalTokens == 8
+    check capturedRespBody["temperature"].getFloat() == 0.2
+
+    let plainJsonRespTransport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      onLine("""{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"plain json responses"}]}],"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}}""")
+      HttpStreamResponse(statusCode: 200)
+    let respPlainMsg = openAIResponsesAdapter(ProviderRequest(model: baseModel, messages: @[newUserMessage("hi")]),
+      plainJsonRespTransport, nil, nil)
+    check respPlainMsg.stopReason == srStop
+    check collectText(respPlainMsg.assistantBlocks) == "plain json responses"
+
+    # 5. Anthropic: multi-line data: SSE + samplingParams + plain JSON fallback
+    let anthModel = ModelConfig(
+      id: "claude-sonnet-4-5",
+      provider: "anthropic",
+      api: "anthropic-messages",
+      baseUrl: "https://api.anthropic.com",
+      maxTokens: 1024,
+      samplingParams: %*{"temperature": 0.4}
+    )
+    var capturedAnthBody: JsonNode
+    let plainAnthTransport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      capturedAnthBody = parseJson(body)
+      onLine("""{"type":"message","stop_reason":"end_turn","content":[{"type":"text","text":"plain anthropic ok"}],"usage":{"input_tokens":7,"output_tokens":4}}""")
+      HttpStreamResponse(statusCode: 200)
+    let anthMsg = anthropicMessagesAdapter(ProviderRequest(model: anthModel, messages: @[newUserMessage("hi")]),
+      plainAnthTransport, nil, nil)
+    check anthMsg.stopReason == srStop
+    check collectText(anthMsg.assistantBlocks) == "plain anthropic ok"
+    check anthMsg.usage.totalTokens == 11
+    check capturedAnthBody["temperature"].getFloat() == 0.4
+
+    # 6. Gemini: plain JSON array fallback
+    let plainGemTransport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      onLine("""[{"candidates":[{"content":{"parts":[{"text":"plain gemini ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":6,"candidatesTokenCount":3,"totalTokenCount":9}}]""")
+      HttpStreamResponse(statusCode: 200)
+    let gemPlainMsg = googleGenerativeAIAdapter(ProviderRequest(model: gemModel, messages: @[newUserMessage("hi")]),
+      plainGemTransport, nil, nil)
+    check gemPlainMsg.stopReason == srStop
+    check collectText(gemPlainMsg.assistantBlocks) == "plain gemini ok"
+    check gemPlainMsg.usage.totalTokens == 9

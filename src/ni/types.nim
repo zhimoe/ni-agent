@@ -150,10 +150,12 @@ type
 
   PermissionPromptCallback* = proc(action: PermissionAction, target: string, reason: string): PermissionDecision {.closure.}
 
+  AbortIdleCallback* = proc(): bool {.closure.}
+
   AbortFlag* = ref object
     abortedFlag: Atomic[bool]
     retryingFlag: Atomic[bool]
-    onIdle*: proc() {.closure.}
+    onIdle*: AbortIdleCallback
 
   StreamEventKind* = enum
     sekStart
@@ -233,7 +235,8 @@ proc pollAbort*(abort: AbortFlag): bool =
   if abort.isNil:
     return false
   if not abort.aborted and not abort.onIdle.isNil:
-    abort.onIdle()
+    if abort.onIdle():
+      abort.aborted = true
   abort.aborted
 
 # ContentBlock constructors

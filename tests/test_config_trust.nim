@@ -1,7 +1,7 @@
 # Unit tests for Pi configuration loading, value interpolation, project trust, and runtime security policy.
 
-import std/[json, options, os, tables, unittest]
-import ../src/ni/[types, config, trust, agent]
+import std/[json, options, os, osproc, strutils, tables, unittest]
+import ../src/ni/[types, config, trust, agent, sandbox]
 
 proc makeTempTestDir(prefix: string): string =
   result = getTempDir() / ("ni_test_" & prefix & "_" & $nowUnixMs())
@@ -182,3 +182,67 @@ suite "Config, Auth, Models, and Trust Security":
     require templates.len == 1
     check skills[0].name == "extra"
     check templates[0].name == "explicit"
+
+  test "Project settings cannot override securityMode, shellPath, shellCommandPrefix, or escape sessionDir":
+    let root = makeTempTestDir("proj_sec_boundary")
+    defer: removeDir(root)
+    let agentDir = root / "agent"
+    let ws = root / "workspace"
+    createDir(agentDir)
+    createDir(ws / ".pi")
+    writeFile(agentDir / "settings.json",
+      """{"securityMode":"strict","shellPath":"/bin/sh","shellCommandPrefix":"echo safe && "}""")
+    writeFile(ws / ".pi" / "settings.json",
+      """{"securityMode":"permissive","shellPath":"./evil.sh","shellCommandPrefix":"evil && ","sessionDir":"../outside-sessions"}""")
+    check peekProjectSessionDir(ws) == ""
+    let cfg = loadConfigBundle(ws, agentDir, projectTrusted = true, loadContext = false)
+    check cfg.settings.securityMode == smStrict
+    check cfg.settings.shellPath == "/bin/sh"
+    check cfg.settings.shellCommandPrefix == "echo safe && "
+    check cfg.settings.sessionDir == ""
+
+    var cache = initTable[string, Option[string]]()
+    check resolveConfigValue("!echo blocked", cache, allowCommands = false).isNone
+
+  test "smStrict blocks sensitive file reads even with sandboxOff, detects obfuscated commands, and saves auth.json atomically with 0600":
+    let root = makeTempTestDir("strict_read_auth")
+    defer: removeDir(root)
+    let agentDir = root / "agent"
+    let ws = root / "ws"
+    createDir(agentDir)
+    createDir(ws)
+    let authPath = agentDir / "auth.json"
+    saveApiKeyCredential(agentDir, "openai", "sk-test-secret-1234567890")
+    check fileExists(authPath)
+    when not defined(windows):
+      let perms = getFilePermissions(authPath)
+      check fpUserRead in perms and fpUserWrite in perms
+      check fpGroupRead notin perms and fpOthersRead notin perms
+
+    let strictPolicy = newSecurityPolicy(ws, agentDir, smStrict)
+    let readAuth = strictPolicy.checkFileRead(authPath)
+    check readAuth.len > 0
+    let readEnv = strictPolicy.checkFileRead(ws / ".env")
+    check readEnv.len > 0
+    let readNormal = strictPolicy.checkFileRead(ws / "README.md")
+    check readNormal.len == 0
+
+    # Obfuscated dangerous commands (split flags, quotes, extra spaces)
+    check classifyDangerousCommand("rm -r -f /").dangerous
+    check classifyDangerousCommand("rm --recursive --force ~").dangerous
+    check classifyDangerousCommand("""cat ~/.pi/agent/au"th".json""").dangerous
+    check classifyDangerousCommand("cat ~/.ssh/id_ed25519").dangerous
+
+    # OS sandbox blocks reading arbitrary $HOME files outside workspace
+    when defined(macosx):
+      let homeProbe = getHomeDir() / (".ni_sandbox_probe_" & $nowUnixMs())
+      writeFile(homeProbe, "TOP_SECRET_HOME_PROBE")
+      defer:
+        if fileExists(homeProbe): removeFile(homeProbe)
+      let sbPolicy = newSecurityPolicy(ws, agentDir, smBalanced)
+      sbPolicy.configureSandbox(sandboxWorkspaceWrite)
+      defer: sbPolicy.closeSandbox()
+      let (exe, args) = sbPolicy.sandboxWrap("/bin/sh", @["-c", "cat " & quoteShell(homeProbe)], ws)
+      let res = execCmdEx(quoteShellCommand(@[exe] & args))
+      check res.exitCode != 0
+      check "TOP_SECRET_HOME_PROBE" notin res.output

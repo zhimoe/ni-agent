@@ -30,6 +30,11 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
           check not fileExists(root / "missing.txt")
           let writeInside = registry.invokeTool("write", %*{"path": "written.txt", "content": "yes"}, ctx)
           check writeInside.isError == (mode == sandboxReadOnly)
+          let readShell = runUserShell("cat inside.txt",
+            workspace, ctx.settings, policy, ctx.abort)
+          checkpoint("sandbox " & $mode & " read shell output: " & readShell.output)
+          check readShell.exitCode == 0
+          check "inside" in readShell.output
           let inside = runUserShell("printf yes > shell-written.txt",
             workspace, ctx.settings, policy, ctx.abort)
           checkpoint("sandbox " & $mode & " shell output: " & inside.output)

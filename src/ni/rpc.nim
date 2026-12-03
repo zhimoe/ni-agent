@@ -1,7 +1,7 @@
 # Headless JSONL RPC mode (`ni --mode rpc`) compatible with Pi's stdin/stdout embedding protocol.
 
-import std/[deques, json, options, strutils]
-import ./[types, config, provider, tools, skills, session, agent, event_json, state_json, rewind, utf8, taint, session_ops]
+import std/[atomics, deques, json, options, os, strutils]
+import ./[types, config, tools, skills, session, agent, event_json, state_json, rewind, utf8, taint, session_ops, turn_runner]
 
 type
   RpcInputKind = enum
@@ -13,22 +13,36 @@ type
     of rikLine: line: string
     of rikEof: discard
 
+  RpcInputBox = object
+    ch: Channel[RpcInput]
+    refs: Atomic[int]
+
   RpcCommand = object
     kind: string
     id: JsonNode
     payload: JsonNode
 
-proc readRpcInput(input: ptr Channel[RpcInput]) {.thread.} =
+proc releaseInputBox(box: ptr RpcInputBox) {.gcsafe.} =
+  if not box.isNil and box.refs.fetchSub(1, moAcquireRelease) == 1:
+    while true:
+      let (ok, _) = box.ch.tryRecv()
+      if not ok:
+        break
+    box.ch.close()
+    deallocShared(box)
+
+proc readRpcInput(box: ptr RpcInputBox) {.thread.} =
   # The reader only transfers lines. The agent thread owns JSON parsing, state changes, and stdout.
   try:
     var line = ""
     while stdin.readLine(line):
       if line.len > 0:
-        input[].send(RpcInput(kind: rikLine, line: line))
+        box.ch.send(RpcInput(kind: rikLine, line: line))
   except IOError:
     discard
   finally:
-    input[].send(RpcInput(kind: rikEof))
+    discard box.ch.trySend(RpcInput(kind: rikEof))
+    releaseInputBox(box)
 
 proc writeRpcLine(node: JsonNode) =
   stdout.writeLine(encodeJsonUtf8(node))
@@ -58,15 +72,22 @@ proc rpcErr(reqId: JsonNode, command: string, message: string): JsonNode =
 
 proc runRpcMode*(rt: AgentRuntime): int =
   ## Dispatch JSONL commands and poll prompt controls while the model or a dialog is waiting.
-  var input: Channel[RpcInput]
-  input.open(64)
-  var reader: Thread[ptr Channel[RpcInput]]
-  createThread(reader, readRpcInput, addr input)
+  let inputBox = cast[ptr RpcInputBox](allocShared0(sizeof(RpcInputBox)))
+  inputBox.ch.open(64)
+  inputBox.refs.store(2, moRelease)
+  var reader: Thread[ptr RpcInputBox]
   var inputClosed = false
+  createThread(reader, readRpcInput, inputBox)
+  defer:
+    if inputClosed:
+      joinThread(reader)
+    releaseInputBox(inputBox)
   var deferred = initDeque[RpcCommand]()
   var currentAbort: AbortFlag = nil
-  var bashAbort: AbortFlag = nil
   var compacting = false
+  var compactAbortRequested = false
+  var bashRunning = false
+  var bashAbortRequested = false
   var abortRequests: seq[JsonNode] = @[]
   let emitAgentEventJson = makeJsonEventPrinter()
 
@@ -94,7 +115,7 @@ proc runRpcMode*(rt: AgentRuntime): int =
     some(RpcCommand(kind: cmdType, id: reqId, payload: cmdNode))
 
   proc handlePromptControl(cmd: RpcCommand): bool =
-    let active = not currentAbort.isNil
+    let active = not currentAbort.isNil or compacting
     case cmd.kind
     of "get_state":
       writeRpcLine(rpcOk(cmd.id, cmd.kind, buildRpcStateJson(rt, isStreaming = active and not compacting,
@@ -114,33 +135,37 @@ proc runRpcMode*(rt: AgentRuntime): int =
           writeRpcLine(rpcErr(cmd.id, cmd.kind, "Provide a message or image"))
         else:
           if behavior == "steer":
-            rt.steeringQueue.add(prompt)
+            rt.enqueueSteering(prompt)
           else:
-            rt.followUpQueue.add(prompt)
+            rt.enqueueFollowUp(prompt)
           writeRpcLine(rpcOk(cmd.id, cmd.kind, %*{ "disposition": "queued" }))
           rt.emitQueueUpdate(emitAgentEventJson)
     of "clear_queue":
+      let cleared = rt.clearQueuedPrompts()
       var steering = newJArray()
-      for prompt in rt.steeringQueue: steering.add(%prompt.text)
+      for text in cleared.steering: steering.add(%text)
       var followUp = newJArray()
-      for prompt in rt.followUpQueue: followUp.add(%prompt.text)
-      rt.steeringQueue.setLen(0)
-      rt.followUpQueue.setLen(0)
+      for text in cleared.followUp: followUp.add(%text)
       writeRpcLine(rpcOk(cmd.id, cmd.kind, %*{ "steering": steering, "followUp": followUp }))
       rt.emitQueueUpdate(emitAgentEventJson)
     of "abort":
       if active:
-        currentAbort.aborted = true
+        if not currentAbort.isNil:
+          currentAbort.aborted = true
+        if compacting:
+          compactAbortRequested = true
         abortRequests.add(cmd.id)
       else:
         writeRpcLine(rpcOk(cmd.id, cmd.kind))
     of "abort_retry":
-      if active and currentAbort.retrying:
+      if not currentAbort.isNil and currentAbort.retrying:
         currentAbort.aborted = true
+      elif compacting:
+        compactAbortRequested = true
       writeRpcLine(rpcOk(cmd.id, cmd.kind))
     of "abort_bash":
-      if not bashAbort.isNil:
-        bashAbort.aborted = true
+      if bashRunning:
+        bashAbortRequested = true
       writeRpcLine(rpcOk(cmd.id, cmd.kind))
     of "set_steering_mode", "set_follow_up_mode":
       let mode = cmd.payload{"mode"}.getStr("")
@@ -148,8 +173,8 @@ proc runRpcMode*(rt: AgentRuntime): int =
         writeRpcLine(rpcErr(cmd.id, cmd.kind, "Queue mode must be all or one-at-a-time"))
       else:
         let selected = if mode == $qmAll: qmAll else: qmOneAtATime
-        if cmd.kind == "set_steering_mode": rt.steeringMode = selected
-        else: rt.followUpMode = selected
+        if cmd.kind == "set_steering_mode": rt.setSteeringMode(selected)
+        else: rt.setFollowUpMode(selected)
         writeRpcLine(rpcOk(cmd.id, cmd.kind))
     of "extension_ui_response":
       discard
@@ -157,14 +182,15 @@ proc runRpcMode*(rt: AgentRuntime): int =
       return false
     true
 
-  proc drainActiveInput() =
+  proc drainActiveInput(): bool =
     while not inputClosed:
-      let (available, message) = input.tryRecv()
+      let (available, message) = inputBox.ch.tryRecv()
       if not available:
         break
       let parsed = decodeCommand(message)
       if parsed.isSome and not handlePromptControl(parsed.get):
         deferred.addLast(parsed.get)
+    false
 
   proc askOverRpc(questions: seq[AskQuestionItem]): seq[AskQuestionAnswer] =
     for q in questions:
@@ -177,7 +203,7 @@ proc runRpcMode*(rt: AgentRuntime): int =
       })
       var answer = AskQuestionAnswer(id: q.id, question: q.question, cancelled: true)
       while not inputClosed and (currentAbort.isNil or not currentAbort.aborted):
-        let parsed = decodeCommand(input.recv())
+        let parsed = decodeCommand(inputBox.ch.recv())
         if parsed.isNone:
           continue
         let cmd = parsed.get
@@ -195,13 +221,9 @@ proc runRpcMode*(rt: AgentRuntime): int =
         break
 
   let originalAsk = rt.askQuestion
-  if originalAsk.isNil:
-    rt.askQuestion = askOverRpc
-  defer:
-    rt.askQuestion = originalAsk
 
   while deferred.len > 0 or not inputClosed:
-    let parsed = if deferred.len > 0: some(deferred.popFirst()) else: decodeCommand(input.recv())
+    let parsed = if deferred.len > 0: some(deferred.popFirst()) else: decodeCommand(inputBox.ch.recv())
     if parsed.isNone:
       continue
     let command = parsed.get
@@ -218,20 +240,39 @@ proc runRpcMode*(rt: AgentRuntime): int =
         writeRpcLine(rpcErr(reqId, cmdType, "Provide a message or image"))
         continue
       currentAbort = newAbortFlag()
-      let previousTick = rt.providerRegistry.onIdleTick
-      rt.providerRegistry.onIdleTick = drainActiveInput
-      defer:
-        rt.providerRegistry.onIdleTick = previousTick
-        currentAbort = nil
       writeRpcLine(rpcOk(reqId, cmdType, %*{ "disposition": "started" }))
-      discard rt.runPrompt(prompt.text, abort = currentAbort, extraImages = prompt.images,
-        onEvent = proc(ev: AgentEvent) =
+      let runner = startTurn(
+        rt,
+        prompt.text,
+        extraImages = prompt.images,
+        abort = currentAbort,
+        bridgeAsk = true
+      )
+      defer:
+        currentAbort.aborted = true
+        discard runner.waitAndClose()
+        currentAbort = nil
+        compacting = false
+      while true:
+        let evs = runner.drainEvents()
+        for ev in evs:
           if ev.kind == aekCompactionStart: compacting = true
           elif ev.kind == aekCompaction: compacting = false
           emitAgentEventJson(ev)
-          if ev.kind notin {aekToolStart, aekRunEnd}:
-            drainActiveInput()
-      )
+        let modal = runner.takeInteraction()
+        if not modal.isNil and modal.kind == tikAskQuestion:
+          let ans = if originalAsk.isNil: askOverRpc(modal.questions)
+            else: originalAsk(modal.questions)
+          runner.replyAsk(modal, ans)
+        discard drainActiveInput()
+        if runner.isFinished():
+          for ev in runner.drainEvents():
+            if ev.kind == aekCompactionStart: compacting = true
+            elif ev.kind == aekCompaction: compacting = false
+            emitAgentEventJson(ev)
+          break
+        if evs.len == 0:
+          sleep(5)
       for id in abortRequests:
         writeRpcLine(rpcOk(id, "abort"))
       abortRequests.setLen(0)
@@ -280,16 +321,21 @@ proc runRpcMode*(rt: AgentRuntime): int =
       writeRpcLine(rpcOk(reqId, "get_available_thinking_levels", %*{ "levels": lArr }))
 
     of "compact":
-      currentAbort = newAbortFlag()
-      currentAbort.onIdle = drainActiveInput
+      let compactFlag = newAbortFlag()
       compacting = true
+      compactAbortRequested = false
+      compactFlag.onIdle = proc(): bool =
+        discard drainActiveInput()
+        compactAbortRequested
+      defer:
+        compactFlag.onIdle = nil
+        compacting = false
+        compactAbortRequested = false
       let instructions = cmdNode{"customInstructions"}.getStr("")
       let res = opCompactSession(rt, customInstructions = instructions,
-        onEvent = emitAgentEventJson, abort = currentAbort)
+        onEvent = emitAgentEventJson, abort = compactFlag)
       for id in abortRequests: writeRpcLine(rpcOk(id, "abort"))
       abortRequests.setLen(0)
-      currentAbort = nil
-      compacting = false
       if res.ok:
         writeRpcLine(rpcOk(reqId, "compact", res.value))
       else:
@@ -332,11 +378,18 @@ proc runRpcMode*(rt: AgentRuntime): int =
       if cmdStr.strip().len == 0:
         writeRpcLine(rpcErr(reqId, "bash", "Missing `command`"))
       else:
-        bashAbort = newAbortFlag()
-        bashAbort.onIdle = drainActiveInput
-        defer: bashAbort = nil
+        let bashFlag = newAbortFlag()
+        bashRunning = true
+        bashAbortRequested = false
+        bashFlag.onIdle = proc(): bool =
+          discard drainActiveInput()
+          bashAbortRequested
+        defer:
+          bashFlag.onIdle = nil
+          bashRunning = false
+          bashAbortRequested = false
         try:
-          let res = runUserShell(cmdStr, rt.cfg.cwd, rt.cfg.settings, rt.security, bashAbort,
+          let res = runUserShell(cmdStr, rt.cfg.cwd, rt.cfg.settings, rt.security, bashFlag,
             onOutput = proc(delta: string) =
               let update = %*{"type": "bash_execution_update", "delta": delta}
               if not reqId.isNil and reqId.kind != JNull:
@@ -422,6 +475,21 @@ proc runRpcMode*(rt: AgentRuntime): int =
     of "clear_rewind_journal":
       writeRpcLine(rpcOk(reqId, cmdType, %*{"cleared": opClearRewindJournal(rt)}))
 
+    of "recover_rewind_journal":
+      let rawMode = cmdNode{"mode"}.getStr("resume").toLowerAscii()
+      let mode = case rawMode
+        of "resume", "retry": rrmResume
+        of "rollback", "abort": rrmRollback
+        else:
+          writeRpcLine(rpcErr(reqId, cmdType, "mode must be resume or rollback"))
+          continue
+      let force = cmdNode{"force"}.getBool(false)
+      let res = opRecoverRewindJournal(rt, mode, force = force)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
+      else:
+        writeRpcLine(rpcOk(reqId, cmdType, resultToJson(res.value)))
+
     of "get_fork_messages":
       writeRpcLine(rpcOk(reqId, cmdType, opGetForkMessages(rt)))
 
@@ -487,6 +555,4 @@ proc runRpcMode*(rt: AgentRuntime): int =
     else:
       writeRpcLine(rpcErr(reqId, cmdType, "Unsupported RPC command: " & cmdType))
 
-  joinThread(reader)
-  input.close()
   0

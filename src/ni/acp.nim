@@ -2,7 +2,7 @@
 # One connection speaks exactly one negotiated version; business logic is shared.
 
 import std/[json, options, os, strutils]
-import ./[types, config, trust, session, agent, runtime_factory, tools, release_info, utf8, cli_options, session_ops]
+import ./[types, config, trust, session, agent, runtime_factory, tools, release_info, utf8, cli_options, session_ops, turn_runner]
 
 const
   AcpProtocols = [1, 2]
@@ -312,6 +312,12 @@ proc askPermission(state: AcpState, action: PermissionAction, target, reason: st
       if not state.activeAbort.isNil:
         state.activeAbort.aborted = true
       return pdDeny
+    if node{"method"}.getStr() == "$/cancel_request":
+      if not state.activeAbort.isNil:
+        state.activeAbort.aborted = true
+      if node.hasKey("id"):
+        sendResult(node{"id"}, newJObject())
+      return pdDeny
     # Keep other traffic for the main loop.
     state.deferred.add(line)
 
@@ -349,12 +355,12 @@ proc handlePrompt(state: AcpState, id: JsonNode, params: JsonNode) =
 
   state.busy = true
   state.activeAbort = newAbortFlag()
-  state.activeAbort.onIdle = proc() = drainDuringPrompt(state)
   var acknowledged = state.version == 1
   var messageId = ""
   var agentMessageId = "msg_agent_" & $nowUnixMs()
   var thoughtMessageId = "msg_thought_" & $nowUnixMs()
   var toolTitles: seq[string] = @[]
+  var v1Responded = false
 
   proc acknowledgeUser(entryId: string) =
     if acknowledged:
@@ -392,7 +398,8 @@ proc handlePrompt(state: AcpState, id: JsonNode, params: JsonNode) =
           "content": {"type": "text", "text": ev.streamEvent.thinkingDelta}
         })
       of sekError:
-        if state.version == 1:
+        if state.version == 1 and not v1Responded:
+          v1Responded = true
           sendError(id, -32603, ev.streamEvent.errorMsg)
       else:
         discard
@@ -414,9 +421,11 @@ proc handlePrompt(state: AcpState, id: JsonNode, params: JsonNode) =
         "rawOutput": collectText(ev.toolOutput.content)
       })
     of aekRunEnd:
-      acknowledgeUser(state.session.rt.session.leafId)
+      acknowledgeUser(state.session.rt.statusSnapshot().leafId)
       if state.version == 1:
-        sendResult(id, %*{"stopReason": stopReasonAcp(ev.finalMessage.stopReason)})
+        if not v1Responded:
+          v1Responded = true
+          sendResult(id, %*{"stopReason": stopReasonAcp(ev.finalMessage.stopReason)})
       else:
         state.sendUpdate(%*{
           "sessionUpdate": "state_update",
@@ -426,10 +435,37 @@ proc handlePrompt(state: AcpState, id: JsonNode, params: JsonNode) =
     else:
       discard
 
+  let runner = startTurn(
+    state.session.rt,
+    blocks.text,
+    extraImages = blocks.images,
+    literalPrompt = true,
+    abort = state.activeAbort,
+    bridgePermission = true
+  )
   try:
-    let reply = state.session.rt.runPrompt(blocks.text, extraImages = blocks.images,
-      onEvent = onEvent, abort = state.activeAbort, literalPrompt = true)
-    if not acknowledged:
+    while true:
+      let evs = runner.drainEvents()
+      for ev in evs:
+        onEvent(ev)
+      let modal = runner.takeInteraction()
+      if not modal.isNil and modal.kind == tikPermission:
+        let decision = state.askPermission(modal.action, modal.target, modal.reason)
+        runner.replyPermission(modal, decision)
+      drainDuringPrompt(state)
+      if runner.isFinished():
+        for ev in runner.drainEvents():
+          onEvent(ev)
+        break
+      if evs.len == 0:
+        sleep(5)
+    let (reply, errMsg) = runner.waitAndClose()
+    if errMsg.len > 0:
+      if not acknowledged:
+        sendError(id, -32603, errMsg)
+      elif state.version == 2:
+        state.sendUpdate(%*{"sessionUpdate": "state_update", "state": "idle", "stopReason": "error"})
+    elif not acknowledged:
       # Fallback for an early failure before the user message was observed.
       if state.version == 1:
         sendResult(id, %*{"stopReason": stopReasonAcp(reply.stopReason)})
@@ -438,11 +474,14 @@ proc handlePrompt(state: AcpState, id: JsonNode, params: JsonNode) =
         state.sendUpdate(%*{"sessionUpdate": "state_update", "state": "idle",
           "stopReason": stopReasonAcp(reply.stopReason)})
   except CatchableError as e:
+    state.activeAbort.aborted = true
+    discard runner.waitAndClose()
     if not acknowledged:
       sendError(id, -32603, e.msg)
     elif state.version == 2:
       state.sendUpdate(%*{"sessionUpdate": "state_update", "state": "idle", "stopReason": "error"})
   finally:
+    discard runner.waitAndClose()
     state.busy = false
     state.activeAbort = nil
 

@@ -1,6 +1,6 @@
 # Stable embedding facade. Do not import internal agent/session/tui modules directly.
 
-import std/[json, options, os, strutils]
+import std/[json, locks, options, os, strutils]
 import ./[types, config, trust, provider, session, agent, runtime_factory,
           rewind, session_ops]
 
@@ -46,6 +46,7 @@ type
   NiEventCallback* = proc(ev: NiEvent) {.closure.}
 
   NiAgent* = ref object
+    stateLock: Lock
     bundle: RuntimeBundle
     currentAbort: AbortFlag
     busy: bool
@@ -127,6 +128,7 @@ proc newNiAgent*(opts: NiAgentOptions): NiAgent =
     session = newSessionManager(cwd, sessionsRoot, persist = opts.persist)
   try:
     result = NiAgent(bundle: buildRuntimeBundle(buildOptions, session, cfg))
+    initLock(result.stateLock)
   except CatchableError:
     session.close()
     raise
@@ -134,33 +136,77 @@ proc newNiAgent*(opts: NiAgentOptions): NiAgent =
 proc prompt*(a: NiAgent, text: string, onEvent: NiEventCallback = nil,
              abort: AbortFlag = nil): AgentMessage =
   ## Run one blocking turn. `onEvent` runs on the calling thread.
-  if a.isNil or a.closed:
+  if a.isNil:
+    raise newException(IOError, "NiAgent is closed.")
+  var runBundle: RuntimeBundle
+  var runAbort: AbortFlag
+  acquire(a.stateLock)
+  if a.closed or a.bundle.isNil:
+    release(a.stateLock)
     raise newException(IOError, "NiAgent is closed.")
   if a.busy:
+    release(a.stateLock)
     raise newException(IOError, "NiAgent already has an active turn.")
   a.busy = true
-  a.currentAbort = if abort.isNil: newAbortFlag() else: abort
+  runAbort = if abort.isNil: newAbortFlag() else: abort
+  a.currentAbort = runAbort
+  runBundle = a.bundle
+  release(a.stateLock)
   defer:
+    acquire(a.stateLock)
     a.busy = false
     a.currentAbort = nil
+    release(a.stateLock)
   let mapper = proc(ev: AgentEvent) =
     if onEvent.isNil:
       return
     let mapped = mapEvent(ev)
     if mapped.isSome:
       onEvent(mapped.get)
-  a.bundle.rt.runPrompt(text, onEvent = mapper, abort = a.currentAbort, literalPrompt = true)
+  runBundle.rt.runPrompt(text, onEvent = mapper, abort = runAbort, literalPrompt = true)
 
 proc interrupt*(a: NiAgent) =
-  if not a.isNil and not a.currentAbort.isNil:
-    a.currentAbort.aborted = true
+  if a.isNil:
+    return
+  acquire(a.stateLock)
+  let ab = a.currentAbort
+  release(a.stateLock)
+  if not ab.isNil:
+    ab.aborted = true
 
 proc close*(a: NiAgent) =
-  if a.isNil or a.closed:
+  if a.isNil:
     return
+  var toClose: RuntimeBundle = nil
+  var waitAbort: AbortFlag = nil
+  acquire(a.stateLock)
+  if a.closed:
+    release(a.stateLock)
+    return
+  if a.busy:
+    waitAbort = a.currentAbort
+    release(a.stateLock)
+    if not waitAbort.isNil:
+      waitAbort.aborted = true
+    # Wait briefly for an active prompt to unwind before releasing its bundle.
+    for _ in 0 ..< 500:
+      acquire(a.stateLock)
+      let stillBusy = a.busy
+      release(a.stateLock)
+      if not stillBusy:
+        break
+      sleep(10)
+    acquire(a.stateLock)
+    if a.closed or a.busy:
+      release(a.stateLock)
+      return
   a.closed = true
-  a.bundle.close()
+  toClose = a.bundle
   a.bundle = nil
+  release(a.stateLock)
+  if not toClose.isNil:
+    toClose.close()
+  deinitLock(a.stateLock)
 
 proc sessionId*(a: NiAgent): string =
   if a.isNil or a.closed: "" else: a.bundle.rt.session.id

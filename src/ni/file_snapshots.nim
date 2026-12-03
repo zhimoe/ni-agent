@@ -80,9 +80,17 @@ proc fileModeBits(path: string): int =
   except CatchableError:
     0
 
-proc isGitInternalPath(path: string): bool =
-  let p = path.replace('\\', '/')
-  "/.git/" in p or p.endsWith("/.git") or p.endsWith("/.git/config") or p.endsWith("/.git/hooks")
+proc isValidBlobHash*(hash: string): bool =
+  if hash.len != 64:
+    return false
+  for ch in hash:
+    if ch notin {'0'..'9', 'a'..'f'}:
+      return false
+  true
+
+proc isGitInternalPath*(path: string): bool =
+  let p = path.replace('\\', '/').toLowerAscii()
+  p == ".git" or p.startsWith(".git/") or "/.git/" in p or p.endsWith("/.git")
 
 proc relToCwd(cwd, path: string): string =
   ## Relative POSIX path when `path` is inside `cwd`, otherwise "".
@@ -136,13 +144,16 @@ proc putBlob*(store: FileSnapshotStore, data: string): string =
       removeFile(temporary)
 
 proc loadBlob*(store: FileSnapshotStore, hash: string): Option[string] =
-  if hash.len == 0:
+  if not isValidBlobHash(hash):
     return none(string)
   let path = storagePath(store.blobsDir / hash)
   if not fileExists(path):
     return none(string)
   try:
-    some(readFile(path))
+    let data = readFile(path)
+    if sha256Hex(data) != hash:
+      return none(string)
+    some(data)
   except CatchableError:
     none(string)
 

@@ -23,23 +23,25 @@ proc modelToRpcJson*(m: ModelConfig): JsonNode =
   }
 
 proc buildRpcStateJson*(rt: AgentRuntime, isStreaming = false, isCompacting = false): JsonNode =
-  let (msgs, _, _) = rt.session.buildActiveContext()
+  let snap = rt.statusSnapshot()
+  let modes = rt.getQueueModes()
+  let pendingCount = rt.pendingQueueCount()
   result = %*{
-    "model": modelToRpcJson(rt.currentModel),
-    "thinkingLevel": $rt.thinkingLevel,
+    "model": modelToRpcJson(snap.model),
+    "thinkingLevel": $snap.thinkingLevel,
     "isStreaming": isStreaming,
     "isCompacting": isCompacting,
-    "steeringMode": $rt.steeringMode,
-    "followUpMode": $rt.followUpMode,
-    "sessionId": rt.session.id,
-    "autoCompactionEnabled": rt.cfg.settings.compaction.enabled,
-    "messageCount": msgs.len,
-    "pendingMessageCount": rt.steeringQueue.len + rt.followUpQueue.len
+    "steeringMode": $modes.steering,
+    "followUpMode": $modes.followUp,
+    "sessionId": snap.sessionId,
+    "autoCompactionEnabled": snap.autoCompactionEnabled,
+    "messageCount": snap.activeMessageCount,
+    "pendingMessageCount": pendingCount
   }
-  if rt.session.filePath.len > 0:
-    result["sessionFile"] = %rt.session.filePath
-  if rt.session.displayName.len > 0:
-    result["sessionName"] = %rt.session.displayName
+  if snap.sessionFile.len > 0:
+    result["sessionFile"] = %snap.sessionFile
+  if snap.sessionName.len > 0:
+    result["sessionName"] = %snap.sessionName
 
 proc buildContextUsageJson*(rt: AgentRuntime, messages: openArray[AgentMessage]): JsonNode =
   let window = rt.currentModel.contextWindow

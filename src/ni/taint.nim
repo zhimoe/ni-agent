@@ -11,8 +11,24 @@ proc escapeAttribute(text: string): string =
     .replace("<", "&lt;").replace(">", "&gt;")
 
 proc escapeContent(text: string): string =
-  # The model must not be able to close the frame from inside tool output.
-  text.replace(UntrustedClose, "&lt;/untrusted-data&gt;")
+  # The model must not be able to close the frame from inside tool output (case-insensitive).
+  const needle = "</untrusted-data"
+  let lower = text.toLowerAscii()
+  var i = 0
+  result = newStringOfCap(text.len)
+  while i < text.len:
+    let found = lower.find(needle, i)
+    if found < 0:
+      result.add(text[i .. ^1])
+      break
+    result.add(text[i ..< found])
+    result.add("&lt;")
+    result.add(text[found + 1 ..< found + needle.len])
+    var nextIdx = found + needle.len
+    if nextIdx < text.len and text[nextIdx] == '>':
+      result.add("&gt;")
+      inc nextIdx
+    i = nextIdx
 
 proc taintUntrusted*(source, text: string): string =
   if text.len == 0:
@@ -23,10 +39,9 @@ proc taintEnabled*(safety: SafetySettings): bool =
   safety.taintData
 
 proc sourceForTool*(toolName: string): string =
-  ## Harness control results are trusted JSON; everything else is external data.
+  ## Harness control results are trusted JSON; everything else (including subagent outputs) is external data.
   case toolName
-  of "ask_question", "tool_search", "spawn_agent", "send_agent", "list_agents",
-     "wait_agent", "cancel_agent":
+  of "ask_question", "tool_search", "spawn_agent", "send_agent", "list_agents":
     ""
   else:
     if toolName.len == 0: "tool" else: "tool:" & toolName
@@ -64,9 +79,6 @@ proc taintToolResult*(msg: AgentMessage, safety: SafetySettings): AgentMessage =
   for blockItem in msg.resultBlocks:
     var copy = blockItem
     if copy.kind == ckText:
-      if copy.text.startsWith(UntrustedOpen):
-        blocks.add(copy)
-        continue
       copy.text = taintUntrusted(source, copy.text)
     blocks.add(copy)
   result.resultBlocks = blocks

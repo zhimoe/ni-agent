@@ -58,11 +58,12 @@ proc hookEnvironment(inv: HookInvocation): StringTableRef =
     result = newStringTable(modeCaseInsensitive)
   else:
     result = newStringTable(modeCaseSensitive)
-  const allowed = ["PATH", "HOME", "USER", "SHELL", "TERM", "LANG", "TZ",
-    "SystemRoot", "WINDIR", "COMSPEC", "ProgramFiles", "ProgramFiles(x86)",
+  const allowedUpper = ["PATH", "HOME", "USER", "USERPROFILE", "SHELL", "TERM", "LANG", "TZ",
+    "SYSTEMROOT", "WINDIR", "COMSPEC", "PROGRAMFILES", "PROGRAMFILES(X86)",
     "LOCALAPPDATA", "APPDATA", "TMPDIR", "TMP", "TEMP"]
   for key, value in envPairs():
-    if key in allowed or key.startsWith("LC_"):
+    let up = key.toUpperAscii()
+    if up in allowedUpper or up.startsWith("LC_"):
       result[key] = value
   result["NI_HOOK"] = "1"
   result["NI_HOOK_EVENT"] = $inv.event

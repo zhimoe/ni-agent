@@ -1,12 +1,14 @@
 # Core multi-turn Agent runtime: @file expansion, context compaction, streaming LLM turns, and tool execution loop.
 
-import std/[algorithm, base64, hashes, json, monotimes, options, os, strutils, tables, times]
+import std/[algorithm, base64, hashes, json, locks, monotimes, options, os, strutils, tables, times]
 import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, subagents,
           subagent_profiles, loopguard, file_snapshots, utf8, taint, hooks, goal,
           workspace_diff, jsonschema, redaction]
 
 const MaxAgentTurnsPerRun* = 64
 const EmptyReplyNudge* = "Continue the task. Your previous reply was empty; if the work is complete, briefly confirm what changed."
+const ParallelReadOnlyTools* = ["read", "ls", "find", "grep"]
+const MaxParallelReadTools* = 8
 
 type
   AgentEventKind* = enum
@@ -88,6 +90,19 @@ type
     securityMode*: Option[SecurityMode]
     extraSkills*, extraPromptTemplates*: seq[string]
 
+  RuntimeStatusSnapshot* = object
+    sessionId*: string
+    sessionFile*: string
+    sessionName*: string
+    leafId*: string
+    activeMessageCount*: int
+    contextPct*: int
+    totalUsage*: Usage
+    autoCompactionEnabled*: bool
+    oauthBacked*: bool
+    model*: ModelConfig
+    thinkingLevel*: ThinkingLevel
+
   AgentRuntime* = ref object
     cfg*: ConfigBundle
     configOverrides*: RuntimeConfigOverrides
@@ -113,6 +128,10 @@ type
     followUpQueue*: seq[QueuedPrompt]
     steeringMode*: QueueMode
     followUpMode*: QueueMode
+    queueLock*: Lock
+    statusLock*: Lock
+    locksClosed: bool
+    cachedStatus: RuntimeStatusSnapshot
     lastAssistantText*: string
     lastDiff*: string
     subagentProfiles*: seq[AgentProfile]
@@ -174,8 +193,17 @@ proc buildUserPromptMessage*(
     let full = resolvePathFrom(tokenPath, rt.cfg.cwd)
     if not fileExists(full):
       return false
-    let mime = detectPromptImageMime(full)
+    if not rt.security.isNil:
+      let denial = rt.security.checkFileRead(full)
+      if denial.len > 0:
+        attachedNotes.add("[Attachment skipped (" & tokenPath & "): " & denial & "]")
+        return false
+    const MaxAttachmentBytes = 10 * 1024 * 1024
     try:
+      if getFileSize(full) > MaxAttachmentBytes:
+        attachedNotes.add("[Attachment skipped (" & tokenPath & "): exceeds 10 MB limit]")
+        return false
+      let mime = detectPromptImageMime(full)
       if mime.len > 0:
         let enc = base64.encode(readFile(full))
         attachmentBlocks.add(imageBlock(enc, mime))
@@ -335,6 +363,8 @@ proc setGoal*(rt: AgentRuntime, goalText: string, verifierModel = ""): bool =
   rt.goalStore.setGoal(goalText, rt.session.leafId, verifierModel)
   true
 
+proc refreshStatusSnapshot*(rt: AgentRuntime)
+
 proc runGoalCheck*(rt: AgentRuntime, onEvent: AgentEventCallback = nil,
                    abort: AbortFlag = nil): GoalCheck =
   ## One zero-tool verifier call. The caller decides whether to continue the run.
@@ -372,12 +402,8 @@ proc runGoalCheck*(rt: AgentRuntime, onEvent: AgentEventCallback = nil,
     messages = @[newUserMessage(prompt)], tools = @[], thinkingLevel = tlOff,
     cliApiKey = rt.cliApiKey, onEvent = nil, abort = abort)
   result.usage = reply.usage
-  rt.session.totalUsage.inputTokens += reply.usage.inputTokens
-  rt.session.totalUsage.outputTokens += reply.usage.outputTokens
-  rt.session.totalUsage.cacheReadTokens += reply.usage.cacheReadTokens
-  rt.session.totalUsage.cacheWriteTokens += reply.usage.cacheWriteTokens
-  rt.session.totalUsage.totalTokens += reply.usage.totalTokens
-  rt.session.totalUsage.costTotal += reply.usage.costTotal
+  rt.session.recordAuxiliaryUsage(reply.usage)
+  rt.refreshStatusSnapshot()
   if reply.stopReason in {srError, srAborted, srLength}:
     result.error = if reply.errorMessage.len > 0: reply.errorMessage else: "Verifier call failed"
   else:
@@ -506,13 +532,16 @@ proc compactSession*(rt: AgentRuntime, force = false, onEvent: AgentEventCallbac
   )
   let summaryText = collectText(resp.assistantBlocks).strip()
   if resp.stopReason in {srError, srAborted, srLength} or summaryText.len == 0:
+    rt.session.recordAuxiliaryUsage(resp.usage)
+    rt.refreshStatusSnapshot()
     if not onEvent.isNil:
       onEvent(AgentEvent(kind: aekCompaction, compactionReason: reason, compactionAborted: resp.stopReason == srAborted,
-        compactionError: resp.errorMessage))
+        compactionError: resp.errorMessage, compactionUsage: resp.usage))
     return none(string)
 
   let firstKeptId = entries[splitIdx].id
-  discard rt.session.appendCompaction(summaryText, firstKeptId, estTokens)
+  discard rt.session.appendCompaction(summaryText, firstKeptId, estTokens, resp.usage)
+  rt.refreshStatusSnapshot()
   if not onEvent.isNil:
     let (kept, _, _) = rt.session.buildActiveContext()
     onEvent(AgentEvent(kind: aekCompaction, tokensBefore: estTokens, summaryText: summaryText,
@@ -562,6 +591,8 @@ proc restoreSessionState*(rt: AgentRuntime, keepModel = false, keepThinking = fa
           break
   if not keepThinking:
     rt.thinkingLevel = savedThinking.get(rt.thinkingLevel)
+  rt.thinkingLevel = clampThinkingLevel(rt.currentModel, rt.thinkingLevel)
+  rt.refreshStatusSnapshot()
   rt.thinkingLevel = clampThinkingLevel(rt.currentModel, rt.thinkingLevel)
 
 proc switchSession*(rt: AgentRuntime, session: SessionManager) =
@@ -614,6 +645,8 @@ proc newAgentRuntime*(
     lastAssistantText: "",
     lastDiff: ""
   )
+  initLock(result.queueLock)
+  initLock(result.statusLock)
   let discoveredProfiles = discoverSubagentProfiles(cfg.agentDir, cfg.cwd, cfg.projectTrusted)
   result.subagentProfiles = discoveredProfiles.profiles
   result.subagentProfileDiagnostics = discoveredProfiles.diagnostics
@@ -621,40 +654,150 @@ proc newAgentRuntime*(
   result.goalStore = openGoalStore(session)
   result.restoreSessionState(keepModel, keepThinking)
 
+proc close*(rt: AgentRuntime) =
+  ## Release runtime locks and break callback cycles. Idempotent.
+  if rt.isNil or rt.locksClosed:
+    return
+  rt.locksClosed = true
+  rt.askQuestion = nil
+  if not rt.security.isNil:
+    rt.security.prompt = nil
+  deinitLock(rt.queueLock)
+  deinitLock(rt.statusLock)
+
+proc refreshStatusSnapshot*(rt: AgentRuntime) =
+  ## Publish an immutable status snapshot safe for UI/RPC threads to read during an active turn.
+  if rt.isNil or rt.session.isNil or rt.locksClosed:
+    return
+  let (msgs, _, _) = rt.session.buildActiveContext()
+  let ctxPct = if rt.currentModel.contextWindow > 0 and msgs.len > 0:
+      let estTok = estimateContextTokens(rt.runtimeSystemPrompt(), msgs)
+      clamp((estTok * 100) div rt.currentModel.contextWindow, 1, 100)
+    else:
+      0
+  let oauthBacked = rt.currentModel.provider == "kimi-coding" or
+    (not rt.cfg.isNil and rt.cfg.auth.hasKey(rt.currentModel.provider) and
+     rt.cfg.auth[rt.currentModel.provider].kind == ckOAuth)
+  let snap = RuntimeStatusSnapshot(
+    sessionId: rt.session.id,
+    sessionFile: rt.session.filePath,
+    sessionName: rt.session.displayName,
+    leafId: rt.session.leafId,
+    activeMessageCount: msgs.len,
+    contextPct: ctxPct,
+    totalUsage: rt.session.totalUsage,
+    autoCompactionEnabled: (not rt.cfg.isNil and rt.cfg.settings.compaction.enabled),
+    oauthBacked: oauthBacked,
+    model: rt.currentModel,
+    thinkingLevel: rt.thinkingLevel
+  )
+  acquire(rt.statusLock)
+  rt.cachedStatus = snap
+  release(rt.statusLock)
+
+proc statusSnapshot*(rt: AgentRuntime): RuntimeStatusSnapshot =
+  ## Read the latest published runtime status without touching session internals.
+  acquire(rt.statusLock)
+  result = rt.cachedStatus
+  release(rt.statusLock)
+
+proc enqueueSteering*(rt: AgentRuntime, prompt: QueuedPrompt) =
+  acquire(rt.queueLock)
+  rt.steeringQueue.add(prompt)
+  release(rt.queueLock)
+
+proc enqueueFollowUp*(rt: AgentRuntime, prompt: QueuedPrompt) =
+  acquire(rt.queueLock)
+  rt.followUpQueue.add(prompt)
+  release(rt.queueLock)
+
+proc clearQueuedPrompts*(rt: AgentRuntime): tuple[steering, followUp: seq[string]] =
+  acquire(rt.queueLock)
+  for prompt in rt.steeringQueue: result.steering.add(prompt.text)
+  for prompt in rt.followUpQueue: result.followUp.add(prompt.text)
+  rt.steeringQueue.setLen(0)
+  rt.followUpQueue.setLen(0)
+  release(rt.queueLock)
+
+proc queuedTexts*(rt: AgentRuntime): tuple[steering, followUp: seq[string]] =
+  acquire(rt.queueLock)
+  for prompt in rt.steeringQueue: result.steering.add(prompt.text)
+  for prompt in rt.followUpQueue: result.followUp.add(prompt.text)
+  release(rt.queueLock)
+
+proc pendingQueueCount*(rt: AgentRuntime): int =
+  acquire(rt.queueLock)
+  result = rt.steeringQueue.len + rt.followUpQueue.len
+  release(rt.queueLock)
+
+proc hasQueuedPrompts*(rt: AgentRuntime): bool =
+  rt.pendingQueueCount() > 0
+
+proc setSteeringMode*(rt: AgentRuntime, mode: QueueMode) =
+  acquire(rt.queueLock)
+  rt.steeringMode = mode
+  release(rt.queueLock)
+
+proc setFollowUpMode*(rt: AgentRuntime, mode: QueueMode) =
+  acquire(rt.queueLock)
+  rt.followUpMode = mode
+  release(rt.queueLock)
+
+proc getQueueModes*(rt: AgentRuntime): tuple[steering, followUp: QueueMode] =
+  acquire(rt.queueLock)
+  result = (rt.steeringMode, rt.followUpMode)
+  release(rt.queueLock)
+
 proc switchModel*(rt: AgentRuntime, newModel: ModelConfig) =
   ## Switch active model and record ModelChangeEntry in session history.
   rt.currentModel = newModel
   rt.session.appendModelChange(newModel.provider, newModel.id)
+  rt.refreshStatusSnapshot()
 
 proc switchThinkingLevel*(rt: AgentRuntime, level: ThinkingLevel) =
   ## Switch thinking level and record ThinkingLevelChangeEntry in session history.
   rt.thinkingLevel = level
   rt.session.appendThinkingChange(level)
+  rt.refreshStatusSnapshot()
 
 proc emitQueueUpdate*(rt: AgentRuntime, onEvent: AgentEventCallback) =
   if not onEvent.isNil:
-    var ev = AgentEvent(kind: aekQueueUpdate)
-    for prompt in rt.steeringQueue: ev.queuedSteering.add(prompt.text)
-    for prompt in rt.followUpQueue: ev.queuedFollowUps.add(prompt.text)
-    onEvent(ev)
+    let (steering, followUp) = rt.queuedTexts()
+    onEvent(AgentEvent(kind: aekQueueUpdate, queuedSteering: steering, queuedFollowUps: followUp))
 
 proc appendObservedMessage(rt: AgentRuntime, msg: AgentMessage, onEvent: AgentEventCallback): string =
   result = rt.session.appendMessage(msg)
+  rt.refreshStatusSnapshot()
   if not onEvent.isNil:
     onEvent(AgentEvent(kind: aekMessage, observedMessage: msg, observedEntryId: result))
 
-proc appendQueuedPrompts(rt: AgentRuntime, queue: var seq[QueuedPrompt], mode: QueueMode,
-                         onEvent: AgentEventCallback): bool =
-  if queue.len == 0:
-    return false
-  let count = if mode == qmAll: queue.len else: 1
-  for i in 0 ..< count:
-    let prompt = queue[i]
-    discard rt.appendObservedMessage(rt.buildUserPromptMessage(prompt.text, extraImages = prompt.images), onEvent)
-  if mode == qmAll:
-    queue.setLen(0)
+proc takeQueuedPrompts(rt: AgentRuntime, isSteering: bool): seq[QueuedPrompt] =
+  acquire(rt.queueLock)
+  if isSteering:
+    if rt.steeringQueue.len > 0:
+      if rt.steeringMode == qmAll:
+        result = rt.steeringQueue
+        rt.steeringQueue.setLen(0)
+      else:
+        result = @[rt.steeringQueue[0]]
+        rt.steeringQueue.delete(0)
   else:
-    queue.delete(0)
+    if rt.followUpQueue.len > 0:
+      if rt.followUpMode == qmAll:
+        result = rt.followUpQueue
+        rt.followUpQueue.setLen(0)
+      else:
+        result = @[rt.followUpQueue[0]]
+        rt.followUpQueue.delete(0)
+  release(rt.queueLock)
+
+proc appendQueuedPrompts(rt: AgentRuntime, isSteering: bool,
+                         onEvent: AgentEventCallback): bool =
+  let prompts = rt.takeQueuedPrompts(isSteering)
+  if prompts.len == 0:
+    return false
+  for prompt in prompts:
+    discard rt.appendObservedMessage(rt.buildUserPromptMessage(prompt.text, extraImages = prompt.images), onEvent)
   rt.emitQueueUpdate(onEvent)
   true
 
@@ -718,6 +861,13 @@ proc prepareSubagent(rt: AgentRuntime, profile: AgentProfile,
     else:
       result.contextMessages = arr
 
+proc makePoolIdleCallback(previousIdle: AbortIdleCallback, pool: SubagentManager): AbortIdleCallback =
+  proc(): bool =
+    if not previousIdle.isNil and previousIdle():
+      return true
+    pool.poll()
+    false
+
 proc runPrompt*(
   rt: AgentRuntime,
   rawPrompt: string,
@@ -730,7 +880,6 @@ proc runPrompt*(
   ## Submit a user prompt and run the agent tool-calling loop to completion.
   let turnAbort = if abort.isNil: newAbortFlag() else: abort
   let previousIdle = turnAbort.onIdle
-  let idle = if previousIdle.isNil: rt.providerRegistry.onIdleTick else: previousIdle
   var pool: SubagentManager = nil
   if rt.subagentsEnabled:
     if rt.subagentManager.isNil:
@@ -738,13 +887,10 @@ proc runPrompt*(
         rt.cfg.settings.safety)
     pool = rt.subagentManager
     pool.beginRun()
-  if pool.isNil:
-    turnAbort.onIdle = idle
-  else:
-    turnAbort.onIdle = proc() =
-      if not idle.isNil: idle()
-      pool.poll()
+  if not pool.isNil:
+    turnAbort.onIdle = makePoolIdleCallback(previousIdle, pool)
   defer: turnAbort.onIdle = previousIdle
+  rt.refreshStatusSnapshot()
   if not pool.isNil:
     for report in pool.takeReports():
       var body = report.text
@@ -757,12 +903,8 @@ proc runPrompt*(
         body = taintUntrusted("subagent:" & report.id, body)
       let text = "[subagent report: " & report.profile & " (" & report.id & ")]\n" & body
       discard rt.appendObservedMessage(newUserMessage(text), onEvent)
-      rt.session.totalUsage.inputTokens += report.usage.inputTokens
-      rt.session.totalUsage.outputTokens += report.usage.outputTokens
-      rt.session.totalUsage.cacheReadTokens += report.usage.cacheReadTokens
-      rt.session.totalUsage.cacheWriteTokens += report.usage.cacheWriteTokens
-      rt.session.totalUsage.totalTokens += report.usage.totalTokens
-      rt.session.totalUsage.costTotal += report.usage.costTotal
+      rt.session.recordAuxiliaryUsage(report.usage)
+      rt.refreshStatusSnapshot()
       if not onEvent.isNil:
         onEvent(AgentEvent(kind: aekNotice,
           text: "Subagent " & report.id & " (" & report.profile & ") finished."))
@@ -786,21 +928,42 @@ proc runPrompt*(
         onEvent(AgentEvent(kind: aekNotice,
           text: "[hook] " & redactToolText(notice, rt.cfg.settings.safety)))
     if turnAbort.aborted:
-      return AgentMessage(role: mrAssistant, timestampMs: nowUnixMs(),
+      let abortedMsg = AgentMessage(role: mrAssistant, timestampMs: nowUnixMs(),
         stopReason: srAborted, assistantBlocks: @[])
+      if not onEvent.isNil:
+        onEvent(AgentEvent(kind: aekRunEnd, finalMessage: abortedMsg, totalTurns: 0))
+      if not pool.isNil:
+        pool.endRun(keepForeground = false)
+      return abortedMsg
     if userHook.deny.len > 0:
       discard rt.appendObservedMessage(newUserMessage(rawPrompt), onEvent)
+      let denyText = redactToolText(userHook.deny, rt.cfg.settings.safety)
       let blocked = AgentMessage(role: mrAssistant, timestampMs: nowUnixMs(),
-        stopReason: srStop, assistantBlocks: @[textBlock("Blocked by user_prompt hook: " & userHook.deny)])
-      discard rt.appendObservedMessage(blocked, onEvent)
+        stopReason: srStop, assistantBlocks: @[textBlock("Blocked by user_prompt hook: " & denyText)])
+      let blockedEntryId = rt.appendObservedMessage(blocked, onEvent)
       if not onEvent.isNil:
-        onEvent(AgentEvent(kind: aekAssistantEnd, assistantMessage: blocked))
+        onEvent(AgentEvent(kind: aekAssistantEnd, assistantMessage: blocked, assistantEntryId: blockedEntryId))
+        onEvent(AgentEvent(kind: aekRunEnd, finalMessage: blocked, totalTurns: 0))
+      if not pool.isNil:
+        pool.endRun(keepForeground = false)
       return blocked
     if userHook.context.len > 0:
       var context = redactToolText(userHook.context, rt.cfg.settings.safety)
       if rt.cfg.settings.safety.taintData:
         context = taintUntrusted("hook:user_prompt", context)
       promptText.add("\n\n" & context)
+  let missingTools = rt.session.trailingIncompleteToolCalls()
+  if missingTools.len > 0:
+    for tc in missingTools:
+      let recovered = newToolResultMessage(tc.id, tc.name, ToolOutput(
+        content: @[textBlock(IncompleteToolResultText)],
+        isError: true
+      ))
+      discard rt.appendObservedMessage(recovered, onEvent)
+    if not onEvent.isNil:
+      onEvent(AgentEvent(kind: aekNotice,
+        text: "Recovered " & $missingTools.len & " incomplete tool call(s) from an interrupted previous turn."))
+
   let userMsg = if literalPrompt: newUserMessage(promptText)
     else: rt.buildUserPromptMessage(promptText, explicitFiles, extraImages)
   discard rt.appendObservedMessage(userMsg, onEvent)
@@ -871,6 +1034,7 @@ proc runPrompt*(
     let assistantEntryId = if assistantMsg.assistantBlocks.len > 0 or assistantMsg.stopReason == srError:
         rt.session.appendMessage(assistantMsg)
       else: ""
+    rt.refreshStatusSnapshot()
 
     if not onEvent.isNil:
       onEvent(AgentEvent(kind: aekAssistantEnd, assistantMessage: assistantMsg, assistantEntryId: assistantEntryId))
@@ -882,9 +1046,10 @@ proc runPrompt*(
     if assistantMsg.stopReason == srStop and not hasVisibleText and not hasToolCalls and
         not turnAbort.aborted and rt.cfg.settings.emptyReply.enabled and
         emptyReplyRetries < rt.cfg.settings.emptyReply.maxRetries and
-        rt.steeringQueue.len == 0 and rt.followUpQueue.len == 0:
+        not rt.hasQueuedPrompts():
       inc emptyReplyRetries
       if not onEvent.isNil:
+        onEvent(AgentEvent(kind: aekTurnEnd, assistantMessage: assistantMsg))
         onEvent(AgentEvent(kind: aekNotice,
           text: "Model returned an empty reply; asking it to continue (" &
             $emptyReplyRetries & "/" & $rt.cfg.settings.emptyReply.maxRetries & ")."))
@@ -906,7 +1071,7 @@ proc runPrompt*(
       if turnAbort.aborted:
         lastAssistant.stopReason = srAborted
         break
-      if rt.steeringQueue.len == 0 and rt.followUpQueue.len == 0 and
+      if not rt.hasQueuedPrompts() and
           rt.cfg.settings.hooks.enabled and rt.cfg.settings.hooks.stop.len > 0 and
           stopHookContinues < HookMaxContinue:
         let stopHook = runHooks(rt.cfg.settings.hooks.stop, HookInvocation(
@@ -928,7 +1093,7 @@ proc runPrompt*(
           continue
       if rt.goalStore.isArmed and rt.cfg.settings.goal.enabled and
           goalChecksThisRun < rt.cfg.settings.goal.maxChecksPerRun and
-          rt.steeringQueue.len == 0 and rt.followUpQueue.len == 0:
+          not rt.hasQueuedPrompts():
         let check = rt.runGoalCheck(onEvent = onEvent, abort = turnAbort)
         inc goalChecksThisRun
         if check.satisfied:
@@ -945,11 +1110,11 @@ proc runPrompt*(
           emptyReplyRetries = 0
           continue
         break
-      if rt.steeringQueue.len == 0 and rt.followUpQueue.len == 0:
+      if not rt.hasQueuedPrompts():
         break
       if turns < rt.maxTurnsPerRun:
-        let appended = rt.appendQueuedPrompts(rt.steeringQueue, rt.steeringMode, onEvent) or
-          rt.appendQueuedPrompts(rt.followUpQueue, rt.followUpMode, onEvent)
+        let appended = rt.appendQueuedPrompts(isSteering = true, onEvent) or
+          rt.appendQueuedPrompts(isSteering = false, onEvent)
         if appended:
           loopGuard.reset()
           emptyReplyRetries = 0
@@ -993,16 +1158,218 @@ proc runPrompt*(
         else:
           pool.manage(name, args, turnAbort)
 
+    type
+      ParallelToolResult = object
+        output: ToolOutput
+        durationMs: int64
+
+      ParallelToolJob = object
+        registry: ToolRegistry
+        name: string
+        argsJson: string
+        cwd: string
+        settings: NiSettings
+        security: SecurityPolicy
+        parentAbort: AbortFlag
+        sessionId: string
+        modelId: string
+        slot: ptr ParallelToolResult
+
+    proc runParallelReadTool(job: ParallelToolJob) {.thread, gcsafe.} =
+      let started = getMonoTime()
+      let workerAbort = newAbortFlag()
+      workerAbort.aborted = job.parentAbort.aborted
+      workerAbort.onIdle = proc(): bool =
+        job.parentAbort.aborted
+      defer: workerAbort.onIdle = nil
+      let ctx = ToolContext(
+        cwd: job.cwd,
+        settings: job.settings,
+        security: job.security,
+        abort: workerAbort,
+        sessionId: job.sessionId,
+        modelId: job.modelId
+      )
+      let parsedArgs =
+        if job.argsJson.len > 0:
+          try: parseJson(job.argsJson)
+          except CatchableError: newJObject()
+        else:
+          newJObject()
+      var res: ToolOutput
+      try:
+        {.cast(gcsafe).}:
+          res = job.registry.invokeTool(job.name, parsedArgs, ctx)
+      except CatchableError as e:
+        res = ToolOutput(content: @[textBlock("Tool execution error: " & e.msg)], isError: true)
+      job.slot[] = ParallelToolResult(
+        output: res,
+        durationMs: (getMonoTime() - started).inMilliseconds
+      )
+
+    proc isParallelReadOnly(name: string): bool =
+      name in ParallelReadOnlyTools and rt.toolRegistry.tools.hasKey(name)
+
     var loopAborted = false
     var loopAbortReason = ""
 
+    proc finalizeToolResult(toolIndex: int, tc: ContentBlock, hookFile: string,
+                            initialOut: ToolOutput, toolRan: bool, durationMs: int64,
+                            toolResults: var seq[AgentMessage],
+                            startedEndIndex = -1) =
+      var outp = redactToolOutput(initialOut, rt.cfg.settings.safety)
+      if toolRan and rt.cfg.settings.hooks.enabled and rt.cfg.settings.hooks.afterTool.len > 0:
+        let afterHook = runHooks(rt.cfg.settings.hooks.afterTool, HookInvocation(
+          event: heAfterTool, settings: rt.cfg.settings, policy: rt.security,
+          cwd: rt.cfg.cwd, sessionId: rt.session.id, toolName: tc.name,
+          toolCallId: tc.id, file: hookFile, toolArgs: tc.arguments,
+          toolOutput: collectText(outp.content), abort: turnAbort))
+        for notice in afterHook.notices:
+          if not onEvent.isNil:
+            onEvent(AgentEvent(kind: aekNotice,
+              text: "[hook] " & redactToolText(notice, rt.cfg.settings.safety)))
+        if afterHook.replace.len > 0:
+          var kept: seq[ContentBlock] = @[]
+          for blockItem in outp.content:
+            if blockItem.kind != ckText:
+              kept.add(blockItem)
+          outp.content = @[textBlock(redactToolText(afterHook.replace, rt.cfg.settings.safety))] & kept
+        elif afterHook.append.len > 0:
+          outp.content.add(textBlock(redactToolText(afterHook.append, rt.cfg.settings.safety)))
+      let observation = loopGuard.observe(tc.name, tc.arguments, outp)
+      if observation.verdict in {lvWarn, lvAbort}:
+        let notice = loopNoticeText(tc.name, observation.repeats, observation.verdict == lvAbort)
+        outp.content.add(textBlock("[harness note] " & notice))
+        if not onEvent.isNil:
+          onEvent(AgentEvent(kind: aekNotice, text: notice))
+        if observation.verdict == lvAbort:
+          loopAborted = true
+          loopAbortReason = notice
+      if outp.diff.len > 0:
+        rt.lastDiff = outp.diff
+
+      if not onEvent.isNil:
+        onEvent(AgentEvent(kind: aekToolEnd, endToolCallId: tc.id, endToolName: tc.name, toolOutput: outp,
+          toolDurationMs: durationMs))
+
+      var prepared: PreparedChanges = nil
+      if snapshotStore.isSome and rt.session.persist and outp.mutations.len > 0:
+        try:
+          prepared = snapshotStore.get.prepare(tc.id, tc.name, rt.session.cwd, rt.security, outp.mutations)
+        except CatchableError as e:
+          snapshotStore.get.diagnostics.add("Snapshot capture failed: " & e.msg)
+
+      let toolMessage = newToolResultMessage(tc.id, tc.name, outp)
+      toolResults.add(toolMessage)
+      let toolEntryId = rt.appendObservedMessage(toolMessage, onEvent)
+      if prepared != nil:
+        snapshotStore.get.commit(toolEntryId, prepared)
+
+      if loopAborted:
+        for skippedIndex in toolIndex + 1 ..< toolCalls.len:
+          let skipped = toolCalls[skippedIndex]
+          let skippedOut = ToolOutput(
+            content: @[textBlock("Skipped: the run was stopped after a repeated identical tool call.")],
+            isError: true)
+          if skippedIndex < startedEndIndex and not onEvent.isNil:
+            onEvent(AgentEvent(kind: aekToolEnd, endToolCallId: skipped.id,
+              endToolName: skipped.name, toolOutput: skippedOut, toolDurationMs: 0))
+          let skippedMessage = newToolResultMessage(skipped.id, skipped.name, skippedOut)
+          toolResults.add(skippedMessage)
+          discard rt.appendObservedMessage(skippedMessage, onEvent)
+
     var toolResults: seq[AgentMessage]
-    for toolIndex, tc in toolCalls.pairs:
+    var toolIndex = 0
+    while toolIndex < toolCalls.len:
+      let tc = toolCalls[toolIndex]
       if turnAbort.aborted:
         let abortedOut = ToolOutput(content: @[textBlock("Tool execution cancelled by user")], isError: true)
         let toolMessage = newToolResultMessage(tc.id, tc.name, abortedOut)
         toolResults.add(toolMessage)
         discard rt.appendObservedMessage(toolMessage, onEvent)
+        inc toolIndex
+        continue
+
+      # Execute consecutive built-in read-only tool calls concurrently, then commit results in deterministic order.
+      if isParallelReadOnly(tc.name) and toolIndex + 1 < toolCalls.len and
+          isParallelReadOnly(toolCalls[toolIndex + 1].name):
+        var batchEnd = toolIndex + 1
+        while batchEnd < toolCalls.len and batchEnd - toolIndex < MaxParallelReadTools and
+            isParallelReadOnly(toolCalls[batchEnd].name):
+          inc batchEnd
+        let batchLen = batchEnd - toolIndex
+        var hookFiles = newSeq[string](batchLen)
+        var preFinished = newSeq[bool](batchLen)
+        var preOutputs = newSeq[ToolOutput](batchLen)
+        var parallelResults = newSeq[ParallelToolResult](batchLen)
+        var threads = newSeq[Thread[ParallelToolJob]](batchLen)
+        var spawned = newSeq[bool](batchLen)
+
+        for k in 0 ..< batchLen:
+          let call = toolCalls[toolIndex + k]
+          if not onEvent.isNil:
+            onEvent(AgentEvent(kind: aekToolStart, toolCallId: call.id, toolName: call.name, toolArgs: call.arguments))
+          hookFiles[k] = if call.arguments.isNil: ""
+            else: call.arguments{"path"}.getStr(call.arguments{"file"}.getStr(""))
+          if turnAbort.aborted:
+            preFinished[k] = true
+            preOutputs[k] = ToolOutput(content: @[textBlock("Tool execution cancelled by user")], isError: true)
+            continue
+          if rt.cfg.settings.hooks.enabled and rt.cfg.settings.hooks.beforeTool.len > 0:
+            let beforeHook = runHooks(rt.cfg.settings.hooks.beforeTool, HookInvocation(
+              event: heBeforeTool, settings: rt.cfg.settings, policy: rt.security,
+              cwd: rt.cfg.cwd, sessionId: rt.session.id, toolName: call.name,
+              toolCallId: call.id, file: hookFiles[k], toolArgs: call.arguments, abort: turnAbort))
+            for notice in beforeHook.notices:
+              if not onEvent.isNil:
+                onEvent(AgentEvent(kind: aekNotice,
+                  text: "[hook] " & redactToolText(notice, rt.cfg.settings.safety)))
+            if turnAbort.aborted:
+              preFinished[k] = true
+              preOutputs[k] = ToolOutput(content: @[textBlock("Tool execution cancelled by user")], isError: true)
+            elif beforeHook.deny.len > 0:
+              preFinished[k] = true
+              let denyText = redactToolText(beforeHook.deny, rt.cfg.settings.safety)
+              preOutputs[k] = ToolOutput(content: @[textBlock("Blocked by before_tool hook: " & denyText)],
+                isError: true)
+
+        try:
+          for k in 0 ..< batchLen:
+            if preFinished[k]:
+              continue
+            let call = toolCalls[toolIndex + k]
+            let job = ParallelToolJob(
+              registry: rt.toolRegistry,
+              name: call.name,
+              argsJson: (if call.arguments.isNil: "{}" else: $call.arguments),
+              cwd: rt.cfg.cwd,
+              settings: rt.cfg.settings,
+              security: rt.security,
+              parentAbort: turnAbort,
+              sessionId: rt.session.id,
+              modelId: rt.currentModel.provider & "/" & rt.currentModel.id,
+              slot: addr parallelResults[k]
+            )
+            createThread(threads[k], runParallelReadTool, job)
+            spawned[k] = true
+        finally:
+          for k in 0 ..< batchLen:
+            if spawned[k]:
+              joinThread(threads[k])
+
+        for k in 0 ..< batchLen:
+          let call = toolCalls[toolIndex + k]
+          let outp = if preFinished[k]: preOutputs[k] else: parallelResults[k].output
+          let dur = if preFinished[k]: 0'i64 else: parallelResults[k].durationMs
+          finalizeToolResult(toolIndex + k, call, hookFiles[k], outp,
+            toolRan = not preFinished[k], durationMs = dur, toolResults = toolResults,
+            startedEndIndex = batchEnd)
+          if loopAborted:
+            break
+
+        if loopAborted:
+          break
+        toolIndex = batchEnd
         continue
 
       if not onEvent.isNil:
@@ -1042,64 +1409,12 @@ proc runPrompt*(
       else:
         outp = rt.toolRegistry.invokeTool(tc.name, tc.arguments, toolCtx)
         toolRan = true
-      outp = redactToolOutput(outp, rt.cfg.settings.safety)
-      if toolRan and rt.cfg.settings.hooks.enabled and rt.cfg.settings.hooks.afterTool.len > 0:
-        let afterHook = runHooks(rt.cfg.settings.hooks.afterTool, HookInvocation(
-          event: heAfterTool, settings: rt.cfg.settings, policy: rt.security,
-          cwd: rt.cfg.cwd, sessionId: rt.session.id, toolName: tc.name,
-          toolCallId: tc.id, file: hookFile, toolArgs: tc.arguments,
-          toolOutput: collectText(outp.content), abort: turnAbort))
-        for notice in afterHook.notices:
-          if not onEvent.isNil:
-            onEvent(AgentEvent(kind: aekNotice,
-              text: "[hook] " & redactToolText(notice, rt.cfg.settings.safety)))
-        if afterHook.replace.len > 0:
-          var kept: seq[ContentBlock] = @[]
-          for blockItem in outp.content:
-            if blockItem.kind != ckText:
-              kept.add(blockItem)
-          outp.content = @[textBlock(redactToolText(afterHook.replace, rt.cfg.settings.safety))] & kept
-        elif afterHook.append.len > 0:
-          outp.content.add(textBlock(redactToolText(afterHook.append, rt.cfg.settings.safety)))
-      let observation = loopGuard.observe(tc.name, tc.arguments, outp)
-      if observation.verdict in {lvWarn, lvAbort}:
-        let notice = loopNoticeText(tc.name, observation.repeats, observation.verdict == lvAbort)
-        outp.content.add(textBlock("[harness note] " & notice))
-        if not onEvent.isNil:
-          onEvent(AgentEvent(kind: aekNotice, text: notice))
-        if observation.verdict == lvAbort:
-          loopAborted = true
-          loopAbortReason = notice
-      if outp.diff.len > 0:
-        rt.lastDiff = outp.diff
 
-      if not onEvent.isNil:
-        onEvent(AgentEvent(kind: aekToolEnd, endToolCallId: tc.id, endToolName: tc.name, toolOutput: outp,
-          toolDurationMs: (getMonoTime() - toolStarted).inMilliseconds))
-
-      var prepared: PreparedChanges = nil
-      if snapshotStore.isSome and rt.session.persist and outp.mutations.len > 0:
-        try:
-          prepared = snapshotStore.get.prepare(tc.id, tc.name, rt.session.cwd, rt.security, outp.mutations)
-        except CatchableError as e:
-          snapshotStore.get.diagnostics.add("Snapshot capture failed: " & e.msg)
-
-      let toolMessage = newToolResultMessage(tc.id, tc.name, outp)
-      toolResults.add(toolMessage)
-      let toolEntryId = rt.appendObservedMessage(toolMessage, onEvent)
-      if prepared != nil:
-        snapshotStore.get.commit(toolEntryId, prepared)
-
+      finalizeToolResult(toolIndex, tc, hookFile, outp, toolRan = toolRan,
+        durationMs = (getMonoTime() - toolStarted).inMilliseconds, toolResults = toolResults)
       if loopAborted:
-        for skippedIndex in toolIndex + 1 ..< toolCalls.len:
-          let skipped = toolCalls[skippedIndex]
-          let skippedOut = ToolOutput(
-            content: @[textBlock("Skipped: the run was stopped after a repeated identical tool call.")],
-            isError: true)
-          let skippedMessage = newToolResultMessage(skipped.id, skipped.name, skippedOut)
-          toolResults.add(skippedMessage)
-          discard rt.appendObservedMessage(skippedMessage, onEvent)
         break
+      inc toolIndex
 
     if not onEvent.isNil:
       onEvent(AgentEvent(kind: aekTurnEnd, assistantMessage: assistantMsg, turnToolResults: toolResults))
@@ -1108,7 +1423,7 @@ proc runPrompt*(
       lastAssistant.errorMessage = loopAbortReason
       break
     if not turnAbort.aborted and turns < rt.maxTurnsPerRun:
-      if rt.appendQueuedPrompts(rt.steeringQueue, rt.steeringMode, onEvent):
+      if rt.appendQueuedPrompts(isSteering = true, onEvent):
         loopGuard.reset()
         emptyReplyRetries = 0
 
@@ -1116,6 +1431,9 @@ proc runPrompt*(
     lastAssistant.stopReason = srAborted
   if not pool.isNil:
     pool.endRun(keepForeground = lastAssistant.stopReason notin {srAborted, srError})
+    let subUsage = pool.drainUnreportedUsage()
+    rt.session.recordAuxiliaryUsage(subUsage)
+    rt.refreshStatusSnapshot()
   if not onEvent.isNil:
     var messages: seq[AgentMessage]
     for i in firstNewEntry ..< rt.session.entries.len:

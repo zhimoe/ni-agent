@@ -222,6 +222,108 @@ suite "File snapshots and rewind":
     check clearPendingRewindJournal(sm)
     check not inspectRewindJournal(sm).pending
 
+  test "recoverRewindJournal resumes an interrupted multi-file rewind and moves the branch":
+    let ws = workspace("ni_rewind_recover_resume")
+    defer: removeDir(storagePath(ws.root))
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    defer: sm.close()
+    let startId = sm.appendMessage(newUserMessage("start"))
+    let store = openFileSnapshotStore(sm).get()
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    writeFile(ws.cwd / "a.txt", "v1")
+    discard recordChange(sm, store, policy, "call_1", "a.txt", some("v1"), some("v2"))
+    let afterId = recordChange(sm, store, policy, "call_2", "b.txt", none(string), some("created"))
+
+    # Block b.txt with a directory so a.txt restores to v1 while b.txt fails.
+    removeFile(ws.cwd / "b.txt")
+    createDir(ws.cwd / "b.txt")
+    writeFile(ws.cwd / "b.txt" / "nested.txt", "blocker")
+
+    let plan = planRewind(sm, store, startId)
+    let first = applyRewind(sm, store, plan, force = true)
+    check not first.branchMoved
+    check sm.leafId == afterId
+    check readFile(ws.cwd / "a.txt") == "v1"
+    check inspectRewindJournal(sm).pending
+
+    # Remove the directory blocker and resume the journal.
+    removeDir(ws.cwd / "b.txt")
+    let resumed = recoverRewindJournal(sm, rrmResume)
+    check resumed.branchMoved
+    check resumed.errorMessage.len == 0
+    check sm.leafId == startId
+    check readFile(ws.cwd / "a.txt") == "v1"
+    check not fileExists(ws.cwd / "b.txt")
+    check not inspectRewindJournal(sm).pending
+
+  test "recoverRewindJournal rolls back partially moved files and keeps original branch":
+    let ws = workspace("ni_rewind_recover_rollback")
+    defer: removeDir(storagePath(ws.root))
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    defer: sm.close()
+    let startId = sm.appendMessage(newUserMessage("start"))
+    let store = openFileSnapshotStore(sm).get()
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    writeFile(ws.cwd / "a.txt", "v1")
+    discard recordChange(sm, store, policy, "call_1", "a.txt", some("v1"), some("v2"))
+    let afterId = recordChange(sm, store, policy, "call_2", "b.txt", none(string), some("created"))
+
+    removeFile(ws.cwd / "b.txt")
+    createDir(ws.cwd / "b.txt")
+    writeFile(ws.cwd / "b.txt" / "nested.txt", "blocker")
+
+    let first = applyRewind(sm, store, planRewind(sm, store, startId), force = true)
+    check not first.branchMoved
+    check readFile(ws.cwd / "a.txt") == "v1"
+
+    # Rollback must restore a.txt to v2 while leaving the unrelated blocker untouched (or failing cleanly).
+    removeDir(ws.cwd / "b.txt")
+    let rolled = recoverRewindJournal(sm, rrmRollback, force = true)
+    check not rolled.branchMoved
+    check rolled.errorMessage.len == 0
+    check sm.leafId == afterId
+    check readFile(ws.cwd / "a.txt") == "v2"
+    check readFile(ws.cwd / "b.txt") == "created"
+    check not inspectRewindJournal(sm).pending
+
+  test "CLI rewind recover status and resume work end to end":
+    let niBin = getCurrentDir() / addFileExt("ni", ExeExt)
+    if not fileExists(niBin):
+      skip()
+    else:
+      let ws = workspace("ni_rewind_cli_recover")
+      defer: removeDir(storagePath(ws.root))
+      let agentDir = ws.root / "agent"
+      createDir(agentDir)
+      let sm = newTestSession(ws.cwd, ws.sessions)
+      let startId = sm.appendMessage(newUserMessage("start"))
+      let store = openFileSnapshotStore(sm).get()
+      let policy = newSecurityPolicy(ws.cwd, agentDir, smPermissive)
+      writeFile(ws.cwd / "a.txt", "base")
+      discard recordChange(sm, store, policy, "call_1", "a.txt", some("base"), some("after"))
+      discard recordChange(sm, store, policy, "call_2", "b.txt", none(string), some("new"))
+      removeFile(ws.cwd / "b.txt")
+      createDir(ws.cwd / "b.txt")
+      writeFile(ws.cwd / "b.txt" / "lock", "1")
+      discard applyRewind(sm, store, planRewind(sm, store, startId), force = true)
+      let sessionPath = sm.filePath
+      sm.close()
+
+      let statusCmd = quoteShellCommand([niBin, "rewind", "recover", "status",
+        "--session", sessionPath, "--agent-dir", agentDir, "--json"])
+      let (statusOut, statusCode) = execCmdEx(statusCmd, workingDir = ws.cwd)
+      check statusCode == 0
+      check parseJson(statusOut.strip())["pending"].getBool()
+
+      removeDir(ws.cwd / "b.txt")
+      let resumeCmd = quoteShellCommand([niBin, "rewind", "recover", "resume",
+        "--session", sessionPath, "--agent-dir", agentDir, "--json"])
+      let (resumeOut, resumeCode) = execCmdEx(resumeCmd, workingDir = ws.cwd)
+      check resumeCode == 0
+      check parseJson(resumeOut.strip())["branchMoved"].getBool()
+      check readFile(ws.cwd / "a.txt") == "base"
+      check not fileExists(ws.cwd / "b.txt")
+
 suite "Rewind CLI":
   test "log, rewind, export, and import work end to end":
     let niBin = getCurrentDir() / addFileExt("ni", ExeExt)
@@ -379,3 +481,39 @@ suite "Checkpoints":
     check redacted.changed
     check "ghp_" notin redacted.text
     check "[REDACTED:" in redacted.text
+
+  test "loadBlob rejects traversal hashes and importCheckpoint rejects unsafe index paths":
+    let ws = workspace("ni_checkpoint_traversal")
+    defer: removeDir(storagePath(ws.root))
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    defer: sm.close()
+    discard sm.appendMessage(newUserMessage("start"))
+    let store = openFileSnapshotStore(sm).get()
+    writeFile(ws.root / "secret.txt", "host-secret")
+    check store.loadBlob("../../../../secret.txt").isNone
+    check store.loadBlob("not-a-sha256").isNone
+
+    let bundle = ws.root / "bad-bundle"
+    discard exportCheckpoint(sm, some(store), bundle)
+    createDir(bundle / "files" / "blobs")
+    writeFile(bundle / "files" / "index.jsonl",
+      """{"version":1,"entryId":"e1","toolCallId":"c1","tool":"write","path":"/tmp/x","rel":".git/hooks/pre-commit","existedBefore":true,"existedAfter":false,"before":"../../../../secret.txt","after":"","mode":493,"bytes":10,"timestamp":"2026-01-01T00:00:00Z"}""" & "\n")
+    expect CheckpointError:
+      discard importCheckpoint(bundle, ws.root / "imported-sessions", ws.cwd, force = true)
+
+  test "executeRewind refuses to clobber a pending rewind journal":
+    let ws = workspace("ni_rewind_no_clobber")
+    defer: removeDir(storagePath(ws.root))
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    defer: sm.close()
+    let e1 = sm.appendMessage(newUserMessage("first"))
+    let e2 = sm.appendMessage(newUserMessage("second"))
+    let store = openFileSnapshotStore(sm).get()
+    createDir(store.root)
+    writeFile(store.journalPath, """{"version":1,"status":"partial_failure","sourceLeafId":"x","targetEntryId":"y","actions":[],"results":[]}""")
+    let outcome = executeRewind(sm, e1, moveFiles = true)
+    check outcome.pendingJournal.pending
+    check outcome.result.errorMessage.len > 0
+    check not outcome.result.branchMoved
+    check sm.leafId == e2
+    check fileExists(store.journalPath)

@@ -8,6 +8,8 @@ import ./[types, config, trust, provider, session, agent, runtime_factory, event
 const
   SseHistoryLimit* = 512
   SseSubscriberQueueSize* = 256
+  MaxSseSubscribersPerSession* = 32
+  SseWriteTimeoutMs* = 5000
 
 type
   ServeOptions = object
@@ -19,11 +21,12 @@ type
     modelPattern, providerOverride, cliApiKey: string
     security: Option[SecurityMode]
     sandboxMode: SandboxMode
-    noMcp, subagentsEnabled, allowRemote: bool
+    noMcp, subagentsEnabled, allowRemote, tokenGenerated: bool
     maxSessions: int
 
-  DialogInfo = object
-    channel: ptr Channel[string]
+  DialogInfo = ref object
+    resolved: Atomic[bool]
+    decision: string
     kind: string
     action: string
     target: string
@@ -39,10 +42,14 @@ type
     status: int
     body: string
 
+  WorkerReplyBox = ref object
+    ready: Atomic[bool]
+    reply: WorkerReply
+
   WorkerRequest = object
     op: string
     payload: string
-    reply: ptr Channel[WorkerReply]
+    replyBox: WorkerReplyBox
 
   SessionMetadata = object
     modelId: string
@@ -59,7 +66,13 @@ type
     commands: Channel[WorkerRequest]
     abort: AbortFlag
     busy: Atomic[bool]
+    closing: Atomic[bool]
     closed: Atomic[bool]
+    workerDone: Atomic[bool]
+    threadJoined: Atomic[bool]
+    resourcesReleased: Atomic[bool]
+    activeSubscribers: Atomic[int]
+    activeWorkerCalls: Atomic[int]
     metaLock: Lock
     meta: SessionMetadata
     subscribers: seq[ptr SseSubscriber]
@@ -88,16 +101,16 @@ proc header(req: Request, name: string): string =
   except CatchableError:
     result = ""
 
-proc respondJson(req: Request, code: HttpCode, node: JsonNode) =
-  discard req.respond(code, encodeJsonUtf8(node),
+proc respondJson(req: Request, code: HttpCode, node: JsonNode) {.async.} =
+  await req.respond(code, encodeJsonUtf8(node),
     newHttpHeaders({"Content-Type": "application/json"}))
 
-proc respondRawJson(req: Request, code: HttpCode, body: string) =
-  discard req.respond(code, body,
+proc respondRawJson(req: Request, code: HttpCode, body: string) {.async.} =
+  await req.respond(code, body,
     newHttpHeaders({"Content-Type": "application/json"}))
 
-proc respondError(req: Request, code: HttpCode, message: string) =
-  respondJson(req, code, %*{"error": message})
+proc respondError(req: Request, code: HttpCode, message: string) {.async.} =
+  await respondJson(req, code, %*{"error": message})
 
 proc statusForOpError(kind: SessionOpErrorKind): int =
   case kind
@@ -130,11 +143,24 @@ proc authorized(state: ServeState, req: Request): bool =
   safeTokenEquals(auth[7 .. ^1], state.opts.token)
 
 proc hostAllowed(state: ServeState, host: string): bool =
-  let name = host.split(':')[0].toLowerAscii()
-  if name in ["127.0.0.1", "localhost", "::1", "[::1]"]:
+  let trimmed = host.strip().toLowerAscii()
+  if trimmed.len == 0:
+    return false
+  let name =
+    if trimmed.startsWith("["):
+      let closeIdx = trimmed.find(']')
+      if closeIdx <= 1: return false
+      trimmed[1 ..< closeIdx]
+    elif trimmed.count(':') == 1:
+      trimmed.split(':')[0]
+    else:
+      trimmed
+  if name.len == 0:
+    return false
+  if name in ["127.0.0.1", "localhost", "::1"]:
     return true
   if state.opts.allowRemote:
-    return name == state.opts.host.toLowerAscii() or
+    return name == state.opts.host.toLowerAscii().strip(chars = {'[', ']'}) or
       name.allCharsInSet({'0'..'9', '.', ':'})
   false
 
@@ -215,24 +241,27 @@ proc unsubscribe(session: HttpSession, sub: ptr SseSubscriber) =
       session.subscribers.delete(i)
       break
   release(session.subscribersLock)
+  while true:
+    let (ok, _) = sub.channel.tryRecv()
+    if not ok:
+      break
   sub.channel.close()
   deallocShared(sub)
 
 proc newDialog(session: HttpSession, kind, action, target, reason: string):
-    tuple[id: string, channel: ptr Channel[string]] =
-  let channel = cast[ptr Channel[string]](allocShared0(sizeof(Channel[string])))
-  channel[].open(4)
+    tuple[id: string, dialog: DialogInfo] =
+  let dialog = DialogInfo(kind: kind, action: action, target: target, reason: reason)
+  dialog.resolved.store(false, moRelaxed)
   acquire(session.dialogsLock)
   inc session.nextDialogId
   let id = "dlg-" & $session.nextDialogId
-  session.dialogs[id] = DialogInfo(channel: channel, kind: kind, action: action,
-    target: target, reason: reason)
+  session.dialogs[id] = dialog
   release(session.dialogsLock)
-  (id, channel)
+  (id, dialog)
 
-proc removeDialog(session: HttpSession, id: string, channel: ptr Channel[string]) =
+proc removeDialog(session: HttpSession, id: string, dialog: DialogInfo) =
   acquire(session.dialogsLock)
-  if session.dialogs.hasKey(id) and session.dialogs[id].channel == channel:
+  if session.dialogs.hasKey(id) and session.dialogs[id] == dialog:
     session.dialogs.del(id)
   release(session.dialogsLock)
 
@@ -241,10 +270,11 @@ proc resolveDialog(session: HttpSession, id, decision: string): bool =
   if not session.dialogs.hasKey(id):
     release(session.dialogsLock)
     return false
-  let channel = session.dialogs[id].channel
+  let dialog = session.dialogs[id]
+  dialog.decision = decision
+  dialog.resolved.store(true, moRelease)
   session.dialogs.del(id)
   release(session.dialogsLock)
-  discard channel[].trySend(decision)
   true
 
 proc listDialogs(session: HttpSession): JsonNode =
@@ -257,9 +287,9 @@ proc listDialogs(session: HttpSession): JsonNode =
 
 proc httpPermission(session: HttpSession, action: PermissionAction,
                     target, reason: string): PermissionDecision =
-  if session.closed.load(moAcquire):
+  if session.closed.load(moAcquire) or session.closing.load(moAcquire):
     return pdDeny
-  let (id, channel) = newDialog(session, "permission", $action, target, reason)
+  let (id, dialog) = newDialog(session, "permission", $action, target, reason)
   try:
     publish(session, encodeJsonUtf8(%*{
       "type": "dialog",
@@ -271,30 +301,34 @@ proc httpPermission(session: HttpSession, action: PermissionAction,
     }))
     let deadline = epochTime() + 60
     while epochTime() < deadline:
-      let (available, decision) = channel[].tryRecv()
-      if available:
+      if dialog.resolved.load(moAcquire):
+        acquire(session.dialogsLock)
+        let decision = dialog.decision
+        release(session.dialogsLock)
         return (if decision == "allow": pdAllow else: pdDeny)
-      if session.closed.load(moAcquire):
+      if session.closed.load(moAcquire) or session.closing.load(moAcquire):
         return pdDeny
       if session.abort.aborted:
         return pdDeny
       sleep(20)
     pdDeny
   finally:
-    removeDialog(session, id, channel)
-    channel[].close()
-    deallocShared(channel)
+    removeDialog(session, id, dialog)
 
 proc sendWorkerReply(req: WorkerRequest, reply: WorkerReply) =
-  if not req.reply.isNil:
-    discard req.reply[].trySend(reply)
+  if not req.replyBox.isNil:
+    req.replyBox.reply = reply
+    req.replyBox.ready.store(true, moRelease)
 
 proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
   try:
-    while true:
+    while not session.closing.load(moAcquire):
       let req = session.commands.recv()
       if req.op.len == 0 or req.op == "close":
         sendWorkerReply(req, replyOk(%*{"closed": true}, 202))
+        break
+      if session.closing.load(moAcquire):
+        sendWorkerReply(req, replyErr(410, "Session is closing"))
         break
       let payload =
         if req.payload.len > 0:
@@ -332,6 +366,7 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
           session.busy.store(false, moRelease)
 
       of "compact":
+        session.abort.aborted = false
         let emit = proc(record: JsonNode) =
           publish(session, encodeJsonUtf8(record))
         let onEvent = makeJsonEventPrinter(emit)
@@ -444,6 +479,21 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
           let cleared = opClearRewindJournal(session.bundle.rt)
           sendWorkerReply(req, replyOk(%*{"cleared": cleared}))
 
+      of "rewind_journal_recover":
+        {.cast(gcsafe).}:
+          let rawMode = payload{"mode"}.getStr("resume").toLowerAscii()
+          if rawMode notin ["resume", "retry", "rollback", "abort"]:
+            sendWorkerReply(req, replyErr(400, "mode must be resume or rollback"))
+          else:
+            let mode = if rawMode in ["resume", "retry"]: rrmResume else: rrmRollback
+            let force = payload{"force"}.getBool(false)
+            let res = opRecoverRewindJournal(session.bundle.rt, mode, force = force)
+            refreshSessionMeta(session)
+            if res.ok:
+              sendWorkerReply(req, replyOk(resultToJson(res.value)))
+            else:
+              sendWorkerReply(req, replyErr(statusForOpError(res.errorKind), res.error))
+
       of "fork_file":
         {.cast(gcsafe).}:
           let entryId = payload{"entryId"}.getStr("")
@@ -470,36 +520,63 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
       if not available:
         break
       sendWorkerReply(pending, replyErr(410, "Session is closing"))
-    {.cast(gcsafe).}: session.bundle.close()
+    {.cast(gcsafe).}:
+      session.bundle.close()
+      cleanupThreadAsyncDispatcher()
     session.closed.store(true, moRelease)
+    session.workerDone.store(true, moRelease)
+
+proc tryReleaseSessionResources(session: HttpSession) =
+  ## Release channel and locks once worker has joined and all SSE/RPC callers have exited.
+  if session.isNil:
+    return
+  if not session.threadJoined.load(moAcquire):
+    return
+  if session.activeSubscribers.load(moAcquire) > 0 or
+      session.activeWorkerCalls.load(moAcquire) > 0:
+    return
+  if not session.resourcesReleased.exchange(true, moAcquireRelease):
+    while true:
+      let (ok, _) = session.commands.tryRecv()
+      if not ok:
+        break
+    session.commands.close()
+    deinitLock(session.metaLock)
+    deinitLock(session.subscribersLock)
+    deinitLock(session.dialogsLock)
+    session.bundle = nil
 
 proc callWorker(session: HttpSession, op: string, payload: JsonNode = newJObject(),
                 requireIdle = false): Future[WorkerReply] {.async.} =
-  if session.closed.load(moAcquire):
+  if session.closing.load(moAcquire) or session.closed.load(moAcquire):
     return replyErr(410, "Session is closed")
-  if requireIdle and session.busy.exchange(true, moAcquireRelease):
-    return replyErr(409, "Session is busy")
-  let replyCh = cast[ptr Channel[WorkerReply]](allocShared0(sizeof(Channel[WorkerReply])))
-  replyCh[].open(1)
+  discard session.activeWorkerCalls.fetchAdd(1, moAcquireRelease)
+  var acquiredBusy = false
+  let replyBox = WorkerReplyBox()
+  replyBox.ready.store(false, moRelaxed)
   try:
-    let req = WorkerRequest(op: op, payload: encodeJsonUtf8(payload), reply: replyCh)
+    if session.closing.load(moAcquire) or session.closed.load(moAcquire):
+      return replyErr(410, "Session is closed")
+    if requireIdle:
+      if session.busy.exchange(true, moAcquireRelease):
+        return replyErr(409, "Session is busy")
+      acquiredBusy = true
+    let req = WorkerRequest(op: op, payload: encodeJsonUtf8(payload), replyBox: replyBox)
     if not session.commands.trySend(req):
       return replyErr(503, "Session queue is full")
     while true:
-      let (available, reply) = replyCh[].tryRecv()
-      if available:
-        return reply
+      if replyBox.ready.load(moAcquire):
+        return replyBox.reply
       if session.closed.load(moAcquire):
-        let (finalAvail, finalReply) = replyCh[].tryRecv()
-        if finalAvail:
-          return finalReply
+        if replyBox.ready.load(moAcquire):
+          return replyBox.reply
         return replyErr(410, "Session is closed")
       await sleepAsync(5)
   finally:
-    replyCh[].close()
-    deallocShared(replyCh)
-    if requireIdle:
+    if acquiredBusy:
       session.busy.store(false, moRelease)
+    discard session.activeWorkerCalls.fetchSub(1, moRelease)
+    tryReleaseSessionResources(session)
 
 proc buildHttpSession(state: ServeState, cwd: string, existingSessionPath = ""): HttpSession =
   if not dirExists(cwd):
@@ -536,14 +613,23 @@ proc buildHttpSession(state: ServeState, cwd: string, existingSessionPath = ""):
     subagentsEnabled: state.opts.subagentsEnabled,
     maxTurns: 0
   )
-  let bundle = try: buildRuntimeBundle(buildOptions, session, cfg)
-    except CatchableError:
+  var bundle: RuntimeBundle = nil
+  try:
+    bundle = buildRuntimeBundle(buildOptions, session, cfg)
+    httpSession.bundle = bundle
+    httpSession.id = bundle.rt.session.id
+    refreshSessionMeta(httpSession)
+    createThread(httpSession.thread, httpSessionWorker, httpSession)
+  except CatchableError:
+    if not bundle.isNil:
+      bundle.close()
+    else:
       session.close()
-      raise
-  httpSession.bundle = bundle
-  httpSession.id = bundle.rt.session.id
-  refreshSessionMeta(httpSession)
-  createThread(httpSession.thread, httpSessionWorker, httpSession)
+    httpSession.commands.close()
+    deinitLock(httpSession.metaLock)
+    deinitLock(httpSession.subscribersLock)
+    deinitLock(httpSession.dialogsLock)
+    raise
   result = httpSession
 
 proc sessionDescriptor(session: HttpSession): JsonNode =
@@ -564,16 +650,95 @@ proc sessionDescriptor(session: HttpSession): JsonNode =
 proc findSession(state: ServeState, id: string): HttpSession =
   state.sessions.getOrDefault(id)
 
-proc closeHttpSession(state: ServeState, session: HttpSession) =
+type
+  SessionBuildJob = ref object
+    state: ServeState
+    cwd: string
+    existingSessionPath: string
+    done: Atomic[bool]
+    session: HttpSession
+    errorMsg: string
+
+proc buildSessionWorker(job: SessionBuildJob) {.thread, gcsafe.} =
+  try:
+    {.cast(gcsafe).}:
+      job.session = buildHttpSession(job.state, job.cwd, job.existingSessionPath)
+  except CatchableError as e:
+    job.errorMsg = e.msg
+  finally:
+    {.cast(gcsafe).}: cleanupThreadAsyncDispatcher()
+    job.done.store(true, moRelease)
+
+proc buildHttpSessionAsync(state: ServeState, cwd: string, existingSessionPath = ""): Future[HttpSession] {.async.} =
+  ## Run blocking config/MCP initialization off the async HTTP event loop.
+  let job = SessionBuildJob(state: state, cwd: cwd, existingSessionPath: existingSessionPath)
+  job.done.store(false, moRelaxed)
+  var thr: Thread[SessionBuildJob]
+  createThread(thr, buildSessionWorker, job)
+  while not job.done.load(moAcquire):
+    await sleepAsync(10)
+  joinThread(thr)
+  reset(thr)
+  if job.errorMsg.len > 0:
+    raise newException(IOError, job.errorMsg)
+  job.session
+
+proc closeHttpSession(state: ServeState, session: HttpSession) {.async.} =
   if session.isNil:
     return
-  if not session.closed.load(moAcquire):
-    session.abort.aborted = true
-    discard session.commands.trySend(WorkerRequest(op: "close"))
-    joinThread(session.thread)
+  if session.closing.exchange(true, moAcquireRelease):
+    var waitClosed = 0
+    while not session.threadJoined.load(moAcquire) and waitClosed < 500:
+      await sleepAsync(10)
+      inc waitClosed
+    return
   state.sessions.del(session.id)
+  if not session.workerDone.load(moAcquire):
+    session.abort.aborted = true
+    var closeSent = session.commands.trySend(WorkerRequest(op: "close"))
+    while not session.workerDone.load(moAcquire):
+      if not closeSent:
+        closeSent = session.commands.trySend(WorkerRequest(op: "close"))
+      await sleepAsync(10)
+  joinThread(session.thread)
+  reset(session.thread)
+  session.threadJoined.store(true, moRelease)
+  # Wait briefly for active SSE/RPC callers; if any remain slow, the last one to leave releases resources.
+  var waitTicks = 0
+  while (session.activeSubscribers.load(moAcquire) > 0 or
+         session.activeWorkerCalls.load(moAcquire) > 0) and waitTicks < 200:
+    await sleepAsync(10)
+    inc waitTicks
+  tryReleaseSessionResources(session)
+
+proc sendSseChunk(client: AsyncSocket, data: string): Future[bool] {.async.} =
+  try:
+    let fut = client.send(data)
+    let ok = await withTimeout(fut, SseWriteTimeoutMs)
+    if not ok:
+      try: client.close()
+      except CatchableError: discard
+      return false
+    await fut
+    return true
+  except CatchableError:
+    return false
 
 proc handleEvents(state: ServeState, req: Request, session: HttpSession) {.async.} =
+  if session.closing.load(moAcquire) or session.closed.load(moAcquire):
+    await respondError(req, Http410, "Session is closed")
+    return
+  let prevSubs = session.activeSubscribers.fetchAdd(1, moAcquireRelease)
+  if prevSubs >= MaxSseSubscribersPerSession:
+    discard session.activeSubscribers.fetchSub(1, moRelease)
+    tryReleaseSessionResources(session)
+    await respondError(req, Http429, "Too many concurrent SSE subscribers for this session")
+    return
+  if session.closing.load(moAcquire) or session.closed.load(moAcquire):
+    discard session.activeSubscribers.fetchSub(1, moRelease)
+    tryReleaseSessionResources(session)
+    await respondError(req, Http410, "Session is closed")
+    return
   var lastEventId = none(int)
   let rawLast = header(req, "last-event-id").strip()
   if rawLast.len > 0:
@@ -582,11 +747,12 @@ proc handleEvents(state: ServeState, req: Request, session: HttpSession) {.async
       lastEventId = some(parsed)
   let subscription = subscribe(session, lastEventId)
   try:
-    await req.client.send("HTTP/1.1 200 OK\r\n" &
-      "Content-Type: text/event-stream\r\n" &
-      "Cache-Control: no-cache\r\n" &
-      "Connection: keep-alive\r\n" &
-      "X-Accel-Buffering: no\r\n\r\n")
+    if not await sendSseChunk(req.client, "HTTP/1.1 200 OK\r\n" &
+        "Content-Type: text/event-stream\r\n" &
+        "Cache-Control: no-cache\r\n" &
+        "Connection: keep-alive\r\n" &
+        "X-Accel-Buffering: no\r\n\r\n"):
+      return
     var lastPing = epochTime()
     if subscription.historyGap:
       let resync = encodeJsonUtf8(%*{
@@ -596,18 +762,14 @@ proc handleEvents(state: ServeState, req: Request, session: HttpSession) {.async
         "oldestAvailableId": subscription.oldestAvailableId,
         "latestEventId": subscription.latestEventId
       })
-      try:
-        await req.client.send("id: " & $subscription.latestEventId & "\ndata: " & resync & "\n\n")
-      except CatchableError:
+      if not await sendSseChunk(req.client, "id: " & $subscription.latestEventId & "\ndata: " & resync & "\n\n"):
         return
     for framed in subscription.replay:
       let tab = framed.find('\t')
       if tab < 0:
         continue
-      try:
-        await req.client.send("id: " & framed[0 ..< tab] & "\ndata: " &
-          framed[tab + 1 .. ^1] & "\n\n")
-      except CatchableError:
+      if not await sendSseChunk(req.client, "id: " & framed[0 ..< tab] & "\ndata: " &
+          framed[tab + 1 .. ^1] & "\n\n"):
         return
     while not state.stop.load(moAcquire) and not session.closed.load(moAcquire):
       if subscription.subscriber.overflowed.exchange(false, moAcquireRelease):
@@ -619,48 +781,44 @@ proc handleEvents(state: ServeState, req: Request, session: HttpSession) {.async
           "droppedCount": dropped,
           "latestEventId": latest
         })
-        try:
-          await req.client.send("id: " & $latest & "\ndata: " & resync & "\n\n")
-        except CatchableError:
+        if not await sendSseChunk(req.client, "id: " & $latest & "\ndata: " & resync & "\n\n"):
           break
       let (available, framed) = subscription.subscriber.channel.tryRecv()
       if available:
         let tab = framed.find('\t')
         if tab >= 0:
-          try:
-            await req.client.send("id: " & framed[0 ..< tab] & "\ndata: " &
-              framed[tab + 1 .. ^1] & "\n\n")
-          except CatchableError:
+          if not await sendSseChunk(req.client, "id: " & framed[0 ..< tab] & "\ndata: " &
+              framed[tab + 1 .. ^1] & "\n\n"):
             break
       else:
         await sleepAsync(30)
       if epochTime() - lastPing > 15:
-        try:
-          await req.client.send(": ping\n\n")
-        except CatchableError:
+        if not await sendSseChunk(req.client, ": ping\n\n"):
           break
         lastPing = epochTime()
   finally:
     unsubscribe(session, subscription.subscriber)
+    discard session.activeSubscribers.fetchSub(1, moRelease)
+    tryReleaseSessionResources(session)
 
 proc handleRequest(state: ServeState, req: Request) {.async.} =
   try:
     if not hostAllowed(state, header(req, "host")):
-      respondError(req, Http403, "Host is not allowed")
+      await respondError(req, Http403, "Host is not allowed")
       return
     if not originAllowed(req):
-      respondError(req, Http403, "Origin is not allowed")
+      await respondError(req, Http403, "Origin is not allowed")
       return
     if not authorized(state, req):
-      respondError(req, Http401, "Unauthorized")
+      await respondError(req, Http401, "Unauthorized")
       return
 
     let path = req.url.path
     if path == "/v1/health":
-      respondJson(req, Http200, %*{"status": "ok", "version": NiVersion})
+      await respondJson(req, Http200, %*{"status": "ok", "version": NiVersion})
       return
     if not path.startsWith("/v1/"):
-      respondError(req, Http404, "Not found")
+      await respondError(req, Http404, "Not found")
       return
 
     if path == "/v1/models" and req.reqMethod == HttpGet:
@@ -675,31 +833,42 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       for item in registry.listSelectableModels(cfg, state.opts.cliApiKey):
         if item.configured:
           models.add(modelToRpcJson(item.model))
-      respondJson(req, Http200, %*{"models": models})
+      await respondJson(req, Http200, %*{"models": models})
       return
 
     if path == "/v1/sessions" and req.reqMethod == HttpGet:
       var sessions = newJArray()
       for session in state.sessions.values:
         sessions.add(sessionDescriptor(session))
-      respondJson(req, Http200, %*{"sessions": sessions})
+      await respondJson(req, Http200, %*{"sessions": sessions})
       return
 
     if path == "/v1/sessions" and req.reqMethod == HttpPost:
+      if state.stop.load(moAcquire):
+        await respondError(req, Http503, "Server is shutting down")
+        return
       let body = try: parseJson(req.body)
         except CatchableError:
-          respondError(req, Http400, "Invalid JSON body")
+          await respondError(req, Http400, "Invalid JSON body")
           return
       let cwd = body{"cwd"}.getStr(state.opts.workspace)
       if state.sessions.len >= state.opts.maxSessions:
-        respondError(req, Http429, "Too many sessions")
+        await respondError(req, Http429, "Too many sessions")
         return
       try:
-        let session = buildHttpSession(state, cwd)
+        let session = await buildHttpSessionAsync(state, cwd)
+        if state.stop.load(moAcquire):
+          await closeHttpSession(state, session)
+          await respondError(req, Http503, "Server is shutting down")
+          return
+        if state.sessions.len >= state.opts.maxSessions:
+          await closeHttpSession(state, session)
+          await respondError(req, Http429, "Too many sessions")
+          return
         state.sessions[session.id] = session
-        respondJson(req, Http201, sessionDescriptor(session))
+        await respondJson(req, Http201, sessionDescriptor(session))
       except CatchableError as e:
-        respondError(req, Http400, e.msg)
+        await respondError(req, Http400, e.msg)
       return
 
     if path == "/v1/admin/shutdown" and req.reqMethod == HttpPost:
@@ -715,35 +884,35 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
     let parts = path.split('/')
     # /v1/sessions/{id}[/action[/sub]]
     if parts.len < 4 or parts[1] != "v1" or parts[2] != "sessions":
-      respondError(req, Http404, "Not found")
+      await respondError(req, Http404, "Not found")
       return
     let id = parts[3]
     let session = findSession(state, id)
     if session.isNil:
-      respondError(req, Http404, "Unknown session")
+      await respondError(req, Http404, "Unknown session")
       return
     let action = if parts.len >= 5: parts[4] else: ""
 
     case action
     of "":
       if req.reqMethod != HttpGet:
-        respondError(req, Http405, "Method not allowed")
+        await respondError(req, Http405, "Method not allowed")
       else:
-        respondJson(req, Http200, sessionDescriptor(session))
+        await respondJson(req, Http200, sessionDescriptor(session))
     of "prompt":
       if req.reqMethod != HttpPost:
-        respondError(req, Http405, "Method not allowed")
+        await respondError(req, Http405, "Method not allowed")
         return
       if session.busy.load(moAcquire):
-        respondError(req, Http409, "Session is busy")
+        await respondError(req, Http409, "Session is busy")
         return
       let body = try: parseJson(req.body)
         except CatchableError:
-          respondError(req, Http400, "Invalid JSON body")
+          await respondError(req, Http400, "Invalid JSON body")
           return
       var text = body{"text"}.getStr()
       if text.strip().len == 0:
-        respondError(req, Http400, "text is required")
+        await respondError(req, Http400, "text is required")
         return
       var images = newJArray()
       let imageNodes = body{"images"}
@@ -754,52 +923,52 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
               "mimeType": item{"mimeType"}.getStr("image/png")})
       let turnId = $nowUnixMs()
       if session.busy.exchange(true, moAcquireRelease):
-        respondError(req, Http409, "Session is busy")
+        await respondError(req, Http409, "Session is busy")
         return
       session.abort.aborted = false
       let command = %*{"text": text, "images": images}
       if not session.commands.trySend(WorkerRequest(op: "prompt", payload: encodeJsonUtf8(command))):
         session.busy.store(false, moRelease)
-        respondError(req, Http503, "Session queue is full")
+        await respondError(req, Http503, "Session queue is full")
         return
-      respondJson(req, Http202, %*{"turnId": turnId})
+      await respondJson(req, Http202, %*{"turnId": turnId})
     of "cancel":
       if req.reqMethod != HttpPost:
-        respondError(req, Http405, "Method not allowed")
+        await respondError(req, Http405, "Method not allowed")
         return
       session.abort.aborted = true
-      respondJson(req, Http202, %*{"cancelled": true})
+      await respondJson(req, Http202, %*{"cancelled": true})
     of "events":
       if req.reqMethod != HttpGet:
-        respondError(req, Http405, "Method not allowed")
+        await respondError(req, Http405, "Method not allowed")
         return
       await handleEvents(state, req, session)
     of "dialogs":
       if parts.len == 5:
         if req.reqMethod != HttpGet:
-          respondError(req, Http405, "Method not allowed")
+          await respondError(req, Http405, "Method not allowed")
           return
-        respondJson(req, Http200, %*{"dialogs": listDialogs(session)})
+        await respondJson(req, Http200, %*{"dialogs": listDialogs(session)})
       elif parts.len == 6:
         if req.reqMethod != HttpPost:
-          respondError(req, Http405, "Method not allowed")
+          await respondError(req, Http405, "Method not allowed")
           return
         let body = try: parseJson(req.body)
           except CatchableError:
-            respondError(req, Http400, "Invalid JSON body")
+            await respondError(req, Http400, "Invalid JSON body")
             return
         var decision = body{"decision"}.getStr("").toLowerAscii()
         if decision.len == 0:
           decision = body{"optionId"}.getStr("").toLowerAscii()
         if decision notin ["allow", "deny"]:
-          respondError(req, Http400, "decision must be allow or deny")
+          await respondError(req, Http400, "decision must be allow or deny")
           return
         if resolveDialog(session, parts[5], decision):
-          respondJson(req, Http202, %*{"resolved": true})
+          await respondJson(req, Http202, %*{"resolved": true})
         else:
-          respondError(req, Http404, "Unknown dialog")
+          await respondError(req, Http404, "Unknown dialog")
       else:
-        respondError(req, Http404, "Not found")
+        await respondError(req, Http404, "Not found")
     of "goal":
       if parts.len == 5:
         if req.reqMethod == HttpGet:
@@ -807,143 +976,168 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
             acquire(session.metaLock)
             let goalBody = session.meta.goalJson
             release(session.metaLock)
-            respondRawJson(req, Http200, goalBody)
+            await respondRawJson(req, Http200, goalBody)
           else:
             let reply = await callWorker(session, "goal_get")
-            respondRawJson(req, HttpCode(reply.status), reply.body)
+            await respondRawJson(req, HttpCode(reply.status), reply.body)
         elif req.reqMethod == HttpPost:
           let body = try: parseJson(req.body)
             except CatchableError:
-              respondError(req, Http400, "Invalid JSON body")
+              await respondError(req, Http400, "Invalid JSON body")
               return
           let reply = await callWorker(session, "goal_set", body, requireIdle = true)
-          respondRawJson(req, HttpCode(reply.status), reply.body)
+          await respondRawJson(req, HttpCode(reply.status), reply.body)
         else:
-          respondError(req, Http405, "Method not allowed")
+          await respondError(req, Http405, "Method not allowed")
       elif parts.len == 6 and req.reqMethod == HttpPost:
         let reply = await callWorker(session, "goal_action", %*{"action": parts[5]}, requireIdle = true)
-        respondRawJson(req, HttpCode(reply.status), reply.body)
+        await respondRawJson(req, HttpCode(reply.status), reply.body)
       else:
-        respondError(req, (if parts.len == 6: Http405 else: Http404), "Not found")
+        await respondError(req, (if parts.len == 6: Http405 else: Http404), "Not found")
     of "messages":
       if req.reqMethod != HttpGet:
-        respondError(req, Http405, "Method not allowed")
+        await respondError(req, Http405, "Method not allowed")
         return
       let reply = await callWorker(session, "messages", requireIdle = true)
-      respondRawJson(req, HttpCode(reply.status), reply.body)
+      await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "tree":
       if req.reqMethod != HttpGet:
-        respondError(req, Http405, "Method not allowed")
+        await respondError(req, Http405, "Method not allowed")
         return
       let reply = await callWorker(session, "tree", requireIdle = true)
-      respondRawJson(req, HttpCode(reply.status), reply.body)
+      await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "stats":
       if req.reqMethod != HttpGet:
-        respondError(req, Http405, "Method not allowed")
+        await respondError(req, Http405, "Method not allowed")
         return
       let reply = await callWorker(session, "stats", requireIdle = true)
-      respondRawJson(req, HttpCode(reply.status), reply.body)
+      await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "model":
       if req.reqMethod != HttpPost:
-        respondError(req, Http405, "Method not allowed")
+        await respondError(req, Http405, "Method not allowed")
         return
       let body = try: parseJson(req.body)
         except CatchableError:
-          respondError(req, Http400, "Invalid JSON body")
+          await respondError(req, Http400, "Invalid JSON body")
           return
       let reply = await callWorker(session, "set_model", body, requireIdle = true)
-      respondRawJson(req, HttpCode(reply.status), reply.body)
+      await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "thinking":
       if req.reqMethod != HttpPost:
-        respondError(req, Http405, "Method not allowed")
+        await respondError(req, Http405, "Method not allowed")
         return
       let body = try: parseJson(req.body)
         except CatchableError:
-          respondError(req, Http400, "Invalid JSON body")
+          await respondError(req, Http400, "Invalid JSON body")
           return
       let reply = await callWorker(session, "set_thinking", body, requireIdle = true)
-      respondRawJson(req, HttpCode(reply.status), reply.body)
+      await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "compact":
       if req.reqMethod != HttpPost:
-        respondError(req, Http405, "Method not allowed")
+        await respondError(req, Http405, "Method not allowed")
         return
       let body = if req.body.strip().len == 0: newJObject()
         else:
           try: parseJson(req.body)
           except CatchableError:
-            respondError(req, Http400, "Invalid JSON body")
+            await respondError(req, Http400, "Invalid JSON body")
             return
-      session.abort.aborted = false
       let reply = await callWorker(session, "compact", body, requireIdle = true)
-      respondRawJson(req, HttpCode(reply.status), reply.body)
+      await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "fork":
       if req.reqMethod != HttpPost:
-        respondError(req, Http405, "Method not allowed")
+        await respondError(req, Http405, "Method not allowed")
+        return
+      if state.stop.load(moAcquire):
+        await respondError(req, Http503, "Server is shutting down")
         return
       if state.sessions.len >= state.opts.maxSessions:
-        respondError(req, Http429, "Too many sessions")
+        await respondError(req, Http429, "Too many sessions")
         return
       let body = if req.body.strip().len == 0: newJObject()
         else:
           try: parseJson(req.body)
           except CatchableError:
-            respondError(req, Http400, "Invalid JSON body")
+            await respondError(req, Http400, "Invalid JSON body")
             return
       let reply = await callWorker(session, "fork_file", body, requireIdle = true)
       if reply.status != 200:
-        respondRawJson(req, HttpCode(reply.status), reply.body)
+        await respondRawJson(req, HttpCode(reply.status), reply.body)
+        return
+      if state.stop.load(moAcquire):
+        await respondError(req, Http503, "Server is shutting down")
+        return
+      if state.sessions.len >= state.opts.maxSessions:
+        await respondError(req, Http429, "Too many sessions")
         return
       let info = parseJson(reply.body)
       let forkedPath = info{"sessionPath"}.getStr("")
       try:
-        let forkedSession = buildHttpSession(state, session.cwd, existingSessionPath = forkedPath)
+        let forkedSession = await buildHttpSessionAsync(state, session.cwd, existingSessionPath = forkedPath)
+        if state.stop.load(moAcquire):
+          await closeHttpSession(state, forkedSession)
+          await respondError(req, Http503, "Server is shutting down")
+          return
+        if state.sessions.len >= state.opts.maxSessions:
+          await closeHttpSession(state, forkedSession)
+          await respondError(req, Http429, "Too many sessions")
+          return
         state.sessions[forkedSession.id] = forkedSession
-        respondJson(req, Http201, sessionDescriptor(forkedSession))
+        await respondJson(req, Http201, sessionDescriptor(forkedSession))
       except CatchableError as e:
-        respondError(req, Http500, e.msg)
+        await respondError(req, Http500, e.msg)
     of "close":
       if req.reqMethod != HttpPost:
-        respondError(req, Http405, "Method not allowed")
+        await respondError(req, Http405, "Method not allowed")
         return
-      closeHttpSession(state, session)
-      respondJson(req, Http202, %*{"closed": true})
+      await closeHttpSession(state, session)
+      await respondJson(req, Http202, %*{"closed": true})
     of "rewind":
       if parts.len == 5:
         if req.reqMethod != HttpPost:
-          respondError(req, Http405, "Method not allowed")
+          await respondError(req, Http405, "Method not allowed")
           return
         let body = try: parseJson(req.body)
           except CatchableError:
-            respondError(req, Http400, "Invalid JSON body")
+            await respondError(req, Http400, "Invalid JSON body")
             return
         let reply = await callWorker(session, "rewind", body, requireIdle = true)
-        respondRawJson(req, HttpCode(reply.status), reply.body)
+        await respondRawJson(req, HttpCode(reply.status), reply.body)
       elif parts.len == 6 and parts[5] == "plan":
         if req.reqMethod != HttpPost:
-          respondError(req, Http405, "Method not allowed")
+          await respondError(req, Http405, "Method not allowed")
           return
         let body = try: parseJson(req.body)
           except CatchableError:
-            respondError(req, Http400, "Invalid JSON body")
+            await respondError(req, Http400, "Invalid JSON body")
             return
         let reply = await callWorker(session, "rewind_plan", body, requireIdle = true)
-        respondRawJson(req, HttpCode(reply.status), reply.body)
+        await respondRawJson(req, HttpCode(reply.status), reply.body)
       elif parts.len == 6 and parts[5] == "journal":
         if req.reqMethod == HttpGet:
           let reply = await callWorker(session, "rewind_journal_get", requireIdle = true)
-          respondRawJson(req, HttpCode(reply.status), reply.body)
+          await respondRawJson(req, HttpCode(reply.status), reply.body)
+        elif req.reqMethod == HttpPost:
+          let body = if req.body.strip().len == 0: newJObject()
+            else:
+              try: parseJson(req.body)
+              except CatchableError:
+                await respondError(req, Http400, "Invalid JSON body")
+                return
+          let reply = await callWorker(session, "rewind_journal_recover", body, requireIdle = true)
+          await respondRawJson(req, HttpCode(reply.status), reply.body)
         elif req.reqMethod == HttpDelete:
           let reply = await callWorker(session, "rewind_journal_clear", requireIdle = true)
-          respondRawJson(req, HttpCode(reply.status), reply.body)
+          await respondRawJson(req, HttpCode(reply.status), reply.body)
         else:
-          respondError(req, Http405, "Method not allowed")
+          await respondError(req, Http405, "Method not allowed")
       else:
-        respondError(req, Http404, "Not found")
+        await respondError(req, Http404, "Not found")
     else:
-      respondError(req, Http404, "Not found")
+      await respondError(req, Http404, "Not found")
   except CatchableError as e:
     try:
-      respondError(req, Http500, e.msg)
+      await respondError(req, Http500, e.msg)
     except CatchableError:
       discard
 
@@ -960,7 +1154,7 @@ proc parseServeOptions(args: seq[string], ok: var bool): ServeOptions =
     case args[i]
     of "--host":
       result.host = optionValue(args, i)
-      result.allowRemote = result.host notin ["127.0.0.1", "localhost"]
+      result.allowRemote = result.host.toLowerAscii().strip(chars = {'[', ']'}) notin ["127.0.0.1", "localhost", "::1"]
     of "--port":
       result.port = integerOption(optionValue(args, i), "--port", 0, 65535)
     of "--token":
@@ -996,6 +1190,7 @@ proc parseServeOptions(args: seq[string], ok: var bool): ServeOptions =
     inc i
   if result.token.len == 0:
     result.token = randomToken()
+    result.tokenGenerated = true
 
 proc runServer*(opts: ServeOptions): int =
   let server = newAsyncHttpServer(maxBody = 8 * 1024 * 1024)
@@ -1004,7 +1199,10 @@ proc runServer*(opts: ServeOptions): int =
     server: server)
   stderr.writeLine("Ni HTTP API listening on http://" & opts.host & ":" &
     $server.getPort() & " (token required)")
-  stderr.writeLine("Token: " & opts.token)
+  if opts.allowRemote:
+    stderr.writeLine("Warning: ni serve speaks plain HTTP without built-in TLS; place it behind a TLS reverse proxy or private mesh on non-loopback interfaces.")
+  if opts.tokenGenerated:
+    stderr.writeLine("Token: " & opts.token)
   try:
     waitFor (proc() {.async.} =
       while not state.stop.load(moAcquire):
@@ -1018,11 +1216,13 @@ proc runServer*(opts: ServeOptions): int =
           if state.stop.load(moAcquire):
             break
           await sleepAsync(20)
+      var remaining: seq[HttpSession] = @[]
       for session in state.sessions.values:
+        remaining.add(session)
         session.abort.aborted = true
         discard session.commands.trySend(WorkerRequest(op: "close"))
-      for session in state.sessions.values:
-        joinThread(session.thread)
+      for session in remaining:
+        await closeHttpSession(state, session)
       server.close()
     )()
   finally:

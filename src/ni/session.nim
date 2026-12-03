@@ -41,6 +41,7 @@ type
       summary*: string
       firstKeptEntryId*: string
       tokensBefore*: int
+      compactionUsage*: Usage
     of sekSessionInfo:
       name*: string
     of sekLabel:
@@ -76,6 +77,7 @@ type
     indexById*: Table[string, int]
     leafId*: string
     totalUsage*: Usage
+    auxUsage*: Usage
     diagnostics*: seq[string]
     writer: SessionLock
     needsLineBreak: bool
@@ -145,32 +147,42 @@ proc close*(sm: SessionManager) =
     reset(sm.writer)
     sm.closed = true
 
+var rngLock: Lock
+initLock(rngLock)
 var rngInitialized = false
 
-proc ensureRng() =
+proc ensureRngLocked() =
   if not rngInitialized:
     randomize()
     rngInitialized = true
 
 proc genShortId*(): string =
   ## Generate an 8-character lowercase hex entry ID matching Pi's session entries.
-  ensureRng()
   const hexChars = "0123456789abcdef"
   result = newString(8)
-  for i in 0 ..< 8:
-    result[i] = hexChars[rand(15)]
+  acquire(rngLock)
+  try:
+    ensureRngLocked()
+    for i in 0 ..< 8:
+      result[i] = hexChars[rand(15)]
+  finally:
+    release(rngLock)
 
 proc genSessionUuid*(): string =
   ## Generate a random v4-style UUID for session headers and filenames.
-  ensureRng()
   const hexChars = "0123456789abcdef"
   let lengths = [8, 4, 4, 4, 12]
   var parts: seq[string] = @[]
-  for segLen in lengths:
-    var s = newString(segLen)
-    for i in 0 ..< segLen:
-      s[i] = hexChars[rand(15)]
-    parts.add(s)
+  acquire(rngLock)
+  try:
+    ensureRngLocked()
+    for segLen in lengths:
+      var s = newString(segLen)
+      for i in 0 ..< segLen:
+        s[i] = hexChars[rand(15)]
+      parts.add(s)
+  finally:
+    release(rngLock)
   parts[2][0] = '4'
   parts.join("-")
 
@@ -224,6 +236,9 @@ proc entryToJson*(e: SessionEntry): JsonNode =
     result["summary"] = %e.summary
     result["firstKeptEntryId"] = %e.firstKeptEntryId
     result["tokensBefore"] = %e.tokensBefore
+    if e.compactionUsage.totalTokens > 0 or e.compactionUsage.inputTokens > 0 or
+        e.compactionUsage.outputTokens > 0 or e.compactionUsage.costTotal > 0:
+      result["usage"] = e.compactionUsage.toJson()
   of sekSessionInfo:
     result["name"] = %e.name
   of sekLabel:
@@ -266,11 +281,16 @@ proc parseEntryJson(node: JsonNode): Option[SessionEntry] =
       thinkingLevel: parseThinkingLevel(node{"thinkingLevel"}.getStr("medium"))
     ))
   of "compaction":
+    let compUsage = if node.hasKey("usage") and node["usage"].kind == JObject:
+      parseUsage(node["usage"])
+    else:
+      Usage()
     some(SessionEntry(
       id: id, parentId: pid, timestamp: ts, kind: sekCompaction,
       summary: node{"summary"}.getStr(""),
       firstKeptEntryId: node{"firstKeptEntryId"}.getStr(id),
-      tokensBefore: node{"tokensBefore"}.getInt(0)
+      tokensBefore: node{"tokensBefore"}.getInt(0),
+      compactionUsage: compUsage
     ))
   of "session_info":
     some(SessionEntry(
@@ -297,6 +317,45 @@ proc sessionHeaderToJson*(sm: SessionManager): JsonNode =
   }
   if sm.parentSessionPath.len > 0:
     result["parentSession"] = %sm.parentSessionPath
+
+proc auxUsagePath*(sm: SessionManager): string =
+  ## Sidecar path storing auxiliary session usage (goal verifier, subagents, failed compactions).
+  if sm.isNil or sm.filePath.len == 0: "" else: sm.filePath & ".usage"
+
+proc addUsageTo(dest: var Usage, delta: Usage) =
+  dest.inputTokens += delta.inputTokens
+  dest.outputTokens += delta.outputTokens
+  dest.cacheReadTokens += delta.cacheReadTokens
+  dest.cacheWriteTokens += delta.cacheWriteTokens
+  dest.totalTokens += delta.totalTokens
+  dest.costTotal += delta.costTotal
+
+proc recordAuxiliaryUsage*(sm: SessionManager, usage: Usage) =
+  ## Add auxiliary token/cost usage (goal verifier, subagents, failed compactions) and persist sidecar.
+  if sm.isNil:
+    return
+  if usage.totalTokens == 0 and usage.inputTokens == 0 and usage.outputTokens == 0 and usage.costTotal == 0.0:
+    return
+  addUsageTo(sm.auxUsage, usage)
+  addUsageTo(sm.totalUsage, usage)
+  let path = sm.auxUsagePath()
+  if not sm.persist or path.len == 0:
+    return
+  try:
+    let stPath = storagePath(path)
+    createStorageDir(parentDir(stPath))
+    let (f, temporary) = createTempFile(".ni-usage-", "", parentDir(stPath))
+    try:
+      try:
+        f.writeLine(encodeJsonUtf8(%*{"version": 1, "usage": sm.auxUsage.toJson()}))
+        f.flushFile()
+      finally:
+        f.close()
+      moveFile(temporary, stPath)
+    finally:
+      if fileExists(temporary): removeFile(temporary)
+  except CatchableError:
+    discard
 
 proc promptIdentityPath*(sm: SessionManager): string =
   ## Sidecar path for the prompt-cache identity; Pi ignores this file.
@@ -438,6 +497,9 @@ proc newSessionManager*(cwd, sessionsRoot: string, persist = true, customSession
     return createSessionManager(cwd, sessionsRoot, persist, id, sessionName, parentSessionPath)
   createSessionManager(cwd, sessionsRoot, persist, id, sessionName, parentSessionPath)
 
+proc repairIncompleteToolTransactions*(messages: seq[AgentMessage]): tuple[
+  messages: seq[AgentMessage], repaired: int] {.gcsafe.}
+
 proc loadSessionFile*(path: string, persist = true): SessionManager =
   ## Load an existing Pi v3 JSONL session file and reconstruct its tree and leaf state.
   let expanded = expandStoragePath(path)
@@ -491,12 +553,19 @@ proc loadSessionFile*(path: string, persist = true): SessionManager =
       if e.kind == sekSessionInfo and e.name.len > 0:
         result.displayName = e.name
       elif e.kind == sekMessage and e.message.role == mrAssistant:
-        result.totalUsage.inputTokens += e.message.usage.inputTokens
-        result.totalUsage.outputTokens += e.message.usage.outputTokens
-        result.totalUsage.cacheReadTokens += e.message.usage.cacheReadTokens
-        result.totalUsage.cacheWriteTokens += e.message.usage.cacheWriteTokens
-        result.totalUsage.totalTokens += e.message.usage.totalTokens
-        result.totalUsage.costTotal += e.message.usage.costTotal
+        addUsageTo(result.totalUsage, e.message.usage)
+      elif e.kind == sekCompaction:
+        addUsageTo(result.totalUsage, e.compactionUsage)
+
+  let usageSidecar = storagePath(expanded & ".usage")
+  if fileExists(usageSidecar):
+    try:
+      let uNode = parseFile(usageSidecar)
+      if uNode.kind == JObject and uNode.hasKey("usage") and uNode["usage"].kind == JObject:
+        result.auxUsage = parseUsage(uNode["usage"])
+        addUsageTo(result.totalUsage, result.auxUsage)
+    except CatchableError:
+      discard
 
   # Keep Ni's branch cursor outside Pi's append-only JSONL. Ignore stale cursors
   # when a different process has appended to the file.
@@ -513,6 +582,22 @@ proc loadSessionFile*(path: string, persist = true): SessionManager =
         result.leafId = selected
     except CatchableError:
       discard
+
+  var rawActive: seq[AgentMessage] = @[]
+  var cur = result.leafId
+  var seen = initHashSet[string]()
+  var revBranch: seq[SessionEntry] = @[]
+  while cur.len > 0 and result.indexById.hasKey(cur) and not seen.containsOrIncl(cur):
+    let e = result.entries[result.indexById[cur]]
+    revBranch.add(e)
+    cur = e.parentId
+  for idx in countdown(revBranch.high, 0):
+    if revBranch[idx].kind == sekMessage and revBranch[idx].message.role != mrSystem:
+      rawActive.add(revBranch[idx].message)
+  let (_, repairedCalls) = repairIncompleteToolTransactions(rawActive)
+  if repairedCalls > 0:
+    result.diagnostics.add("Recovered " & $repairedCalls &
+      " incomplete tool call(s) missing tool results on the active branch")
 
 proc reopenSession*(sm: SessionManager, path: string): SessionManager =
   if cmpPaths(sm.filePath, expandStoragePath(path)) == 0:
@@ -573,7 +658,8 @@ proc openNamedSession*(cwd, sessionsRoot, id: string, name = ""): SessionManager
   if title.len > 0 and title != result.displayName:
     result.appendSessionName(title)
 
-proc appendCompaction*(sm: SessionManager, summary, firstKeptEntryId: string, tokensBefore: int): string =
+proc appendCompaction*(sm: SessionManager, summary, firstKeptEntryId: string, tokensBefore: int,
+                       usage = Usage()): string =
   ## Append a context compaction summary entry on the active branch.
   let id = genShortId()
   let kept = if firstKeptEntryId.len > 0: firstKeptEntryId else: id
@@ -584,8 +670,10 @@ proc appendCompaction*(sm: SessionManager, summary, firstKeptEntryId: string, to
     kind: sekCompaction,
     summary: summary,
     firstKeptEntryId: kept,
-    tokensBefore: tokensBefore
+    tokensBefore: tokensBefore,
+    compactionUsage: usage
   ))
+  addUsageTo(sm.totalUsage, usage)
   sm.leafId
 
 proc branchTo*(sm: SessionManager, targetEntryId: string): bool =
@@ -636,6 +724,75 @@ proc commonAncestor*(sm: SessionManager, a, b: string): string =
     result = pathA[i].id
     inc i
 
+const IncompleteToolResultText* = "[recovered] Tool call was interrupted before a result was recorded."
+
+proc repairIncompleteToolTransactions*(messages: seq[AgentMessage]): tuple[
+    messages: seq[AgentMessage], repaired: int] {.gcsafe.} =
+  ## Ensure every assistant toolCall block is followed by a matching toolResult message.
+  ## Preserves existing order and appends synthetic error results for interrupted calls.
+  result.messages = newSeqOfCap[AgentMessage](messages.len)
+  var i = 0
+  while i < messages.len:
+    let msg = messages[i]
+    result.messages.add(msg)
+    inc i
+    if msg.role != mrAssistant:
+      continue
+    let calls = collectToolCalls(msg.assistantBlocks)
+    if calls.len == 0:
+      continue
+    var seenIds = initHashSet[string]()
+    while i < messages.len and messages[i].role == mrToolResult:
+      if messages[i].toolCallId.len > 0:
+        seenIds.incl(messages[i].toolCallId)
+      result.messages.add(messages[i])
+      inc i
+    for tc in calls:
+      if tc.id.len > 0 and tc.id notin seenIds:
+        result.messages.add(newToolResultMessage(tc.id, tc.name, ToolOutput(
+          content: @[textBlock(IncompleteToolResultText)],
+          isError: true
+        )))
+        seenIds.incl(tc.id)
+        inc result.repaired
+
+proc trailingIncompleteToolCalls*(sm: SessionManager): seq[ContentBlock] =
+  ## Return toolCall blocks on the trailing assistant turn that have no recorded toolResult yet.
+  let branch = sm.activeBranchEntries()
+  if branch.len == 0:
+    return @[]
+  var seenResults = initHashSet[string]()
+  var i = branch.high
+  while i >= 0:
+    let e = branch[i]
+    if e.kind != sekMessage:
+      if e.kind == sekCompaction:
+        return @[]
+      dec i
+      continue
+    case e.message.role
+    of mrToolResult:
+      if e.message.toolCallId.len > 0:
+        seenResults.incl(e.message.toolCallId)
+      dec i
+    of mrAssistant:
+      for tc in collectToolCalls(e.message.assistantBlocks):
+        if tc.id.len > 0 and tc.id notin seenResults:
+          result.add(tc)
+      return
+    of mrUser, mrSystem:
+      return
+
+proc repairTrailingToolTransactions*(sm: SessionManager): seq[string] =
+  ## Persist recovered error tool results for any interrupted trailing tool calls.
+  let missing = sm.trailingIncompleteToolCalls()
+  for tc in missing:
+    let toolMsg = newToolResultMessage(tc.id, tc.name, ToolOutput(
+      content: @[textBlock(IncompleteToolResultText)],
+      isError: true
+    ))
+    result.add(sm.appendMessage(toolMsg))
+
 proc buildActiveContext*(sm: SessionManager): ActiveContextSnapshot =
   ## Reconstruct LLM-ready message history from the active branch, honoring the latest CompactionEntry.
   if sm.cachedContextValid and sm.cachedContextRev == sm.revision and
@@ -679,7 +836,8 @@ proc buildActiveContext*(sm: SessionManager): ActiveContextSnapshot =
       if e.kind == sekMessage and e.message.role != mrSystem:
         msgs.add(e.message)
 
-  result = (msgs, lastModel, lastThinking)
+  let repaired = repairIncompleteToolTransactions(msgs)
+  result = (repaired.messages, lastModel, lastThinking)
   sm.cachedContext = result
   sm.cachedContextRev = sm.revision
   sm.cachedLeafId = sm.leafId
@@ -845,7 +1003,7 @@ proc summarizeSessionFile*(path: string): Option[SessionSummaryInfo] =
                elif firstPrompt.len > 0: firstPrompt
                else: sid
     if disp.len > 72:
-      disp = disp[0 ..< 69] & "..."
+      disp = disp[0 ..< utf8BoundaryBefore(disp, 69)] & "..."
 
     let summary = SessionSummaryInfo(
       id: sid,
@@ -989,13 +1147,13 @@ proc buildSessionTreeItems*(sm: SessionManager): seq[SessionTreeItem] =
       case e.message.role
       of mrUser:
         let first = collectText(e.message.userBlocks).strip().splitLines()[0]
-        ("user", if first.len > 64: first[0 ..< 61] & "..." else: first)
+        ("user", if first.len > 64: first[0 ..< utf8BoundaryBefore(first, 61)] & "..." else: first)
       of mrAssistant:
         let tcs = collectToolCalls(e.message.assistantBlocks)
         let txt = collectText(e.message.assistantBlocks).strip()
         if txt.len > 0:
           let first = txt.splitLines()[0]
-          ("assistant", if first.len > 64: first[0 ..< 61] & "..." else: first)
+          ("assistant", if first.len > 64: first[0 ..< utf8BoundaryBefore(first, 61)] & "..." else: first)
         elif tcs.len > 0:
           var names: seq[string] = @[]
           for tc in tcs: names.add(tc.name)
@@ -1019,6 +1177,8 @@ proc buildSessionTreeItems*(sm: SessionManager): seq[SessionTreeItem] =
     of sekOpaque:
       (e.original{"type"}.getStr("opaque"), "")
 
+  var visited = initHashSet[int]()
+
   proc walk(
     parentId: string,
     depth: int,
@@ -1026,6 +1186,7 @@ proc buildSessionTreeItems*(sm: SessionManager): seq[SessionTreeItem] =
     childrenByParent: Table[string, seq[int]],
     activeIds: Table[string, bool],
     leafId: string,
+    visited: var HashSet[int],
     outItems: var seq[SessionTreeItem]
   ) =
     if not childrenByParent.hasKey(parentId):
@@ -1033,6 +1194,9 @@ proc buildSessionTreeItems*(sm: SessionManager): seq[SessionTreeItem] =
     let kids = childrenByParent[parentId]
     let branchExtra = if kids.len > 1: 1 else: 0
     for idx in kids:
+      if idx in visited:
+        continue
+      visited.incl(idx)
       let e = entries[idx]
       let (rl, pv) = entrySummary(e)
       outItems.add(SessionTreeItem(
@@ -1044,9 +1208,25 @@ proc buildSessionTreeItems*(sm: SessionManager): seq[SessionTreeItem] =
         isActivePath: activeIds.hasKey(e.id),
         isCurrentLeaf: e.id == leafId
       ))
-      walk(e.id, depth + branchExtra, entries, childrenByParent, activeIds, leafId, outItems)
+      walk(e.id, depth + branchExtra, entries, childrenByParent, activeIds, leafId, visited, outItems)
 
-  walk("", 0, sm.entries, childrenByParent, activeIds, sm.leafId, result)
+  walk("", 0, sm.entries, childrenByParent, activeIds, sm.leafId, visited, result)
+  # Also surface orphaned or cyclic entries deterministically without crashing.
+  for idx, e in sm.entries.pairs:
+    if idx in visited:
+      continue
+    visited.incl(idx)
+    let (rl, pv) = entrySummary(e)
+    result.add(SessionTreeItem(
+      entryId: e.id,
+      parentId: e.parentId,
+      depth: 0,
+      roleLabel: rl,
+      preview: pv,
+      isActivePath: activeIds.hasKey(e.id),
+      isCurrentLeaf: e.id == sm.leafId
+    ))
+    walk(e.id, 0, sm.entries, childrenByParent, activeIds, sm.leafId, visited, result)
 
 proc sessionTreeToJson*(sm: SessionManager): JsonNode =
   ## Serialize every branch with its entries and the latest label for each node.
@@ -1068,10 +1248,31 @@ proc sessionTreeToJson*(sm: SessionManager): JsonNode =
       node["labelTimestamp"] = %label.timestamp
     nodes.add(node)
 
+  # Detect parent cycles before attaching child links so JSON serialization never recurses infinitely.
+  var parentOf = newSeq[int](sm.entries.len)
+  for i, e in sm.entries:
+    let p = sm.indexById.getOrDefault(e.parentId, -1)
+    parentOf[i] = if p == i: -1 else: p
+  var color = newSeq[int8](sm.entries.len) # 0=unvisited, 1=visiting, 2=done
+  for i in 0 ..< sm.entries.len:
+    if color[i] != 0: continue
+    var cur = i
+    var path: seq[int] = @[]
+    while cur >= 0 and color[cur] == 0:
+      color[cur] = 1
+      path.add(cur)
+      let next = parentOf[cur]
+      if next >= 0 and color[next] == 1:
+        parentOf[cur] = -1
+        break
+      cur = next
+    for idx in path:
+      color[idx] = 2
+
   result = newJArray()
   for i, e in sm.entries:
-    let parent = sm.indexById.getOrDefault(e.parentId, -1)
-    if parent < 0 or e.parentId == e.id:
+    let parent = parentOf[i]
+    if parent < 0:
       result.add(nodes[i])
     else:
       nodes[parent]["children"].add(nodes[i])

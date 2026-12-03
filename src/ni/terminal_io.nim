@@ -335,7 +335,25 @@ proc isCjkOrWideRune*(r: Rune): bool =
   ## Return true when Unicode codepoint occupies 2 terminal cells (East Asian Wide / Fullwidth / Emoji).
   let cp = int32(r)
   (cp >= 0x1100 and cp <= 0x115F) or
+  (cp >= 0x231A and cp <= 0x231B) or
   (cp >= 0x2329 and cp <= 0x232A) or
+  (cp >= 0x23E9 and cp <= 0x23F3) or
+  (cp >= 0x23F8 and cp <= 0x23FA) or
+  (cp >= 0x25FD and cp <= 0x25FE) or
+  cp == 0x2614 or cp == 0x2615 or
+  (cp >= 0x2648 and cp <= 0x2653) or
+  cp == 0x267F or cp == 0x2693 or cp == 0x26A1 or
+  (cp >= 0x26AA and cp <= 0x26AB) or
+  (cp >= 0x26BD and cp <= 0x26BE) or
+  (cp >= 0x26C4 and cp <= 0x26C5) or
+  cp == 0x26CE or cp == 0x26D4 or cp == 0x26EA or
+  (cp >= 0x26F2 and cp <= 0x26F3) or
+  cp == 0x26F5 or cp == 0x26FA or cp == 0x26FD or
+  cp == 0x2705 or (cp >= 0x270A and cp <= 0x270B) or
+  cp == 0x2728 or cp == 0x274C or cp == 0x274E or
+  (cp >= 0x2753 and cp <= 0x2755) or cp == 0x2757 or
+  (cp >= 0x2795 and cp <= 0x2797) or cp == 0x27B0 or cp == 0x27BF or
+  cp == 0x2B1B or cp == 0x2B1C or cp == 0x2B50 or cp == 0x2B55 or
   (cp >= 0x2E80 and cp <= 0x303E) or
   (cp >= 0x3040 and cp <= 0x33BF) or
   (cp >= 0x3400 and cp <= 0x4DBF) or
@@ -361,7 +379,8 @@ proc isZeroWidthRune(r: Rune): bool =
   (cp >= 0x200B and cp <= 0x200F) or
   (cp >= 0x20D0 and cp <= 0x20FF) or
   (cp >= 0xFE00 and cp <= 0xFE0F) or
-  (cp >= 0xFE20 and cp <= 0xFE2F)
+  (cp >= 0xFE20 and cp <= 0xFE2F) or
+  (cp >= 0x1F3FB and cp <= 0x1F3FF)
 
 proc runeDisplayWidth*(r: Rune): int =
   ## Terminal column width of a single Unicode rune (0, 1, or 2).
@@ -414,6 +433,62 @@ proc stripAnsi*(s: string): string =
       result.add(s[i])
       inc i
 
+proc nextDisplayCluster(s: string, i: var int): tuple[slice: string, width: int, firstRune: Rune, isWide: bool] =
+  ## Read one Unicode display cluster (base rune + VS16/keycap/skin-tone/ZWJ/combining marks or flag pair).
+  let start = i
+  var r: Rune
+  fastRuneAt(s, i, r, doInc = true)
+  var baseCp = int32(r)
+  var w = runeDisplayWidth(r)
+
+  # Regional indicator flag pairs (e.g. 🇺🇸) occupy 2 cells as a single cluster.
+  if baseCp >= 0x1F1E6 and baseCp <= 0x1F1FF and i < s.len and s[i] != '\x1b':
+    var nextI = i
+    var nr: Rune
+    fastRuneAt(s, nextI, nr, doInc = true)
+    let ncp = int32(nr)
+    if ncp >= 0x1F1E6 and ncp <= 0x1F1FF:
+      i = nextI
+      w = 2
+
+  while i < s.len and s[i] != '\x1b':
+    var nextI = i
+    var nr: Rune
+    fastRuneAt(s, nextI, nr, doInc = true)
+    let ncp = int32(nr)
+    if ncp == 0xFE0F:
+      # Emoji presentation selector widens eligible preceding 1-cell BMP symbols (e.g. ❤️, ⚠️).
+      i = nextI
+      if w == 1 and ((baseCp >= 0x2600 and baseCp <= 0x27BF) or baseCp == 0x203C or baseCp == 0x2049):
+        w = 2
+    elif ncp == 0x20E3:
+      # Combining enclosing keycap (e.g. 1️⃣).
+      i = nextI
+      w = max(w, 2)
+    elif ncp == 0x200D:
+      # Zero-Width Joiner binds the following emoji/rune into the same display cell cluster (e.g. 👩‍💻).
+      i = nextI
+      if i < s.len and s[i] != '\x1b':
+        var joinI = i
+        var jr: Rune
+        fastRuneAt(s, joinI, jr, doInc = true)
+        i = joinI
+        let jw = runeDisplayWidth(jr)
+        if jw > w:
+          w = jw
+        baseCp = int32(jr)
+    elif ncp >= 0x1F3FB and ncp <= 0x1F3FF:
+      # Emoji Fitzpatrick skin-tone modifier (e.g. 👍🏽).
+      i = nextI
+      w = max(w, 2)
+    elif runeDisplayWidth(nr) == 0:
+      # Combining diacritical marks, variation selectors, etc.
+      i = nextI
+    else:
+      break
+
+  (s[start ..< i], w, r, isCjkOrWideRune(r) or w >= 2)
+
 proc selectScreenCells*(line: string, first, past: int, paint = false, cursorMarker = -1): string =
   ## Copy selected cells as plain text, or paint the selection while keeping the row's existing styles.
   let selectionStyle = if colorsActive(): "\x1b[22;27;" & fg(AmberToken.text) & ";" & bg(AmberToken.selectedBg) & "m" else: "\x1b[7m"
@@ -433,30 +508,27 @@ proc selectScreenCells*(line: string, first, past: int, paint = false, cursorMar
           if selected: result.add(selectionStyle)
       continue
 
-    var rune: Rune
-    fastRuneAt(line, i, rune, doInc = true)
-    let width = runeDisplayWidth(rune)
-    if width > 0:
-      let inside = col < past and col + width > first
+    let cluster = nextDisplayCluster(line, i)
+    if cluster.width > 0:
+      let inside = col < past and col + cluster.width > first
       if paint and selected != inside:
         result.add(if inside: selectionStyle else: "\x1b[0m" & styles)
       selected = inside
-    if paint or (selected and not (col == cursorMarker and rune == Rune(0x258F))):
-      result.add(line[start ..< i])
-    col += width
+    if paint or (selected and not (col == cursorMarker and cluster.firstRune == Rune(0x258F))):
+      result.add(cluster.slice)
+    col += cluster.width
   if paint and selected:
     result.add("\x1b[0m")
 
 proc visibleWidth*(s: string): int =
-  ## Compute terminal column width of s ignoring ANSI escape codes and accounting for CJK/Emoji double-width runes.
+  ## Compute terminal column width of s ignoring ANSI escape codes and accounting for CJK/Emoji, ZWJ, skin tones, and FE0F.
   var i = 0
   while i < s.len:
     if s[i] == '\x1b':
       i = skipAnsiSeq(s, i)
       continue
-    var r: Rune
-    fastRuneAt(s, i, r, doInc = true)
-    result += runeDisplayWidth(r)
+    let cluster = nextDisplayCluster(s, i)
+    result += cluster.width
 
 proc padRightVisible*(s: string, targetWidth: int): string =
   ## Pad s with trailing spaces so its visible column width reaches targetWidth.
@@ -486,14 +558,11 @@ proc truncateVisible*(s: string, maxWidth: int, ellipsis = "…"): string =
       sawHyperlink = sawHyperlink or escape.startsWith("\x1b]8;")
       i = nextI
       continue
-    let prevI = i
-    var r: Rune
-    fastRuneAt(s, i, r, doInc = true)
-    let rw = runeDisplayWidth(r)
-    if used + rw > limit:
+    let cluster = nextDisplayCluster(s, i)
+    if used + cluster.width > limit:
       break
-    outBuf.add(s[prevI ..< i])
-    used += rw
+    outBuf.add(cluster.slice)
+    used += cluster.width
   if sawAnsi:
     outBuf.add("\x1b[0m")
   if sawHyperlink:
@@ -614,13 +683,11 @@ proc wrapAnsiText*(s: string, maxWidth: int, firstIndent = "", contIndent = ""):
       i = nextI
       continue
 
-    let startByte = i
-    var r: Rune
-    fastRuneAt(s, i, r, doInc = true)
-    let slice = s[startByte ..< i]
-    let rw = runeDisplayWidth(r)
-    let isSp = (r == Rune(ord(' ')) or r == Rune(ord('\t')))
-    let isCjk = isCjkOrWideRune(r)
+    let cluster = nextDisplayCluster(s, i)
+    let slice = cluster.slice
+    let rw = cluster.width
+    let isSp = (cluster.firstRune == Rune(ord(' ')) or cluster.firstRune == Rune(ord('\t'))) and slice.len == 1
+    let isCjk = cluster.isWide
 
     if isCjk:
       flushToken()
@@ -696,14 +763,11 @@ proc wrapAnsiText*(s: string, maxWidth: int, firstIndent = "", contIndent = ""):
             reopenSgr.add(esc)
           ti = nxt
           continue
-        let sb = ti
-        var r: Rune
-        fastRuneAt(tok.raw, ti, r, doInc = true)
-        let rw = runeDisplayWidth(r)
-        if lineW + rw > lineLimit and lineW > 0:
+        let cluster = nextDisplayCluster(tok.raw, ti)
+        if lineW + cluster.width > lineLimit and lineW > 0:
           pushLine(reopenSgr)
-        lineBuf.add(tok.raw[sb ..< ti])
-        lineW += rw
+        lineBuf.add(cluster.slice)
+        lineW += cluster.width
 
   if lineW > 0 or outLines.len == 0:
     if lineHasSgr and not lineBuf.endsWith("\x1b[0m"):
@@ -1013,8 +1077,11 @@ else:
       if (pfd.revents and POLLIN) == 0:
         return -2
       var b: uint8
-      if posix.read(fd, addr b, 1) == 1:
+      let n = posix.read(fd, addr b, 1)
+      if n == 1:
         return b.int
+      if n < 0 and errno == EINTR:
+        continue
       return -2
 
 proc readBracketedPaste(): string =
@@ -1356,17 +1423,78 @@ proc buildOsc52Sequence*(text: string): string =
   ## Encode text as an ANSI OSC 52 clipboard sequence (supported by Windows Terminal, iTerm2, WezTerm, Alacritty, Kitty, SSH).
   "\x1b]52;c;" & base64.encode(text) & "\x07"
 
-proc pipeToCommand(exe: string, args: openArray[string], text: string): bool =
+proc readSecretTerminalLine*(line: var string): bool =
+  ## Read one line from stdin with terminal echo suppressed when interactive.
+  if not isInteractiveTerminal():
+    return readTerminalLine(line)
+  when defined(windows):
+    let handle = getStdHandle(STD_INPUT_HANDLE)
+    var prevMode: DWORD
+    if getConsoleMode(handle, addr prevMode) != 0:
+      discard setConsoleMode(handle, prevMode and not DWORD(ENABLE_ECHO_INPUT))
+      defer:
+        discard setConsoleMode(handle, prevMode)
+        stdout.writeLine("")
+        stdout.flushFile()
+      return readTerminalLine(line)
+    readTerminalLine(line)
+  else:
+    let fd = getFileHandle(stdin)
+    var prevTerm: Termios
+    if tcGetAttr(fd, addr prevTerm) == 0:
+      var noEcho = prevTerm
+      noEcho.c_lflag = noEcho.c_lflag and not Cflag(ECHO)
+      discard tcSetAttr(fd, TCSANOW, addr noEcho)
+      defer:
+        discard tcSetAttr(fd, TCSANOW, addr prevTerm)
+        stdout.writeLine("")
+        stdout.flushFile()
+      return readTerminalLine(line)
+    readTerminalLine(line)
+
+when defined(windows):
+  proc encodeUtf16LeBom(text: string): string =
+    result = newStringOfCap(text.len * 2 + 2)
+    result.add('\xFF')
+    result.add('\xFE')
+    for r in text.runes:
+      let cp = uint32(r)
+      if cp <= 0xFFFF'u32:
+        result.add(char(cp and 0xFF'u32))
+        result.add(char((cp shr 8) and 0xFF'u32))
+      else:
+        let u = cp - 0x10000'u32
+        let hi = 0xD800'u32 or (u shr 10)
+        let lo = 0xDC00'u32 or (u and 0x3FF'u32)
+        result.add(char(hi and 0xFF'u32))
+        result.add(char((hi shr 8) and 0xFF'u32))
+        result.add(char(lo and 0xFF'u32))
+        result.add(char((lo shr 8) and 0xFF'u32))
+
+proc pipeToCommand(exe: string, args: openArray[string], text: string, detachOutput = false): bool =
   let fullExe = findExe(exe)
   if fullExe.len == 0:
     return false
   try:
-    let p = startProcess(fullExe, args = args, options = {poUsePath})
+    let p = when defined(posix):
+      if detachOutput and findExe("sh").len > 0:
+        # Redirect stdout/stderr to /dev/null so background clipboard owners (xclip/wl-copy) do not hold pipe FDs open.
+        startProcess("/bin/sh", args = @["-c", "exec \"$@\" >/dev/null 2>&1", "_", fullExe] & @args,
+          options = {poUsePath})
+      else:
+        startProcess(fullExe, args = args, options = {poUsePath})
+    else:
+      startProcess(fullExe, args = args, options = {poUsePath})
     defer:
       try: p.close() except CatchableError: discard
     p.inputStream.write(text)
     p.inputStream.close()
-    return p.waitForExit() == 0
+    let code = p.waitForExit(timeout = 1500)
+    if code == -1 and p.peekExitCode() == -1:
+      try: p.terminate() except CatchableError: discard
+      discard p.waitForExit(timeout = 300)
+      return false
+    return code == 0
   except CatchableError:
     return false
 
@@ -1376,7 +1504,7 @@ proc copyToClipboard*(text: string): tuple[ok: bool, methodUsed: string] =
     return (false, "empty")
 
   var oscSent = false
-  if stdout.isatty():
+  if isStdoutTty():
     stdout.write(buildOsc52Sequence(text))
     stdout.flushFile()
     oscSent = true
@@ -1385,14 +1513,15 @@ proc copyToClipboard*(text: string): tuple[ok: bool, methodUsed: string] =
     if pipeToCommand("pbcopy", [], text):
       return (true, if oscSent: "pbcopy + OSC52" else: "pbcopy")
   elif defined(windows):
-    if pipeToCommand("clip", [], text) or pipeToCommand("clip.exe", [], text):
+    let payload = encodeUtf16LeBom(text)
+    if pipeToCommand("clip", [], payload) or pipeToCommand("clip.exe", [], payload):
       return (true, if oscSent: "clip.exe + OSC52" else: "clip.exe")
   else:
-    if getEnv("WAYLAND_DISPLAY").len > 0 and pipeToCommand("wl-copy", [], text):
+    if getEnv("WAYLAND_DISPLAY").len > 0 and pipeToCommand("wl-copy", [], text, detachOutput = true):
       return (true, if oscSent: "wl-copy + OSC52" else: "wl-copy")
-    if pipeToCommand("xclip", ["-selection", "clipboard"], text):
+    if pipeToCommand("xclip", ["-selection", "clipboard"], text, detachOutput = true):
       return (true, if oscSent: "xclip + OSC52" else: "xclip")
-    if pipeToCommand("xsel", ["--clipboard", "--input"], text):
+    if pipeToCommand("xsel", ["--clipboard", "--input"], text, detachOutput = true):
       return (true, if oscSent: "xsel + OSC52" else: "xsel")
 
   if oscSent:

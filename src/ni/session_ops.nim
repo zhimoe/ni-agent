@@ -1,7 +1,7 @@
 # Transport-neutral session and runtime domain operations shared by TUI, RPC, HTTP, ACP, and SDK.
 
 import std/[json, options, strutils, tables]
-import ./[types, config, provider, session, agent, state_json, file_snapshots, rewind, goal]
+import ./[types, config, trust, provider, session, agent, state_json, file_snapshots, rewind, goal]
 
 type
   SessionOpErrorKind* = enum
@@ -181,6 +181,7 @@ proc opSetSessionName*(rt: AgentRuntime, name: string): SessionOpResult[string] 
   if cleaned.len > 0:
     try:
       rt.session.appendSessionName(cleaned)
+      rt.refreshStatusSnapshot()
     except CatchableError as e:
       return opErr[string](soekIoError, e.msg)
   opOk(cleaned)
@@ -291,6 +292,8 @@ proc opRewindSession*(rt: AgentRuntime, entryId: string,
     return opErr[RewindResult](soekInvalidArgs, "entryId is required")
   if not rt.session.indexById.hasKey(entryId):
     return opErr[RewindResult](soekNotFound, "Unknown session entry: " & entryId)
+  if moveFiles and not dryRun and not rt.security.isNil and rt.security.sandboxMode == sandboxReadOnly:
+    return opErr[RewindResult](soekUnavailable, "Cannot rewind workspace files in read-only sandbox mode")
   try:
     let outcome = executeRewind(rt.session, entryId,
       moveFiles = moveFiles, force = force, dryRun = dryRun)
@@ -305,6 +308,21 @@ proc opGetRewindJournal*(rt: AgentRuntime): RewindJournalInfo =
 
 proc opClearRewindJournal*(rt: AgentRuntime): bool =
   clearPendingRewindJournal(rt.session)
+
+proc opRecoverRewindJournal*(rt: AgentRuntime, mode: RewindRecoveryMode,
+                             force = false): SessionOpResult[RewindResult] =
+  let info = inspectRewindJournal(rt.session)
+  if not info.pending:
+    return opErr[RewindResult](soekNotFound, "No pending rewind journal found.")
+  if not rt.security.isNil and rt.security.sandboxMode == sandboxReadOnly:
+    return opErr[RewindResult](soekUnavailable, "Cannot recover rewind workspace files in read-only sandbox mode")
+  try:
+    let res = recoverRewindJournal(rt.session, mode, force = force)
+    if res.branchMoved:
+      rt.restoreSessionState()
+    opOk(res)
+  except CatchableError as e:
+    opErr[RewindResult](soekInternal, e.msg)
 
 proc opCompactSession*(rt: AgentRuntime, customInstructions = "",
                        onEvent: AgentEventCallback = nil,

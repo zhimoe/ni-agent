@@ -4,7 +4,7 @@ import std/[asyncdispatch, asynchttpserver, asyncstreams, base64, browsers, http
   monotimes, net, os, strutils, sysrand, tempfiles, times, uri]
 import std/openssl
 when defined(posix): import std/posix
-import ./[types, utf8, release_info]
+import ./[types, provider, utf8, release_info]
 
 type
   McpOAuthError* = object of IOError
@@ -91,12 +91,47 @@ proc saveOAuthToken(path: string, token: McpOAuthToken) =
   finally:
     if fileExists(temporary): removeFile(temporary)
 
-proc checkOAuthUrl(value: string): Uri =
+proc isLoopbackHost(host: string): bool =
+  let h = host.toLowerAscii().strip(chars = {'[', ']'})
+  h in ["localhost", "127.0.0.1", "::1"] or h.startsWith("127.")
+
+proc isPrivateOrLinkLocalHost(host: string): bool =
+  let h = host.toLowerAscii().strip(chars = {'[', ']'})
+  if h.len == 0:
+    return true
+  if isLoopbackHost(h) or h == "0.0.0.0" or h == "::":
+    return true
+  if h.startsWith("10.") or h.startsWith("192.168.") or h.startsWith("169.254.") or
+      h.startsWith("fc") or h.startsWith("fd") or h.startsWith("fe80:"):
+    return true
+  if h.startsWith("172."):
+    let parts = h.split('.')
+    if parts.len == 4:
+      try:
+        let second = parseInt(parts[1])
+        if second in 16..31:
+          return true
+      except ValueError:
+        discard
+  false
+
+proc uriOrigin(u: Uri): string =
+  let scheme = u.scheme.toLowerAscii()
+  let host = u.hostname.toLowerAscii()
+  let port = if u.port.len > 0: u.port
+             elif scheme == "https": "443"
+             elif scheme == "http": "80"
+             else: ""
+  scheme & "://" & host & ":" & port
+
+proc checkOAuthUrl(value: string, allowLoopback = true, allowPrivate = true): Uri =
   result = parseUri(value)
+  let loopback = isLoopbackHost(result.hostname)
   if result.hostname.len == 0 or result.username.len > 0 or result.password.len > 0 or result.anchor.len > 0 or
-      (result.scheme != "https" and (result.scheme != "http" or
-        result.hostname.toLowerAscii() notin ["localhost", "127.0.0.1", "::1"])):
-    raise newException(McpOAuthError, "MCP OAuth URLs must use HTTPS or loopback HTTP")
+      (result.scheme != "https" and (result.scheme != "http" or not loopback or not allowLoopback)):
+    raise newException(McpOAuthError, "MCP OAuth URLs must use HTTPS or allowed loopback HTTP")
+  if not allowPrivate and isPrivateOrLinkLocalHost(result.hostname):
+    raise newException(McpOAuthError, "Remote MCP OAuth discovery cannot redirect to loopback or private hosts")
 
 proc waitOAuth[T](future: Future[T], deadline: MonoTime, abort: AbortFlag): T =
   while not future.finished:
@@ -108,11 +143,16 @@ proc waitOAuth[T](future: Future[T], deadline: MonoTime, abort: AbortFlag): T =
   future.read()
 
 proc oauthRequest(url: string, verb: HttpMethod, proxyUrl: string, body = "",
-                  contentType = "", abort: AbortFlag = nil):
+                  contentType = "", abort: AbortFlag = nil,
+                  allowLoopback = true, allowPrivate = true):
     tuple[status: int, challenge: string, node: JsonNode] =
-  discard checkOAuthUrl(url)
+  discard checkOAuthUrl(url, allowLoopback = allowLoopback, allowPrivate = allowPrivate)
   let proxy = if proxyUrl.len > 0: newProxy(proxyUrl) else: nil
-  let client = newAsyncHttpClient(maxRedirects = 0, proxy = proxy)
+  let client = when defined(ssl):
+    newAsyncHttpClient(maxRedirects = 0,
+      sslContext = acquireThreadSslContext(url, proxyUrl), proxy = proxy)
+  else:
+    newAsyncHttpClient(maxRedirects = 0, proxy = proxy)
   defer: client.close()
   let headers = newHttpHeaders({"Accept": "application/json"})
   if contentType.len > 0: headers["Content-Type"] = contentType
@@ -121,7 +161,10 @@ proc oauthRequest(url: string, verb: HttpMethod, proxyUrl: string, body = "",
   result.status = response.code.int
   result.challenge = response.headers.getOrDefault("WWW-Authenticate")
   if result.status in 200..299:
+    const MaxOAuthBodyBytes = 2 * 1024 * 1024
     let text = waitOAuth(response.bodyStream.readAll(), deadline, abort)
+    if text.len > MaxOAuthBodyBytes:
+      raise newException(McpOAuthError, "MCP OAuth response exceeds size limit")
     result.node = try: parseJson(text)
       except CatchableError: raise newException(McpOAuthError, "MCP OAuth endpoint returned invalid JSON")
 
@@ -147,8 +190,10 @@ proc wellKnown(uri: Uri, name: string, withPath: bool): string =
 proc discoverOAuth(resource, proxyUrl: string, options: McpOAuthOptions):
     tuple[metadata: JsonNode, scope: string] =
   let resourceUri = checkOAuthUrl(resource)
+  let resourceIsLocal = isPrivateOrLinkLocalHost(resourceUri.hostname)
   if options.metadataUrl.len > 0:
-    let metadata = oauthRequest(options.metadataUrl, HttpGet, proxyUrl)
+    let metadata = oauthRequest(options.metadataUrl, HttpGet, proxyUrl,
+      allowLoopback = resourceIsLocal, allowPrivate = resourceIsLocal)
     if metadata.status notin 200..299:
       raise newException(McpOAuthError, "Configured authorization metadata returned HTTP " & $metadata.status)
     return (metadata.node, options.scope)
@@ -158,12 +203,17 @@ proc discoverOAuth(resource, proxyUrl: string, options: McpOAuthOptions):
       "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ni", "version": NiVersion}}}),
     "application/json")
   let discovered = challengeParam(init.challenge, "resource_metadata")
+  if discovered.len > 0:
+    let discUri = checkOAuthUrl(discovered, allowLoopback = resourceIsLocal, allowPrivate = resourceIsLocal)
+    if uriOrigin(discUri) != uriOrigin(resourceUri):
+      raise newException(McpOAuthError, "OAuth resource_metadata URL must match the configured server origin")
   let urls = if discovered.len > 0: @[discovered]
     else: @[wellKnown(resourceUri, "oauth-protected-resource", true), wellKnown(resourceUri, "oauth-protected-resource", false)]
   var issuer = ""
   var scope = challengeParam(init.challenge, "scope")
   for url in urls:
-    let meta = oauthRequest(url, HttpGet, proxyUrl)
+    let meta = oauthRequest(url, HttpGet, proxyUrl,
+      allowLoopback = resourceIsLocal, allowPrivate = resourceIsLocal)
     if meta.status notin 200..299: continue
     if meta.node{"resource"}.getStr() != resource:
       raise newException(McpOAuthError, "OAuth protected-resource metadata does not identify the configured server")
@@ -186,15 +236,20 @@ proc discoverOAuth(resource, proxyUrl: string, options: McpOAuthOptions):
     origin.query = ""
     issuer = $origin
 
-  let issuerUri = checkOAuthUrl(issuer)
+  let issuerUri = checkOAuthUrl(issuer, allowLoopback = resourceIsLocal, allowPrivate = resourceIsLocal)
   if issuerUri.query.len > 0:
     raise newException(McpOAuthError, "OAuth issuer cannot include a query")
   for url in [wellKnown(issuerUri, "oauth-authorization-server", true),
               issuer.strip(leading = false, chars = {'/'}) & "/.well-known/openid-configuration"]:
-    let meta = oauthRequest(url, HttpGet, proxyUrl)
+    let meta = oauthRequest(url, HttpGet, proxyUrl,
+      allowLoopback = resourceIsLocal, allowPrivate = resourceIsLocal)
     if meta.status notin 200..299: continue
     if meta.node{"issuer"}.getStr() != issuer:
       raise newException(McpOAuthError, "OAuth authorization metadata issuer does not match discovery")
+    for epKey in ["authorization_endpoint", "token_endpoint", "registration_endpoint"]:
+      let ep = meta.node{epKey}.getStr("")
+      if ep.len > 0:
+        discard checkOAuthUrl(ep, allowLoopback = resourceIsLocal, allowPrivate = resourceIsLocal)
     return (meta.node, if options.scope.len > 0: options.scope else: scope)
   raise newException(McpOAuthError, "Could not discover OAuth authorization server metadata")
 

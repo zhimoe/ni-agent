@@ -19,7 +19,7 @@ type
     error*: string
 
 proc currentEnv(): StringTableRef =
-  result = newStringTable(modeCaseSensitive)
+  result = newStringTable(when defined(windows): modeCaseInsensitive else: modeCaseSensitive)
   for key, value in envPairs():
     result[key] = value
 
@@ -36,8 +36,17 @@ proc runGit(cwd: string, args: openArray[string]): tuple[output: string, code: i
   let res = runProcessCapture("git", args, cwd, currentEnv(), 30, nil)
   (res.output, res.exitCode)
 
+proc worktreeRootDir(agentDir: string): string =
+  ## Keep worktrees outside `agentDir` so sandboxed subagents (which forbid
+  ## workspaces nested inside `agentDir`) can run in isolated worktrees.
+  let base = getTempDir() / "ni-worktrees"
+  if agentDir.len > 0:
+    let tag = sanitizeSegment(extractFilename(agentDir.strip(leading = false, chars = {'/', '\\'})))
+    return base / tag
+  base
+
 proc createWorktree*(repoCwd, agentDir, sessionId, jobId: string): WorktreeInfo =
-  ## Create <agentDir>/worktrees/<session>/<job> on branch ni/<session>/<job>.
+  ## Create a worktree outside `agentDir` on branch ni/<session>/<job>.
   if findExe("git").len == 0:
     return WorktreeInfo(ok: false, error: "git is not available")
   let inside = runGit(repoCwd, @["rev-parse", "--is-inside-work-tree"])
@@ -47,9 +56,18 @@ proc createWorktree*(repoCwd, agentDir, sessionId, jobId: string): WorktreeInfo 
   if base.code != 0:
     return WorktreeInfo(ok: false, error: "cannot resolve the current commit")
   let sessionPart = sanitizeSegment(sessionId)
-  let jobPart = sanitizeSegment(jobId)
-  let path = agentDir / "worktrees" / sessionPart / jobPart
-  let branch = "ni/" & sessionPart & "/" & jobPart
+  let baseJobPart = sanitizeSegment(jobId)
+  let wtRoot = worktreeRootDir(agentDir)
+  var jobPart = baseJobPart
+  var path = wtRoot / sessionPart / jobPart
+  var branch = "ni/" & sessionPart & "/" & jobPart
+  var suffix = 2
+  while dirExists(path) or fileExists(path) or
+      runGit(repoCwd, @["show-ref", "--verify", "--quiet", "refs/heads/" & branch]).code == 0:
+    jobPart = baseJobPart & "-" & $suffix
+    path = wtRoot / sessionPart / jobPart
+    branch = "ni/" & sessionPart & "/" & jobPart
+    inc suffix
   createDir(parentDir(path))
   let added = runGit(repoCwd, @["worktree", "add", "-b", branch, path, base.output.strip()])
   if added.code != 0:
@@ -72,24 +90,27 @@ proc summarizeWorktree*(path, baseCommit: string): WorktreeSummary =
     let diff = runGit(path, @["diff", "--stat", baseCommit])
     if diff.code == 0:
       result.diffStat = diff.output.strip()
+  if result.commits.len > 0:
+    result.changed = true
 
-proc removeWorktree*(repoCwd, path, branch: string) =
-  discard runGit(repoCwd, @["worktree", "remove", "--force", path])
+proc removeWorktree*(repoCwd, path, branch: string): bool =
+  let removedWt = runGit(repoCwd, @["worktree", "remove", "--force", path])
+  var branchOk = true
   if branch.len > 0:
-    discard runGit(repoCwd, @["branch", "-D", branch])
+    let delBranch = runGit(repoCwd, @["branch", "-D", branch])
+    branchOk = delBranch.code == 0 or
+      runGit(repoCwd, @["show-ref", "--verify", "--quiet", "refs/heads/" & branch]).code != 0
+  (removedWt.code == 0 or not dirExists(path)) and branchOk
 
 proc finalizeWorktree*(repoCwd: string, info: WorktreeInfo,
                        keepIfChanged = true): WorktreeSummary =
-  ## Keep a changed worktree for review; remove an unchanged one.
+  ## Keep a changed worktree for review when `keepIfChanged` is true; remove otherwise.
   if not info.ok or info.path.len == 0:
     return WorktreeSummary(error: info.error)
   result = summarizeWorktree(info.path, info.baseCommit)
   if result.error.len > 0:
     return
-  if not result.changed and not keepIfChanged:
-    removeWorktree(repoCwd, info.path, info.branch)
-    result.removed = true
-  elif not result.changed and keepIfChanged:
-    # An unchanged worktree carries no review value; clean it up.
-    removeWorktree(repoCwd, info.path, info.branch)
-    result.removed = true
+  if not result.changed or not keepIfChanged:
+    result.removed = removeWorktree(repoCwd, info.path, info.branch)
+    if not result.removed:
+      result.error = "failed to remove worktree " & info.path

@@ -422,20 +422,70 @@ proc renderInlineMarkdown*(text: string): string =
 # HTML comment stripping & GFM Table parsing/rendering
 
 proc stripMarkdownHtmlComments*(src: string): string =
-  ## Strip `<!-- ... -->` comments (including trailing unclosed comments while streaming).
+  ## Strip `<!-- ... -->` comments outside fenced/inline code blocks (including trailing unclosed comments while streaming).
   if "<!--" notin src:
     return src
   result = newStringOfCap(src.len)
   var i = 0
+  var atLineStart = true
+  var inFence = false
+  var fenceChar = '\0'
+  var fenceLen = 0
+  var inlineTicks = 0
   while i < src.len:
-    if src.continuesWith("<!--", i):
-      let endComment = src.find("-->", i + 4)
-      if endComment < 0:
-        break
-      i = endComment + 3
-    else:
-      result.add(src[i])
-      inc i
+    if atLineStart and inlineTicks == 0:
+      var j = i
+      while j < src.len and src[j] == ' ' and j - i < 3:
+        inc j
+      if j < src.len and src[j] in {'`', '~'}:
+        let ch = src[j]
+        var k = j
+        while k < src.len and src[k] == ch:
+          inc k
+        let count = k - j
+        if count >= 3:
+          if not inFence:
+            inFence = true
+            fenceChar = ch
+            fenceLen = count
+          elif ch == fenceChar and count >= fenceLen:
+            inFence = false
+            fenceChar = '\0'
+            fenceLen = 0
+          let nl = src.find('\n', i)
+          if nl < 0:
+            result.add(src[i .. ^1])
+            break
+          result.add(src[i .. nl])
+          i = nl + 1
+          atLineStart = true
+          continue
+    if not inFence:
+      if src[i] == '`':
+        var k = i
+        while k < src.len and src[k] == '`':
+          inc k
+        let ticks = k - i
+        if inlineTicks == 0:
+          inlineTicks = ticks
+        elif ticks == inlineTicks:
+          inlineTicks = 0
+        result.add(src[i ..< k])
+        i = k
+        atLineStart = false
+        continue
+      if inlineTicks == 0 and src.continuesWith("<!--", i):
+        let endComment = src.find("-->", i + 4)
+        if endComment < 0:
+          break
+        i = endComment + 3
+        continue
+    let c = src[i]
+    result.add(c)
+    atLineStart = (c == '\n')
+    if atLineStart:
+      inlineTicks = 0
+    inc i
 
 proc splitTableCells(row: string): seq[string] =
   var s = row.strip()
@@ -950,16 +1000,27 @@ proc stepStreamMarkdown*(
   if tailSource.strip().len > 0:
     let width = if smr.committedBlockWidth > 0: smr.committedBlockWidth else: smr.maxWidth
     let tailLines = renderMarkdown(tailSource, width)
-    let cap = max(4, maxErasableLines)
-    let firstTailLine = max(smr.committedExtraLines, tailLines.len - cap)
     let firstLineEnd = tailSource.find('\n')
-    # Later table rows and inline closers can change already-rendered lines. Only code fence lines are stable here.
-    if firstTailLine > smr.committedExtraLines and firstLineEnd >= 0 and
-        parseFenceOpen(tailSource[0 ..< firstLineEnd]).isFence:
-      for idx in smr.committedExtraLines ..< firstTailLine:
-        result.committedLines.add(tailLines[idx])
-      smr.committedExtraLines = firstTailLine
-      smr.committedBlockWidth = width
+    let isCodeFence = firstLineEnd >= 0 and parseFenceOpen(tailSource[0 ..< firstLineEnd]).isFence
+    var firstTailLine = smr.committedExtraLines
+    if maxErasableLines > 0:
+      let cap = max(4, maxErasableLines)
+      firstTailLine = max(smr.committedExtraLines, tailLines.len - cap)
+      # Later table rows and inline closers can change already-rendered lines. Only code fence lines are stable here.
+      if firstTailLine > smr.committedExtraLines and isCodeFence:
+        for idx in smr.committedExtraLines ..< firstTailLine:
+          result.committedLines.add(tailLines[idx])
+        smr.committedExtraLines = firstTailLine
+        smr.committedBlockWidth = width
+    else:
+      # Fullscreen compositor mode: keep all uncommitted lines of non-code blocks visible so middle lines never vanish,
+      # while still incrementally committing huge code fences so streaming stays fast.
+      if isCodeFence and tailLines.len - smr.committedExtraLines > 48:
+        firstTailLine = tailLines.len - 48
+        for idx in smr.committedExtraLines ..< firstTailLine:
+          result.committedLines.add(tailLines[idx])
+        smr.committedExtraLines = firstTailLine
+        smr.committedBlockWidth = width
     for idx in firstTailLine ..< tailLines.len:
       result.activeTailLines.add(tailLines[idx])
 

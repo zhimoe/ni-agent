@@ -121,7 +121,7 @@ proc runAuthSubcommand(args: seq[string]): int =
     if keyVal.len == 0:
       stdout.write("API key for '" & providerId & "': ")
       stdout.flushFile()
-      if not stdin.readLine(keyVal):
+      if not readSecretTerminalLine(keyVal):
         return 1
       keyVal = keyVal.strip()
     if keyVal.len == 0:
@@ -436,7 +436,8 @@ proc runLogSubcommand(args: seq[string]): int =
     return 1
 
 proc runRewindSubcommand(args: seq[string]): int =
-  var sessionSpec, agentDirOv, sessionDirOv, entryId = ""
+  var sessionSpec, agentDirOv, sessionDirOv = ""
+  var positionals: seq[string] = @[]
   var noFiles, force, dryRun, asJson = false
   var i = 0
   while i < args.len:
@@ -455,14 +456,11 @@ proc runRewindSubcommand(args: seq[string]): int =
       if args[i].startsWith("-"):
         stderr.writeLine("Unknown rewind option: " & args[i])
         return 1
-      if entryId.len == 0:
-        entryId = args[i].strip()
-      else:
-        stderr.writeLine("Unexpected rewind argument: " & args[i])
-        return 1
+      positionals.add(args[i].strip())
     inc i
-  if entryId.len == 0:
+  if positionals.len == 0:
     stderr.writeLine("Usage: ni rewind <entry-id> [--session <id|path>] [--no-files] [--force] [--dry-run]")
+    stderr.writeLine("       ni rewind recover [status|resume|rollback|clear] [--session <id|path>] [--force] [--json]")
     return 1
   let cwd = normalizedPath(getCurrentDir())
   try:
@@ -470,6 +468,65 @@ proc runRewindSubcommand(args: seq[string]): int =
     let path = cliSessionPath(sessionsRoot, cwd, sessionSpec)
     let sm = loadSessionFile(path, persist = true)
     defer: sm.close()
+
+    if positionals[0].toLowerAscii() == "recover":
+      let action = if positionals.len >= 2: positionals[1].toLowerAscii() else: "status"
+      case action
+      of "status":
+        let info = inspectRewindJournal(sm)
+        if asJson:
+          stdout.writeLine(encodeJsonUtf8(journalInfoToJson(info)))
+        elif not info.pending:
+          stdout.writeLine("No pending rewind journal.")
+        else:
+          stdout.writeLine("Pending rewind journal: " & info.path)
+          stdout.writeLine("  Status : " & info.status)
+          if info.targetEntryId.len > 0:
+            stdout.writeLine("  Target : " & info.targetEntryId)
+          if info.startedAt.len > 0:
+            stdout.writeLine("  Started: " & info.startedAt)
+          stdout.writeLine("Run `ni rewind recover resume` or `ni rewind recover rollback`.")
+        return 0
+      of "clear":
+        let cleared = clearPendingRewindJournal(sm)
+        if asJson:
+          stdout.writeLine(encodeJsonUtf8(%*{"cleared": cleared}))
+        elif cleared:
+          stdout.writeLine("Cleared pending rewind journal.")
+        else:
+          stdout.writeLine("No pending rewind journal to clear.")
+        return 0
+      of "resume", "retry", "rollback", "abort":
+        let mode = if action in ["resume", "retry"]: rrmResume else: rrmRollback
+        let rw = recoverRewindJournal(sm, mode, force = force)
+        if asJson:
+          stdout.writeLine(encodeJsonUtf8(resultToJson(rw)))
+        else:
+          stdout.writeLine((if mode == rrmResume: "Resume rewind to " else: "Rollback rewind for ") &
+            (if rw.targetEntryId.len > 0: rw.targetEntryId else: sm.leafId))
+          for file in rw.files:
+            stdout.writeLine("  " & $file.status & "  " & file.displayPath &
+              (if file.reason.len > 0: " — " & file.reason else: ""))
+          if mode == rrmResume:
+            stdout.writeLine(if rw.branchMoved: "Branch moved to " & rw.targetEntryId
+                             else: "Branch was not moved.")
+          elif rw.errorMessage.len == 0:
+            stdout.writeLine("Rolled back tracked files and cleared rewind journal.")
+          if rw.errorMessage.len > 0:
+            stderr.writeLine("Error: " & rw.errorMessage)
+            return 1
+        for file in rw.files:
+          if file.status == rfsFailed:
+            return 1
+        return 0
+      else:
+        stderr.writeLine("Unknown rewind recover action: " & action & " (expected status, resume, rollback, or clear)")
+        return 1
+
+    if positionals.len > 1:
+      stderr.writeLine("Unexpected rewind argument: " & positionals[1])
+      return 1
+    let entryId = positionals[0]
     if not sm.indexById.hasKey(entryId):
       stderr.writeLine("Unknown session entry: " & entryId)
       return 1
@@ -924,6 +981,7 @@ proc main(): int =
       raise newException(CliArgumentError, "Goal mode is disabled in settings.")
     if outputMode != "rpc" and initialPrompt.strip().len == 0:
       initialPrompt = goalKickoffPrompt(goalText)
+  defer: rt.close()
   defer: rt.session.close()
   defer:
     if not rt.subagentManager.isNil:

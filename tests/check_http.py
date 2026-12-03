@@ -90,6 +90,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             if prompt == "slow":
                 self.server.release.wait(10)
             self.send_stream("http " + prompt)
+        except (BrokenPipeError, ConnectionResetError):
+            return
         except Exception as error:
             self.server.errors.append(repr(error))
             raise
@@ -363,6 +365,12 @@ def main():
             status, journal_res = request(port, "GET", f"/v1/sessions/{session_id}/rewind/journal",
                                           token="test-token")
             assert status == 200 and journal_res["pending"] is False, journal_res
+            status, _ = request(port, "POST", f"/v1/sessions/{session_id}/rewind/journal",
+                                token="test-token", body={"mode": "resume"})
+            assert status == 404, status
+            status, _ = request(port, "POST", f"/v1/sessions/{session_id}/rewind/journal",
+                                token="test-token", body={"mode": "invalid"})
+            assert status == 400, status
             status, forked = request(port, "POST", f"/v1/sessions/{session_id}/fork",
                                      token="test-token", body={})
             assert status == 201 and forked["sessionId"] != session_id, forked
@@ -427,6 +435,31 @@ def main():
             status, _ = request(port, "POST", f"/v1/sessions/{session_id}/close",
                                 token="test-token")
             assert status == 202, status
+
+            # Verify async close does not block health checks while aborting an in-flight turn,
+            # and repeated create/close cycles cleanly release locks/channels.
+            provider.release.clear()
+            for _ in range(3):
+                status, temp_sess = request(port, "POST", "/v1/sessions", token="test-token",
+                                            body={"cwd": str(workspace)})
+                assert status == 201, (status, temp_sess)
+                temp_id = temp_sess["sessionId"]
+                status, _ = request(port, "POST", f"/v1/sessions/{temp_id}/prompt",
+                                    token="test-token", body={"text": "slow"})
+                assert status == 202, status
+                time.sleep(0.1)
+                close_result = []
+                def close_bg():
+                    close_result.append(request(port, "POST", f"/v1/sessions/{temp_id}/close",
+                                                token="test-token"))
+                closer = threading.Thread(target=close_bg)
+                closer.start()
+                h_status, h_body = request(port, "GET", "/v1/health")
+                assert h_status == 200 and h_body["status"] == "ok", (h_status, h_body)
+                closer.join(timeout=10)
+                assert close_result and close_result[0][0] == 202, close_result
+            provider.release.set()
+
             status, _ = request(port, "POST", "/v1/admin/shutdown", token="test-token")
             assert status == 202, status
             process.wait(timeout=10)

@@ -1,6 +1,6 @@
 # Pi-compatible configuration, auth.json, models.json, settings.json, and context file loader.
 
-import std/[json, options, os, osproc, strutils, tables, sets]
+import std/[json, options, os, osproc, strutils, tables, sets, tempfiles]
 when not defined(windows):
   import std/posix
 import ./types
@@ -221,12 +221,16 @@ proc resolveConfigValue*(
   raw: string,
   commandCache: var Table[string, Option[string]],
   extraEnv: Table[string, string] = initTable[string, string](),
-  cacheCommands = true
+  cacheCommands = true,
+  allowCommands = true,
+  allowHostEnv = true
 ): Option[string] =
   ## Resolve a Pi config value: !command, $VAR / ${VAR} template, or literal.
   if raw.len == 0:
     return none(string)
   if raw.startsWith("!"):
+    if not allowCommands:
+      return none(string)
     let cmd = raw[1 .. ^1]
     if cacheCommands and commandCache.hasKey(cmd):
       return commandCache[cmd]
@@ -266,8 +270,10 @@ proc resolveConfigValue*(
       if valid:
         let val = if extraEnv.hasKey(varName) and extraEnv[varName].len > 0:
           extraEnv[varName]
-        else:
+        elif allowHostEnv:
           getEnv(varName)
+        else:
+          ""
         if val.len == 0:
           return none(string)
         outStr.add(val)
@@ -282,8 +288,10 @@ proc resolveConfigValue*(
       let varName = raw[i + 1 ..< j]
       let val = if extraEnv.hasKey(varName) and extraEnv[varName].len > 0:
         extraEnv[varName]
-      else:
+      elif allowHostEnv:
         getEnv(varName)
+      else:
+        ""
       if val.len == 0:
         return none(string)
       outStr.add(val)
@@ -464,9 +472,18 @@ proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUs
       s.goal.diffBytes = clamp(goal["diffBytes"].getInt(), 0, 128 * 1024)
 
   if node.hasKey("sessionDir") and node["sessionDir"].kind == JString:
-    let rawDir = node["sessionDir"].getStr()
+    let rawDir = node["sessionDir"].getStr().strip()
     if rawDir.len > 0:
-      s.sessionDir = resolvePathFrom(rawDir, baseDir)
+      if isUserScope:
+        s.sessionDir = resolvePathFrom(rawDir, baseDir)
+      else:
+        let projectRoot = normalizedPath(parentDir(baseDir))
+        let resolved = normalizedPath(resolvePathFrom(rawDir, projectRoot))
+        let prefix = projectRoot & (if projectRoot.endsWith($DirSep): "" else: $DirSep)
+        let lowerPosix = resolved.replace('\\', '/').toLowerAscii()
+        if (resolved == projectRoot or resolved.startsWith(prefix)) and
+            "/.git/" notin lowerPosix and not lowerPosix.endsWith("/.git"):
+          s.sessionDir = resolved
 
   if node.hasKey("compaction") and node["compaction"].kind == JObject:
     let comp = node["compaction"]
@@ -519,10 +536,11 @@ proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUs
     if e.hasKey("maxRetries") and e["maxRetries"].kind == JInt:
       s.emptyReply.maxRetries = max(0, e["maxRetries"].getInt())
 
-  if node.hasKey("shellPath") and node["shellPath"].kind == JString:
-    s.shellPath = expandTilde(node["shellPath"].getStr())
-  if node.hasKey("shellCommandPrefix") and node["shellCommandPrefix"].kind == JString:
-    s.shellCommandPrefix = node["shellCommandPrefix"].getStr()
+  if isUserScope:
+    if node.hasKey("shellPath") and node["shellPath"].kind == JString:
+      s.shellPath = expandTilde(node["shellPath"].getStr())
+    if node.hasKey("shellCommandPrefix") and node["shellCommandPrefix"].kind == JString:
+      s.shellCommandPrefix = node["shellCommandPrefix"].getStr()
 
   if node.hasKey("skills") and node["skills"].kind == JArray:
     for item in node["skills"].items:
@@ -547,7 +565,7 @@ proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUs
   if node.hasKey("enableSkillCommands") and node["enableSkillCommands"].kind == JBool:
     s.enableSkillCommands = node["enableSkillCommands"].getBool()
 
-  if node.hasKey("securityMode") and node["securityMode"].kind == JString:
+  if isUserScope and node.hasKey("securityMode") and node["securityMode"].kind == JString:
     case node["securityMode"].getStr().toLowerAscii()
     of "strict": s.securityMode = smStrict
     of "permissive": s.securityMode = smPermissive
@@ -594,6 +612,31 @@ proc loadAuthFile*(path: string, diagnostics: var seq[string]): Table[string, St
     else:
       discard
 
+proc writeFileAtomic*(path, content: string, mode0600 = false) =
+  ## Atomically write content via a temporary file in the same directory; enforces 0600 before writing when requested.
+  let dir = parentDir(path)
+  if dir.len > 0:
+    createDir(dir)
+  let (tmpFile, tmpPath) = createTempFile(".ni-atomic-", ".tmp", dir)
+  var moved = false
+  try:
+    when not defined(windows):
+      if mode0600:
+        discard chmod(tmpPath.cstring, 0o600)
+    try:
+      tmpFile.write(content)
+      tmpFile.flushFile()
+    finally:
+      tmpFile.close()
+    when not defined(windows):
+      if mode0600:
+        discard chmod(tmpPath.cstring, 0o600)
+    moveFile(tmpPath, path)
+    moved = true
+  finally:
+    if not moved and fileExists(tmpPath):
+      try: removeFile(tmpPath) except CatchableError: discard
+
 proc saveOAuthCredential*(agentDir, providerId, access, refresh: string, expiresMs: int64) =
   ## Update a provider's oauth entry in auth.json in place (other fields are kept) with owner-only permissions.
   let authPath = agentDir / "auth.json"
@@ -611,10 +654,7 @@ proc saveOAuthCredential*(agentDir, providerId, access, refresh: string, expires
   entry["refresh"] = %refresh
   entry["expires"] = %expiresMs
   root[providerId] = entry
-  createDir(agentDir)
-  writeFile(authPath, root.pretty() & "\n")
-  when not defined(windows):
-    discard chmod(authPath.cstring, 0o600)
+  writeFileAtomic(authPath, root.pretty() & "\n", mode0600 = true)
 
 proc saveApiKeyCredential*(agentDir, providerId, apiKey: string) =
   ## Save or update a provider's api_key entry in auth.json with owner-only permissions (0600 on POSIX).
@@ -632,9 +672,7 @@ proc saveApiKeyCredential*(agentDir, providerId, apiKey: string) =
     "type": "api_key",
     "key": apiKey
   }
-  writeFile(authPath, root.pretty() & "\n")
-  when not defined(windows):
-    discard chmod(authPath.cstring, 0o600)
+  writeFileAtomic(authPath, root.pretty() & "\n", mode0600 = true)
 
 proc removeStoredCredential*(agentDir, providerId: string): bool =
   ## Delete a provider's credential from auth.json if present.
@@ -646,9 +684,7 @@ proc removeStoredCredential*(agentDir, providerId: string): bool =
     if existing.kind != JObject or not existing.hasKey(providerId):
       return false
     existing.delete(providerId)
-    writeFile(authPath, existing.pretty() & "\n")
-    when not defined(windows):
-      discard chmod(authPath.cstring, 0o600)
+    writeFileAtomic(authPath, existing.pretty() & "\n", mode0600 = true)
     return true
   except CatchableError:
     return false
@@ -668,7 +704,7 @@ proc saveDefaultModelInSettings*(agentDir, providerId, modelId: string): bool =
   root["defaultProvider"] = %providerId
   root["defaultModel"] = %modelId
   try:
-    writeFile(settingsPath, root.pretty() & "\n")
+    writeFileAtomic(settingsPath, root.pretty() & "\n")
     return true
   except CatchableError:
     return false
@@ -909,7 +945,8 @@ proc readPromptOverrideFile(projectDir, agentDir, fileName: string, projectTrust
   ""
 
 proc peekProjectSessionDir*(cwd: string): string =
-  ## Pi reads only sessionDir from .pi/settings.json before project trust is resolved.
+  ## Pi reads only sessionDir from .pi/settings.json before project trust is resolved,
+  ## restricted to paths strictly within `cwd` (and outside `.git`) to prevent pre-trust redirection.
   let settingsPath = cwd / ProjectConfigDirName / "settings.json"
   if not fileExists(settingsPath):
     return ""
@@ -918,7 +955,13 @@ proc peekProjectSessionDir*(cwd: string): string =
     if node.kind == JObject and node.hasKey("sessionDir") and node["sessionDir"].kind == JString:
       let raw = node["sessionDir"].getStr().strip()
       if raw.len > 0:
-        return resolvePathFrom(raw, cwd)
+        let resolved = normalizedPath(resolvePathFrom(raw, cwd))
+        let base = normalizedPath(if cwd.isAbsolute: cwd else: getCurrentDir() / cwd)
+        let prefix = base & (if base.endsWith($DirSep): "" else: $DirSep)
+        let lowerPosix = resolved.replace('\\', '/').toLowerAscii()
+        if (resolved == base or resolved.startsWith(prefix)) and
+            "/.git/" notin lowerPosix and not lowerPosix.endsWith("/.git"):
+          return resolved
   except CatchableError:
     discard
   ""
