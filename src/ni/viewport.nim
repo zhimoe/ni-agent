@@ -3,6 +3,8 @@
 import std/strutils
 import ./[editor, terminal_io]
 
+const DefaultMaxTranscriptLines* = 20_000
+
 type
   SegmentKind* = enum
     segUser = "you"
@@ -30,6 +32,9 @@ type
     tailSeg*: int
     scrollUp*: int
     visibleRows: int
+    maxLines*: int
+    prunedLines*: int
+    prunedSegments*: int
 
 proc beginSegment*(t: Transcript, kind: SegmentKind, title = "", entryId = "", prompt = ""): int =
   ## Open a new logical message block; committed rows and the live tail attach to it.
@@ -39,13 +44,44 @@ proc beginSegment*(t: Transcript, kind: SegmentKind, title = "", entryId = "", p
   t.segStart.add(t.lines.len)
   t.tailSeg = result
 
-proc newTranscript*(): Transcript =
+proc newTranscript*(maxLines = DefaultMaxTranscriptLines): Transcript =
   ## Create an empty transcript with a placeholder segment for boot output.
-  result = Transcript(tailSeg: 0)
+  result = Transcript(tailSeg: 0, maxLines: maxLines)
   discard result.beginSegment(segNotice)
 
 proc currentSegment*(t: Transcript): int =
   t.segments.high
+
+proc pinnedUserSegment(t: Transcript, segIdx: int): int
+
+proc maxScrollUp(t: Transcript): int
+
+proc pruneOldLines(t: Transcript) =
+  if t.maxLines <= 0 or t.lines.len <= t.maxLines:
+    return
+  let slack = t.maxLines div 10
+  let keepTarget = max(1, t.maxLines - slack)
+  let dropCount = t.lines.len - keepTarget
+  if dropCount <= 0:
+    return
+  t.lines = t.lines[dropCount .. ^1]
+  t.lineSeg = t.lineSeg[dropCount .. ^1]
+  t.prunedLines += dropCount
+  for i in 0 ..< t.segStart.len:
+    t.segStart[i] = max(0, t.segStart[i] - dropCount)
+
+  let firstUsedSeg = if t.lineSeg.len > 0: t.lineSeg[0] else: clamp(t.tailSeg, 0, t.segments.high)
+  let ownerUser = t.pinnedUserSegment(firstUsedSeg)
+  let keepFromSeg = if ownerUser >= 0: ownerUser else: firstUsedSeg
+  if keepFromSeg > 0 and keepFromSeg < t.segments.len:
+    t.segments = t.segments[keepFromSeg .. ^1]
+    t.segStart = t.segStart[keepFromSeg .. ^1]
+    t.prunedSegments += keepFromSeg
+    for i in 0 ..< t.lineSeg.len:
+      t.lineSeg[i] = max(0, t.lineSeg[i] - keepFromSeg)
+    t.tailSeg = max(0, t.tailSeg - keepFromSeg)
+
+  t.scrollUp = clamp(t.scrollUp, 0, t.maxScrollUp())
 
 proc addLines*(t: Transcript, newLines: openArray[string]) =
   ## Commit permanent transcript rows into the current segment, keeping a scrolled-up view anchored.
@@ -57,6 +93,7 @@ proc addLines*(t: Transcript, newLines: openArray[string]) =
   for line in newLines:
     t.lines.add(line)
     t.lineSeg.add(seg)
+  t.pruneOldLines()
 
 proc setTail*(t: Transcript, tailLines: openArray[string]) =
   ## Replace the live tail rows of the current segment without moving a scrolled-up view.
@@ -124,7 +161,7 @@ proc pinnedUserSegment(t: Transcript, segIdx: int): int =
 proc renderPinnedEcho(t: Transcript, prompt: string, above, width: int): string =
   ## Borderless gray input-box row echoing the current turn's user message.
   let hint = $above & " lines above" & (if t.atBottom(): "" else: " · End ⇣")
-  let prefix = "❯ "
+  let prefix = "  "
   let hintW = visibleWidth(hint)
   var promptW = max(0, width - visibleWidth(prefix))
   let showHint = width >= 40 and promptW >= hintW + 16
@@ -137,8 +174,8 @@ proc renderPinnedEcho(t: Transcript, prompt: string, above, width: int): string 
   userBarRow(row, width)
 
 proc renderStickyHeader*(t: Transcript, segIdx, above, width: int): string =
-  ## Pin the turn's user message above the topmost visible row, like the dock's
-  ## input box but without its rules. Fall back to the owning segment's label
+  ## Pin the turn's user message above the topmost visible row, in a gray bar.
+  ## Fall back to the owning segment's label
   ## when the viewport starts above the first user message (boot banner, notes).
   let userIdx = t.pinnedUserSegment(segIdx)
   if userIdx >= 0:
@@ -148,10 +185,10 @@ proc renderStickyHeader*(t: Transcript, segIdx, above, width: int): string =
       return t.renderPinnedEcho(prompt, above, width)
   let seg = t.segments[clamp(segIdx, 0, t.segments.high)]
   let label = case seg.kind
-    of segUser: styleBrand("❯ you")
-    of segAssistant: styleBrand("⏺ assistant")
-    of segThinking: styleMuted("💭 thinking")
-    of segTool: styleTool("● tool")
+    of segUser: styleBrand("you")
+    of segAssistant: styleBrand("assistant")
+    of segThinking: styleMuted("thinking")
+    of segTool: styleTool("· tool")
     of segNotice: styleBrand("• note")
   let rightText = styleMuted($above & " lines above" & (if t.atBottom(): "" else: " · End ⇣"))
   let prefix = styleBorder("── ")
@@ -201,7 +238,7 @@ proc composeScreen*(t: Transcript, ed: InputEditor, status: EditorStatusInfo, co
   ## Build one full-screen frame: scrollable transcript on top, docked input box + status line pinned to the bottom rows.
   ## The rightmost column is left free so painting a row can never trigger terminal auto-wrap.
   let width = max(1, cols - 1)
-  var dockLines = renderEditorFrame(ed, status, width, max(4, rows - 2), caret)
+  var dockLines = renderEditorFrame(ed, status, width, max(2, rows - 2), caret)
   if dockLines.len > rows - 2:
     dockLines.setLen(max(1, rows - 2))
   let historyRows = max(0, rows - dockLines.len)

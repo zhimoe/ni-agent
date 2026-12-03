@@ -4,7 +4,8 @@ import std/strutils
 import ./terminal_io
 
 const
-  NiEmoji* = "🌿"
+  NiMark* = "◈"
+  ThinkingFrames* = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
   NiLogoIndent = 2
   NiWordmark = [
     "██   █  ✦",

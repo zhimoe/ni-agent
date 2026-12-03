@@ -271,14 +271,16 @@ with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
         waiting = read_repaints(master, marker=b"Thinking (0s")
         apply_repaints(live_screen, waiting)
         assert b"Thinking (0s" in live_screen[16] and b"Esc to interrupt" in live_screen[16]
-        assert b"Thinking" not in live_screen[17] and "❯".encode() in live_screen[18]
+        assert b"Type a message" in live_screen[18]
+        assert all("❯".encode() not in row for row in live_screen.values())
         assert b"7 tok" in live_screen[20]
         before = int(re.search(rb"(\d+)%/", bottom[20])[1])
         after = int(re.search(rb"(\d+)%/", live_screen[20])[1])
         assert after > before
 
         tick = read_repaints(master, marker=b"Thinking (1s")
-        assert re.findall(rb"\x1b\[(\d+);1H", tick) == [b"16"], tick
+        assert set(re.findall(rb"\x1b\[(\d+);1H", tick)) == {b"16"}, tick
+        assert sum(mark.encode() in tick for mark in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏") >= 2
         apply_repaints(live_screen, tick)
         start_model.set()
 
@@ -387,7 +389,7 @@ with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
             request = json.dumps(model_requests[-1])
             assert "public-fallback" in request and "private-fallback" not in request
             os.write(master, b"/quit\r")
-            submitted = "❯ /quit\r\n".encode() if term != "dumb" else b"/quit\r\n"
+            submitted = b"  /quit\r\n" if term != "dumb" else b"/quit\r\n"
             read_until(master, submitted)
             assert process.wait(timeout=5) == 0
         finally:

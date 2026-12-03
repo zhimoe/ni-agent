@@ -1,7 +1,7 @@
 # Comprehensive unit & E2E tests for TUI width/wrapping, InputEditor, Markdown/Syntax renderer, Gemini SSE, Prompt Templates, Fuzzy Edit, Session Tree/Export, and `--mode rpc`.
 
 import std/[json, options, os, osproc, streams, strutils, tables, unittest]
-import ../src/ni/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, terminal_io, keybindings, editor, markdown, viewport, tui]
+import ../src/ni/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, terminal_io, keybindings, editor, markdown, viewport, tui, session_ops, rewind]
 
 proc readRpcOutput(stream: Stream): string =
   ## Windows pipes can return a short read between two JSONL responses.
@@ -97,7 +97,7 @@ suite "TUI Layout, Multi-line Input Editor, and Terminal Markdown Renderer":
     check "[paste #1 +5 lines]" in ed.currentText()
     check ed.expandedText().endsWith(bigPaste)
 
-    # Frame rendering includes borders, cursor, and status footer
+    # Frame rendering includes both draft rows and the status footer
     let frame = renderEditorFrame(ed, EditorStatusInfo(
       cwd: ws,
       gitBranch: "main",
@@ -107,7 +107,7 @@ suite "TUI Layout, Multi-line Input Editor, and Terminal Markdown Renderer":
       totalTokens: 1200,
       costUsd: 0.0125
     ), 80)
-    check frame.len >= 5
+    check frame.len == 5
     check "claude-sonnet-4-6:high" in stripAnsi(frame[^1])
 
     # Submit expands paste marker and persists history
@@ -132,9 +132,9 @@ suite "TUI Layout, Multi-line Input Editor, and Terminal Markdown Renderer":
     var caret: EditorCaret
     let single = renderEditorFrame(ed, status, 40, caret = addr caret)
     check "Bash" in stripAnsi(single[0])
-    check single[0] == styleTool(stripAnsi(single[0]))
-    check styleTool("$ ") in single[1]
-    check caret == (1, 3)
+    check single[0] == styleTool("  Bash")
+    check styleTool("$ ") in single[2]
+    check caret == (2, 3)
     check ed.handleKeyEvent(KeyEvent(kind: kkEnter)).isNone
     check ed.currentText() == "!"
 
@@ -206,7 +206,7 @@ suite "TUI Layout, Multi-line Input Editor, and Terminal Markdown Renderer":
     check menu.len <= 7
     check "queued messages" in stripAnsi(menu[0])
     check "provider/" in stripAnsi(menu[1])
-    check "❯ /model" in stripAnsi(menu[^3])
+    check stripAnsi(menu[^3]).startsWith("  /model")
     check "local-model" in stripAnsi(menu[^1])
     for line in menu:
       check visibleWidth(line) <= 22
@@ -346,6 +346,38 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     check fitScreenRow("\x1b]8;;bad\xC2\x9Ctitle\x07link", 20) == "link"
     check visibleWidth(fitScreenRow("\x1b[31m中文", 3)) == 2
 
+  test "Tool completions update the matching header in place":
+    let t = newTranscript()
+    let vp = DockViewport(transcript: t, fullScreen: true, suspended: true)
+    let emit = makeInteractiveEventPrinter(false, vp)
+    emit(AgentEvent(kind: aekToolStart, toolCallId: "a", toolName: "edit", toolArgs: %*{"path": "a.nim"}))
+    emit(AgentEvent(kind: aekToolStart, toolCallId: "b", toolName: "read", toolArgs: %*{"path": "b.nim"}))
+    check stripAnsi(t.lines[0]) == "  · Edit · a.nim"
+    emit(AgentEvent(kind: aekToolEnd, endToolCallId: "b", endToolName: "read",
+      toolOutput: ToolOutput(isError: true, content: @[textBlock("Missing file")])))
+    emit(AgentEvent(kind: aekToolEnd, endToolCallId: "a", endToolName: "edit",
+      toolOutput: ToolOutput(diff: "--- a/a.nim\n+++ b/a.nim\n@@ -1 +1,2 @@\n-old\n+new\n+line")))
+    check stripAnsi(t.lines[0]) == "  ✓ Edit · a.nim +2 −1"
+    check stripAnsi(t.lines[1]) == "  ✗ Read · b.nim"
+    check stripAnsi(t.lines[2]).strip() == "Missing file"
+
+  test "Submitted user rows fill the current width and preserve literal prompt symbols":
+    let prevColors = colorsActive()
+    setColorsEnabled(true)
+    defer: setColorsEnabled(prevColors)
+    let t = newTranscript()
+    discard t.beginSegment(segUser, "第一行")
+    t.addLines(renderUserPromptBlock("第一行\n\n❯ 原文", 20))
+    check t.totalLines() == 4
+    for width in [12, 35]:
+      let history = t.renderHistory(width, 4)
+      for i, expected in ["第一行", "", "❯ 原文"]:
+        check stripAnsi(history[i]).strip() == expected
+        check history[i].startsWith("\x1b[" & fg(AmberToken.text) & ";" & bg(AmberToken.surface) & "m")
+        check history[i].endsWith("\x1b[0m")
+        check visibleWidth(history[i]) == width
+      check history[^1] == ""
+
   test "Transcript pins the owning message header while scrolled":
     let prevColors = colorsActive()
     setColorsEnabled(true)
@@ -391,8 +423,7 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     # Scrolled into the user message itself: the prompt echo remains pinned.
     t.scrollBy(12)
     let userView = t.renderHistory(60, 10)
-    check "❯ " in stripAnsi(userView[0])
-    check "first question" in stripAnsi(userView[0])
+    check stripAnsi(userView[0]).startsWith("  first question")
     check "assistant" notin stripAnsi(userView[0])
     check stripAnsi(userView[1]).strip().endsWith("q6")
 
@@ -490,8 +521,13 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     let tail = stripAnsi(frame[^1])
     check "local-model" in tail
     check "ni" in tail
-    check "draft prompt" in stripAnsi(frame[^3])
-    check "transcript 39" in stripAnsi(frame[0 ..< 12].join("\n"))
+    check stripAnsi(frame[^3]).strip() == "draft prompt"
+    for row in frame[^4 .. ^2]:
+      check row.startsWith("\x1b[" & fg(AmberToken.text) & ";" & bg(AmberToken.surface) & "m")
+      check visibleWidth(row) == 69
+    check stripAnsi(frame[^4]).strip().len == 0
+    check frame[^4] == frame[^2]
+    check "transcript 39" in stripAnsi(frame[^5])
     for row in frame:
       check visibleWidth(row) <= 69
 
@@ -506,7 +542,7 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     check "transcript 39" in stripAnsi(working[^6])
     let short = t.composeScreen(ed, active, 22, 6)
     check short.len == 6
-    check "draft prompt" in stripAnsi(short[^3])
+    check "draft prompt" in stripAnsi(short[^2])
     check "1.2k tok" in stripAnsi(short[^1])
 
   test "Screen selection copies displayed Chinese, combining marks, and draft text without ANSI":
@@ -521,7 +557,7 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     check frame.selectedText(selection, (-1, -1)) == "中e\u0301\ndraft"
 
     setColorsEnabled(false)
-    let draft = @["❯ in▏put"]
+    let draft = @["  in▏put"]
     let wholeDraft = ScreenSelection(anchor: (0, 2), head: (0, 7))
     check draft.selectedText(wholeDraft, (0, 4)) == "input"
 
@@ -1031,3 +1067,126 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check afterCompaction["totalMessages"] == %4
     check afterCompaction["contextUsage"]["tokens"].kind == JNull
     check afterCompaction["contextUsage"]["percent"].kind == JNull
+
+  test "Transcript enforces maxLines bound while preserving sticky headers and scroll anchor":
+    let t = newTranscript(maxLines = 20)
+    discard t.beginSegment(segUser, "first", prompt = "First prompt")
+    t.addLines(["first-1", "first-2"])
+    discard t.beginSegment(segAssistant, "m1")
+    for i in 1 .. 15:
+      t.addLines(["a1-" & $i])
+    discard t.beginSegment(segUser, "second", prompt = "Second prompt")
+    t.addLines(["second-1"])
+    discard t.beginSegment(segAssistant, "m2")
+    for i in 1 .. 15:
+      t.addLines(["a2-" & $i])
+
+    check t.lines.len <= 20
+    check t.prunedLines > 0
+    check t.prunedSegments > 0
+    # Scroll up inside the retained history and verify sticky header renders cleanly.
+    discard t.renderHistory(60, 6)
+    t.scrollBy(5)
+    let page = t.renderHistory(60, 6)
+    check page.len == 6
+    check "Second prompt" in stripAnsi(page[0]) or "First prompt" in stripAnsi(page[0])
+
+  test "SessionManager caches buildActiveContext and invalidates on append or branchTo":
+    let root = getTempDir() / ("ni_ctx_cache_" & $nowUnixMs())
+    createDir(root)
+    defer: removeDir(root)
+    let sm = newSessionManager(root, root / "sessions", persist = true)
+    defer: sm.close()
+    let u1 = sm.appendMessage(newUserMessage("hello"))
+    let c1 = sm.buildActiveContext()
+    let c2 = sm.buildActiveContext()
+    check c1.messages.len == 1
+    check c2.messages.len == 1
+    discard sm.appendMessage(newUserMessage("world"))
+    let c3 = sm.buildActiveContext()
+    check c3.messages.len == 2
+    check sm.branchTo(u1)
+    let c4 = sm.buildActiveContext()
+    check c4.messages.len == 1
+
+  test "summarizeSessionFile streams large logs and refreshes cache on append":
+    let root = getTempDir() / ("ni_sum_stream_" & $nowUnixMs())
+    createDir(root)
+    defer: removeDir(root)
+    let sm = newSessionManager(root, root / "sessions", persist = true)
+    defer: sm.close()
+    discard sm.appendMessage(newUserMessage("Initial summary question"))
+    discard sm.appendMessage(newToolResultMessage("call_big", "read",
+      ToolOutput(content: @[textBlock(repeat("x", 100_000))])))
+    let s1 = summarizeSessionFile(sm.filePath)
+    require s1.isSome
+    check s1.get.displayName == "Initial summary question"
+    check s1.get.messageCount == 2
+
+    sm.appendSessionName("Renamed session")
+    let s2 = summarizeSessionFile(sm.filePath)
+    require s2.isSome
+    check s2.get.displayName == "Renamed session"
+    check s2.get.messageCount == 2
+
+  test "SessionOps unifies model, thinking, session, goal, and rewind operations":
+    let root = getTempDir() / ("ni_sess_ops_" & $nowUnixMs())
+    createDir(root)
+    defer: removeDir(root)
+    let agentDir = root / "agent"
+    createDir(agentDir)
+    writeFile(agentDir / "models.json", $(%*{
+      "providers": {
+        "p1": {
+          "baseUrl": "http://127.0.0.1:9/v1",
+          "api": "openai-completions",
+          "apiKey": "k1",
+          "models": [
+            {"id": "m1", "reasoning": true, "maxTokens": 4096},
+            {"id": "m2", "reasoning": false, "maxTokens": 4096}
+          ]
+        }
+      }
+    }))
+    let cfg = loadConfigBundle(root, agentDir, projectTrusted = true, loadContext = false)
+    let reg = newProviderRegistry(cfg)
+    let sec = newSecurityPolicy(root, agentDir, smPermissive)
+    let sm = newSessionManager(root, root / "sessions", persist = true)
+    let (model, _) = reg.resolveModel(cfg, "p1/m1", "", "")
+    let rt = newAgentRuntime(cfg, reg, newToolRegistry(["read"]), nil, @[], sec, sm, model, tlMedium)
+    rt.sessionsRoot = root / "sessions"
+    defer: rt.session.close()
+
+    check opListModelsJson(rt).len >= 2
+    let setRes = opSetModel(rt, "p1", "m2")
+    check setRes.ok
+    check rt.currentModel.id == "m2"
+    check rt.thinkingLevel == tlOff
+
+    let backRes = opSetModel(rt, "", "p1/m1", allowPatternFallback = true)
+    check backRes.ok
+    let thRes = opSetThinkingLevel(rt, "high", strict = true)
+    check thRes.ok and thRes.value == tlHigh
+    check not opSetThinkingLevel(rt, "bogus", strict = true).ok
+
+    let u1 = rt.session.appendMessage(newUserMessage("first"))
+    discard rt.session.appendMessage(newUserMessage("second"))
+    check opGetMessages(rt).len == 2
+    check opGetTree(rt)["leafId"].getStr() != u1
+    let entriesSince = opGetEntries(rt, some(u1))
+    check entriesSince.ok and entriesSince.value["entries"].len == 1
+
+    let goalSet = opSetGoal(rt, "ship tests")
+    check goalSet.ok and opGetGoal(rt)["status"].getStr() == "armed"
+    check opUpdateGoal(rt, "pause").ok and opGetGoal(rt)["status"].getStr() == "paused"
+    check opUpdateGoal(rt, "resume").ok and opGetGoal(rt)["status"].getStr() == "armed"
+    check opUpdateGoal(rt, "cancel").ok and opGetGoal(rt)["status"].getStr() == "cancelled"
+
+    let rwRes = opRewindSession(rt, u1, moveFiles = false)
+    check rwRes.ok and rwRes.value.branchMoved
+    check rt.session.leafId == u1
+
+    let forkRes = opForkSession(rt, u1)
+    check forkRes.ok and forkRes.value.sessionId != sm.id
+    let stats = opGetSessionStats(rt)
+    check stats["sessionId"].getStr() == forkRes.value.sessionId

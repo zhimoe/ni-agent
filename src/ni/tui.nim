@@ -1,8 +1,8 @@
 # Interactive Docked TUI (persistent bottom input bar, live status border, searchable /model selector, streaming Markdown), print & JSONL modes.
 
-import std/[algorithm, json, monotimes, options, os, sequtils, sets, strutils, tables, times]
+import std/[algorithm, atomics, json, monotimes, options, os, sequtils, sets, strutils, tables, times]
 from std/unicode import toLower
-import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, workspace_diff, subagents, subagent_profiles, file_snapshots, rewind, taint, goal]
+import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, session_ops]
 
 type
   DockViewport* = ref object
@@ -14,7 +14,7 @@ type
     workingPhase: string
     workingDetail: string
     workingStarted: MonoTime
-    drawnWorkingSecond: int64
+    drawnWorkingTick: int64
     contextRevision: tuple[session: SessionManager, leafId: string, config: ConfigBundle, window: int]
     contextPct: int
     activeTailLines*: seq[string]
@@ -37,15 +37,23 @@ type
 
 var activeRunAbort: AbortFlag = nil
 var sigintCount = 0
+var sigintExitRequested: Atomic[bool]
 
 proc installCtrlCHandler() =
+  sigintCount = 0
+  sigintExitRequested.store(false, moRelaxed)
   setControlCHook(proc() {.noconv.} =
     if not activeRunAbort.isNil and not activeRunAbort.aborted:
       activeRunAbort.aborted = true
       sigintCount = 0
     else:
       inc sigintCount
-      if sigintCount >= 2:
+      if sigintCount == 2:
+        # Request graceful exit so defer blocks still release session locks, MCP, and sandbox scratch.
+        sigintExitRequested.store(true, moRelease)
+        if not activeRunAbort.isNil:
+          activeRunAbort.aborted = true
+      elif sigintCount >= 3:
         exitFullScreen()
         exitRawTerminalMode()
         restoreTerminal()
@@ -207,16 +215,24 @@ proc setWorkingStatus(vp: DockViewport, phase = "", detail = "") =
 
 const FrameIntervalMs = 17
 
-proc elapsedWorkingSeconds(vp: DockViewport): int64 =
-  (getMonoTime() - vp.workingStarted).inSeconds
+const ThinkingFrameMs = 100
 
-proc formatWorkingStatus(vp: DockViewport, elapsedSeconds: int64): string =
+proc workingTick(vp: DockViewport): int64 =
+  if vp.workingPhase.len == 0: return 0
+  let elapsed = getMonoTime() - vp.workingStarted
+  if vp.workingPhase == "Thinking": elapsed.inMilliseconds div ThinkingFrameMs
+  else: elapsed.inSeconds
+
+proc formatWorkingStatus(vp: DockViewport, tick: int64): string =
   if vp.workingPhase.len == 0:
     return ""
   if vp.workingPhase == "Interrupting":
     return styleWarning("Interrupting…")
+  let thinking = vp.workingPhase == "Thinking"
+  let seconds = if thinking: tick * ThinkingFrameMs div 1000 else: tick
+  let mark = if thinking: ThinkingFrames[tick mod ThinkingFrames.len] else: "·"
   let interruptHint = if activeRunAbort.isNil: "" else: " · Esc to interrupt"
-  styleBrand("• " & vp.workingPhase) & styleMuted(" (" & $elapsedSeconds & "s" & interruptHint & ")" &
+  styleBrand(mark & " " & vp.workingPhase) & styleMuted(" (" & $seconds & "s" & interruptHint & ")" &
     (if vp.workingDetail.len > 0: " · " & vp.workingDetail else: ""))
 
 proc paintScreen(vp: DockViewport) =
@@ -233,8 +249,8 @@ proc paintScreen(vp: DockViewport) =
   if revision != vp.contextRevision:
     vp.contextPct = rt.estimateEditorContextPct()
     vp.contextRevision = revision
-  let second = if vp.workingPhase.len > 0: vp.elapsedWorkingSeconds() else: 0'i64
-  var status = buildEditorStatus(rt, vp.gitBranch, vp.formatWorkingStatus(second), vp.contextPct)
+  let tick = vp.workingTick()
+  var status = buildEditorStatus(rt, vp.gitBranch, vp.formatWorkingStatus(tick), vp.contextPct)
   status.queuedMessages.add(vp.queuedShellCommands)
   var caret: EditorCaret
   var frame = vp.transcript.composeScreen(vp.ed, status, cols, rows, addr caret)
@@ -259,7 +275,7 @@ proc paintScreen(vp: DockViewport) =
   vp.drawnFrame = frame
   vp.drawnSize = (cols, rows)
   vp.drawnHistory = history
-  vp.drawnWorkingSecond = second
+  vp.drawnWorkingTick = tick
 
 proc flushPaint(vp: DockViewport, immediate = false) =
   if vp.isDockedActive() and vp.paintPending and (immediate or getMonoTime() >= vp.nextPaint):
@@ -284,7 +300,7 @@ proc redrawDock*(vp: DockViewport, commitLinesFirst: openArray[string] = []) =
 
 proc refreshWorkingPaint(vp: DockViewport) =
   if terminalSize() != vp.drawnSize or
-      (vp.workingPhase.len > 0 and vp.elapsedWorkingSeconds() != vp.drawnWorkingSecond):
+      (vp.workingPhase.len > 0 and vp.workingTick() != vp.drawnWorkingTick):
     vp.redrawDock()
   vp.flushPaint()
 
@@ -398,16 +414,8 @@ proc printAboveDock*(vp: DockViewport, text: string) =
   vp.printAboveDock(text.replace("\r\n", "\n").split('\n'))
 
 proc renderUserPromptBlock*(displayText: string, cols: int): seq[string] =
-  ## Format a submitted user prompt with a subtle left accent bar so user turns stand out clearly in scrollback.
-  let bar = styleBrand("┃ ")
-  let promptMark = styleBold(styleBrand("❯ "))
-  let rawLines = displayText.replace("\r\n", "\n").split('\n')
-  for idx, rl in rawLines.pairs:
-    let firstPfx = if idx == 0: bar & promptMark else: bar & "  "
-    let contPfx = bar & "  "
-    let styled = if idx == 0: styleBold(rl) else: rl
-    for wl in wrapAnsiText(styled, max(24, cols - 2), firstIndent = firstPfx, contIndent = contPfx):
-      result.add(wl)
+  ## Store wrapped text so the viewport can fill the background at its current width.
+  result = wrapUserPrompt(displayText, cols - 1)
   result.add("")
 
 proc promptTitle(displayText: string): string =
@@ -427,6 +435,12 @@ proc promptEchoText(displayText: string): string =
 proc beginUserTurn*(vp: DockViewport, displayText: string, cols: int) =
   ## Start a new user message block in the transcript and render its prompt rows.
   if vp.isNil:
+    return
+  if not vp.fullScreen:
+    for line in wrapUserPrompt(displayText, cols - 1):
+      stdout.writeLine(userBarRow(line, cols - 1))
+    stdout.writeLine("")
+    stdout.flushFile()
     return
   discard vp.transcript.beginSegment(segUser, promptTitle(displayText),
     prompt = promptEchoText(displayText))
@@ -460,11 +474,42 @@ proc summarizeToolArgs(name: string, args: JsonNode): string =
     if s.len > 72: s[0 ..< 69] & "..." else: s
 
 proc toolCaption(name, args: string): string =
-  result = styleTool(stripAnsi(name))
+  let title = if name in ["read", "write", "edit", "bash", "powershell"]: name.capitalizeAscii() else: name
+  result = styleTool(stripAnsi(title))
   if args.len > 0:
     let detail = stripAnsi(args)
-    result.add(" ")
+    result.add(styleHint(" · "))
     result.add(if name in ["read", "edit", "write", "ls"]: styleLink(detail) else: styleMuted(detail))
+
+proc toolResultCaption(caption: string, isError: bool, diff: string): string =
+  result = (if isError: styleError("✗") else: styleSuccess("✓")) & " " & caption
+  if diff.len == 0 or isError: return
+  var added, removed = 0
+  var inHunk = false
+  for line in diff.splitLines():
+    if line.startsWith("diff --git "): inHunk = false
+    elif line.startsWith("@@ "): inHunk = true
+    elif inHunk and line.startsWith("+"): inc added
+    elif inHunk and line.startsWith("-"): inc removed
+  if added > 0: result.add(" " & styleSuccess("+" & $added))
+  if removed > 0: result.add(" " & styleError("−" & $removed))
+
+type PendingToolRows = Table[string, tuple[row: int, caption: string]]
+
+proc addToolRow(t: Transcript, pending: var PendingToolRows, id, name, args: string) =
+  let caption = toolCaption(name, args)
+  pending[id] = (t.prunedLines + t.lines.len, caption)
+  t.addLines(["  " & styleMuted("· ") & caption])
+
+proc finishToolRow(t: Transcript, pending: var PendingToolRows, id, name: string, isError: bool, diff: string) =
+  var call: tuple[row: int, caption: string]
+  if pending.pop(id, call):
+    let idx = call.row - t.prunedLines
+    if idx >= 0 and idx < t.lines.len:
+      t.lines[idx] = "  " & toolResultCaption(call.caption, isError, diff)
+  else:
+    # A resumed or imported branch can contain an unmatched tool result.
+    t.addLines(["  " & toolResultCaption(toolCaption(name, ""), isError, diff)])
 
 proc formatColoredDiffLines*(diff: string, width = 0): seq[string] =
   ## Format unified diff lines with colored +/- styling.
@@ -519,16 +564,15 @@ proc indentLines(lines: openArray[string], pad = "  "): seq[string] =
     else: result.add(pad & l)
 
 proc renderThinkingLines(text: string, cols: int): seq[string] =
-  let lines = text.strip().splitLines()
-  for i, line in lines.pairs:
-    let prefix = if i == 0: "  " & styleMuted("💭 ") else: "     "
-    result.add(wrapAnsiText(styleMuted(line), max(28, cols - 4), firstIndent = prefix, contIndent = "     "))
+  for line in text.strip().splitLines():
+    result.add(wrapAnsiText(styleMuted(line), max(28, cols - 4), firstIndent = "  ", contIndent = "  "))
 
 proc restoreTranscript(vp: DockViewport, banner: openArray[string] = []) =
   let (cols, _) = terminalSize()
   vp.transcript = newTranscript()
   vp.activeTailLines.setLen(0)
   vp.transcript.addLines(banner)
+  var pending: PendingToolRows
   for entry in vp.rt.session.activeBranchEntries():
     if entry.kind == sekCompaction:
       discard vp.transcript.beginSegment(segNotice, "Context compacted", entry.id)
@@ -553,16 +597,19 @@ proc restoreTranscript(vp: DockViewport, banner: openArray[string] = []) =
       for call in collectToolCalls(msg.assistantBlocks):
         discard vp.transcript.beginSegment(segTool, call.name, entry.id)
         let args = stripAnsi(summarizeToolArgs(call.name, call.arguments))
-        vp.transcript.addLines(@["  " & styleTool("● ") & toolCaption(stripAnsi(call.name), args)])
+        vp.transcript.addToolRow(pending, call.id, call.name, args)
       if msg.errorMessage.len > 0:
         discard vp.transcript.beginSegment(segNotice, entryId = entry.id)
         vp.transcript.addLines(@[styleError("  ✗ " & stripAnsi(msg.errorMessage))])
     of mrToolResult:
+      if not pending.hasKey(msg.toolCallId):
+        discard vp.transcript.beginSegment(segTool, msg.toolName, entry.id)
+      vp.transcript.finishToolRow(pending, msg.toolCallId, msg.toolName, msg.isError, msg.diff)
       if msg.isError:
         let output = stripAnsi(collectText(msg.resultBlocks)).splitLines()
         if output.len > 0:
           discard vp.transcript.beginSegment(segTool, msg.toolName, entry.id)
-          vp.transcript.addLines(@["    " & styleError("✗ " & output[0])])
+          vp.transcript.addLines(@["    " & styleError(output[0])])
       elif msg.diff.len > 0:
         discard vp.transcript.beginSegment(segTool, msg.toolName, entry.id)
         vp.transcript.addLines(formatColoredDiffLines(stripAnsi(msg.diff)))
@@ -703,9 +750,7 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
         case ev.streamEvent.kind
         of sekThinkingDelta:
           if not hideThinking:
-            if not inThinking:
-              stdout.write(styleMuted("💭 "))
-              inThinking = true
+            inThinking = true
             stdout.write(styleMuted(ev.streamEvent.thinkingDelta))
             stdout.flushFile()
         of sekTextDelta:
@@ -725,10 +770,14 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       of aekToolStart:
         if inText: mdStream.finishStream(); inText = false
         let argSummary = summarizeToolArgs(ev.toolName, ev.toolArgs)
-        stdout.writeLine(styleTool("● ") & toolCaption(ev.toolName, argSummary))
+        if inThinking:
+          stdout.writeLine("")
+          inThinking = false
+        stdout.writeLine(styleMuted("· ") & toolCaption(ev.toolName, argSummary))
       of aekToolEnd:
+        stdout.writeLine(toolResultCaption(toolCaption(ev.endToolName, ""), ev.toolOutput.isError, ev.toolOutput.diff))
         if ev.toolOutput.isError:
-          stdout.writeLine("  " & styleError("✗ " & collectText(ev.toolOutput.content).splitLines()[0]))
+          stdout.writeLine("  " & styleError(collectText(ev.toolOutput.content).splitLines()[0]))
         elif ev.toolOutput.diff.len > 0:
           renderColoredDiff(ev.toolOutput.diff)
         for line in subagentResultSummary(ev.endToolName, ev.toolOutput):
@@ -745,6 +794,7 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
   # Docked TUI streaming printer: streams rendered Markdown & tool calls above the fixed bottom input bar
   var thinkingBuf = ""
   var inText = false
+  var pending: PendingToolRows
   var firstTurnSegment = 0
   var mdStream = newStreamMarkdownRenderer()
 
@@ -786,7 +836,7 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
         vp.transcript.segments[current].entryId = vp.rt.session.leafId
 
     of aekTurnStart:
-      firstTurnSegment = vp.transcript.segments.len
+      firstTurnSegment = vp.transcript.prunedSegments + vp.transcript.segments.len
       thinkingBuf = ""
       inText = false
       mdStream = newStreamMarkdownRenderer(max(28, cols - 4))
@@ -850,16 +900,17 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       if inText:
         flushTextAboveDock()
       let argSummary = summarizeToolArgs(ev.toolName, ev.toolArgs)
-      let toolLine = "  " & styleTool("● ") & toolCaption(ev.toolName, argSummary)
       vp.setWorkingStatus("Running " & ev.toolName, argSummary)
       discard vp.transcript.beginSegment(segTool, ev.toolName & (if argSummary.len > 0: " " & argSummary else: ""))
-      vp.redrawDock(@[toolLine])
+      vp.transcript.addToolRow(pending, ev.toolCallId, ev.toolName, argSummary)
+      vp.redrawDock()
 
     of aekToolEnd:
+      vp.transcript.finishToolRow(pending, ev.endToolCallId, ev.endToolName, ev.toolOutput.isError, ev.toolOutput.diff)
       var commit: seq[string] = @[]
       if ev.toolOutput.isError:
         let errPreview = collectText(ev.toolOutput.content).splitLines()[0]
-        commit.add("    " & styleError("✗ " & errPreview))
+        commit.add("    " & styleError(errPreview))
       else:
         if ev.toolOutput.diff.len > 0:
           for dl in formatColoredDiffLines(ev.toolOutput.diff):
@@ -868,8 +919,7 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
           commit.add(styleMuted("    " & line))
         if ev.toolOutput.activatedTools.len > 0:
           commit.add("    " & styleSuccess("+ Activated tools: ") & ev.toolOutput.activatedTools.join(", "))
-      if commit.len > 0:
-        vp.redrawDock(commit)
+      vp.redrawDock(commit)
 
     of aekCompaction:
       if ev.summaryText.len == 0: return
@@ -883,7 +933,8 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
         flushTextAboveDock()
 
     of aekAssistantEnd:
-      for i in firstTurnSegment ..< vp.transcript.segments.len:
+      let startSeg = max(0, firstTurnSegment - vp.transcript.prunedSegments)
+      for i in startSeg ..< vp.transcript.segments.len:
         vp.transcript.segments[i].entryId = ev.assistantEntryId
       vp.redrawDock()
 
@@ -1328,7 +1379,11 @@ proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArr
       if origSecPrompt.isNil: interactiveSecurityPrompt(action, target, reason)
       else: origSecPrompt(action, target, reason)
 
+  let prevIdleTick = rt.providerRegistry.onIdleTick
   rt.providerRegistry.onIdleTick = proc() =
+    if sigintExitRequested.load(moAcquire):
+      runAbort.aborted = true
+      return
     # Poll non-blocking user keys while waiting on LLM SSE stream
     while true:
       let kevOpt = vp.pollDockKey(0)
@@ -1358,7 +1413,7 @@ proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArr
     vp.refreshWorkingPaint()
 
   defer:
-    rt.providerRegistry.onIdleTick = nil
+    rt.providerRegistry.onIdleTick = prevIdleTick
     rt.askQuestion = origAsk
     rt.security.prompt = origSecPrompt
     activeRunAbort = nil
@@ -1422,19 +1477,20 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
   let keyReady = rt.providerRegistry.resolveProviderApiKey(rt.cfg, rt.currentModel.provider, rt.cliApiKey).isSome
 
   var banner: seq[string] = @[]
-  banner.add(styleBold(styleBrand(NiEmoji & " ni v" & NiVersion)) & styleMuted(" — Fast Nim coding agent (Pi config compatible)"))
+  banner.add(styleBold(styleBrand(NiMark & " nim-agent")) & styleMuted(" · v" & NiVersion))
+  banner.add(styleMuted("  Native intelligence, built with Nim."))
   banner.add(
-    styleMuted("  Model     : ") & styleBrand(rt.currentModel.provider & "/" & rt.currentModel.id) &
+    styleMuted("  Model · ") & styleBrand(rt.currentModel.provider & "/" & rt.currentModel.id) &
                    styleMuted(" (" & rt.currentModel.name & ")") &
                    (if keyReady: styleSuccess(" ✓") else: styleWarning(" (no key — run /login " & rt.currentModel.provider & ")")))
   banner.add(
-    styleMuted("  Resources : ") &
+    styleMuted("  Resources · ") &
                    $rt.toolRegistry.activeNames.len & " tools · " &
                    $rt.skills.len & " skills · " &
                    $rt.promptTemplates.len & " prompts · " &
                    $rt.mcpManager.servers.len & " MCP" &
                    (if rt.cfg.contextFiles.len > 0: " · " & $rt.cfg.contextFiles.len & " AGENTS.md" else: ""))
-  banner.add(styleMuted("  Shortcuts : /model switch · /help commands · Tab complete · Ctrl+J newline · Esc interrupt"))
+  banner.add(styleHint("  Shortcuts · /model switch · /help commands · Tab complete · Ctrl+J newline · Esc interrupt"))
   banner.add("")
   for d in rt.cfg.diagnostics & rt.mcpManager.diagnostics:
     banner.add("  " & styleWarning("! " & d))
@@ -1489,7 +1545,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       header.add("    " & commandLines[i])
     vp.workingStarted = getMonoTime()
     vp.setWorkingStatus("Running shell", commandLines[0])
-    let shellSegment = if vp.fullScreen: vp.transcript.beginSegment(segNotice, "$ " & commandLines[0])
+    let shellSegment = if vp.fullScreen: vp.transcript.prunedSegments + vp.transcript.beginSegment(segNotice, "$ " & commandLines[0])
       else: -1
     vp.redrawDock(header)
 
@@ -1538,7 +1594,10 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         if rt.cfg.settings.safety.taintData: taintUntrusted("shell:user", shellText)
         else: shellText
       ))
-      if shellSegment >= 0: vp.transcript.segments[shellSegment].entryId = entryId
+      if shellSegment >= 0:
+        let idx = shellSegment - vp.transcript.prunedSegments
+        if idx >= 0 and idx < vp.transcript.segments.len:
+          vp.transcript.segments[idx].entryId = entryId
     vp.redrawDock(lines)
     ed.invalidateFileCache()
     true
@@ -1597,11 +1656,15 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
 
   proc readDockedInput(): EditorOutcome =
     while true:
+      if sigintExitRequested.load(moAcquire):
+        return EditorOutcome(kind: eokEof)
       vp.flushPaint()
       let waitMs = if vp.isDockedActive() and vp.paintPending:
         max(1, (vp.nextPaint - getMonoTime()).inMilliseconds + 1).int else: 100
       let event = vp.pollDockKey(waitMs)
       if event.isNone:
+        if sigintExitRequested.load(moAcquire):
+          return EditorOutcome(kind: eokEof)
         if terminalSize() != vp.drawnSize:
           vp.redrawDock()
         continue
@@ -1617,8 +1680,14 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       vp.redrawDock()
 
   while true:
+    if sigintExitRequested.load(moAcquire):
+      vp.suspendDock()
+      return 130
     let outcome = if vp.fullScreen: readDockedInput()
       else: ed.readPromptInteractive(buildEditorStatus(rt, vp.gitBranch))
+    if sigintExitRequested.load(moAcquire):
+      vp.suspendDock()
+      return 130
     case outcome.kind
     of eokEof:
       vp.suspendDock()
@@ -1627,7 +1696,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       inc sigintCount
       if sigintCount >= 2:
         vp.suspendDock()
-        break
+        return 130
       vp.printAboveDock(styleMuted("  (Press Ctrl+C again or Ctrl+D to exit)"))
       continue
     of eokSubmit:
@@ -1726,11 +1795,10 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           if vp.fullScreen: enterRawTerminalMode()
         vp.redrawDock()
       of "/thinking":
-        let availLevels = supportedThinkingLevels(rt.currentModel)
+        let availLevels = opAvailableThinkingLevels(rt)
         if arg.len > 0:
-          let lv = clampThinkingLevel(rt.currentModel, parseThinkingLevel(arg, rt.thinkingLevel))
-          rt.switchThinkingLevel(lv)
-          vp.printAboveDock("  " & styleSuccess("✓ Thinking level: ") & styleBold($lv))
+          let res = opSetThinkingLevel(rt, arg)
+          vp.printAboveDock("  " & styleSuccess("✓ Thinking level: ") & styleBold($res.value))
         else:
           suspendEditor()
           var opts: seq[QuestionOption] = @[]
@@ -1748,9 +1816,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           resumeEditor()
           if not ans.cancelled and ans.selected.len > 0:
             let rawLv = ans.selected[0].split(' ')[0]
-            let lv = parseThinkingLevel(rawLv)
-            rt.switchThinkingLevel(lv)
-            vp.printAboveDock("  " & styleSuccess("✓ Thinking level: ") & styleBold($lv))
+            let res = opSetThinkingLevel(rt, rawLv)
+            vp.printAboveDock("  " & styleSuccess("✓ Thinking level: ") & styleBold($res.value))
       of "/login":
         let prov = if arg.len > 0: arg else: rt.currentModel.provider
         suspendEditor()
@@ -1877,12 +1944,18 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         if arg.len == 0:
           vp.printAboveDock("  " & styleBrand("Usage: /name <session title>"))
         else:
-          rt.session.appendSessionName(arg)
-          vp.printAboveDock("  " & styleSuccess("✓ Session named: ") & arg)
+          let res = opSetSessionName(rt, arg)
+          if res.ok:
+            vp.printAboveDock("  " & styleSuccess("✓ Session named: ") & res.value)
+          else:
+            vp.printAboveDock("  " & styleError(res.error))
       of "/new":
-        rt.switchSession(newSessionManager(rt.cfg.cwd, rt.sessionsRoot, persist = rt.session.persist))
-        vp.restoreTranscript()
-        vp.printAboveDock("  " & styleSuccess("✓ Started new session ") & styleBold(rt.session.id))
+        let res = opNewSession(rt)
+        if res.ok:
+          vp.restoreTranscript()
+          vp.printAboveDock("  " & styleSuccess("✓ Started new session ") & styleBold(res.value))
+        else:
+          vp.printAboveDock("  " & styleError(res.error))
       of "/tree":
         let items = rt.session.buildSessionTreeItems()
         if items.len == 0:
@@ -1897,13 +1970,12 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           let chosen = selectSearchableOption("Session tree", opts)
           resumeEditor()
           if chosen >= 0:
-            try:
-              if rt.session.branchTo(items[chosen].entryId):
-                rt.restoreSessionState()
-                vp.restoreTranscript()
-                vp.printAboveDock("  " & styleSuccess("✓ Switched branch leaf to ") & styleBold(items[chosen].entryId))
-            except CatchableError as e:
-              vp.printAboveDock("  " & styleError(e.msg))
+            let res = opBranchTo(rt, items[chosen].entryId)
+            if not res.ok:
+              vp.printAboveDock("  " & styleError(res.error))
+            elif res.value:
+              vp.restoreTranscript()
+              vp.printAboveDock("  " & styleSuccess("✓ Switched branch leaf to ") & styleBold(items[chosen].entryId))
       of "/rewind":
         var targetId = arg.strip()
         if targetId.len == 0:
@@ -1924,16 +1996,15 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           if chosen < 0:
             continue
           targetId = treeItems[chosen].entryId
-        if not rt.session.indexById.hasKey(targetId):
-          vp.printAboveDock("  " & styleError("Unknown session entry: " & targetId))
+        let planRes = opGetRewindPlan(rt, targetId)
+        if not planRes.ok:
+          vp.printAboveDock("  " & styleError(planRes.error))
           continue
-        let storeOpt = openFileSnapshotStore(rt.session)
-        if storeOpt.isSome and storeOpt.get.hasRewindJournal:
-          vp.printAboveDock("  " & styleBrand(
-            "! A previous rewind did not finish: " & storeOpt.get.journalPath))
-        var plan = RewindPlan(targetEntryId: targetId)
-        if storeOpt.isSome:
-          plan = planRewind(rt.session, storeOpt.get, targetId)
+        let journal = opGetRewindJournal(rt)
+        if journal.pending:
+          vp.printAboveDock("  " & styleWarning(
+            "! A previous rewind did not finish (" & journal.status & "): " & journal.path))
+        let plan = planRes.value
         vp.printAboveDock("  " & styleBold("Rewind to [" & targetId & "]") &
           " — " & planSummary(plan))
         for action in plan.actions:
@@ -1957,21 +2028,17 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         resumeEditor()
         if confirm.cancelled or confirm.selected.len == 0 or confirm.selected[0] != "Rewind":
           continue
-        var res: RewindResult
-        if storeOpt.isNone:
-          res = RewindResult(targetEntryId: targetId)
-          res.branchMoved = rt.session.branchTo(targetId)
-          if not res.branchMoved:
-            res.errorMessage = "Could not move the session branch."
-        else:
-          res = applyRewind(rt.session, storeOpt.get, plan, moveFiles = true)
+        let rwRes = opRewindSession(rt, targetId, moveFiles = true)
+        if not rwRes.ok:
+          vp.printAboveDock("  " & styleError("✗ " & rwRes.error))
+          continue
+        let res = rwRes.value
         for file in res.files:
           vp.printAboveDock("  " & $file.status & "  " & file.displayPath &
             (if file.reason.len > 0: " — " & file.reason else: ""))
         if res.errorMessage.len > 0:
           vp.printAboveDock("  " & styleError("✗ " & res.errorMessage))
         elif res.branchMoved:
-          rt.restoreSessionState()
           vp.restoreTranscript()
           vp.printAboveDock("  " & styleSuccess("✓ Rewound to ") & styleBold(targetId))
       of "/goal":
@@ -1979,15 +2046,16 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.printAboveDock("  " & styleWarning("Goal mode is disabled in settings."))
           continue
         let goalAction = arg.strip()
-        if goalAction.toLowerAscii() == "cancel":
-          rt.goalStore.cancelGoal()
-          vp.printAboveDock("  " & styleSuccess("✓ Goal cancelled."))
-        elif goalAction.toLowerAscii() == "pause":
-          rt.goalStore.pauseGoal()
-          vp.printAboveDock("  " & styleSuccess("✓ Goal paused."))
-        elif goalAction.toLowerAscii() == "resume":
-          rt.goalStore.resumeGoal()
-          vp.printAboveDock("  " & styleSuccess("✓ Goal resumed."))
+        if goalAction.toLowerAscii() in ["cancel", "pause", "resume"]:
+          let res = opUpdateGoal(rt, goalAction)
+          if not res.ok:
+            vp.printAboveDock("  " & styleWarning(res.error))
+          else:
+            let past = case goalAction.toLowerAscii()
+              of "cancel": "cancelled"
+              of "pause": "paused"
+              else: "resumed"
+            vp.printAboveDock("  " & styleSuccess("✓ Goal " & past & "."))
         elif goalAction.len == 0:
           if not rt.goalStore.hasGoal():
             vp.printAboveDock("  " & styleMuted("No active goal. Use /goal <completion condition>."))
@@ -2002,8 +2070,9 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
                 (if last.satisfied: "satisfied" else: "not satisfied") &
                 (if last.feedback.len > 0: " — " & last.feedback else: "")))
         else:
-          if not rt.setGoal(goalAction):
-            vp.printAboveDock("  " & styleError("Could not set the goal."))
+          let res = opSetGoal(rt, goalAction)
+          if not res.ok:
+            vp.printAboveDock("  " & styleError(res.error))
           else:
             if vp.fullScreen:
               vp.beginUserTurn("⚑ " & goalAction, cols)
@@ -2106,20 +2175,20 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
               if opt.label == ans.selected[0]:
                 targetId = entryIds[i]
                 break
-        try:
-          rt.switchSession(rt.session.forkSessionAtEntry(targetId, rt.sessionsRoot))
+        let forkRes = opForkSession(rt, targetId)
+        if forkRes.ok:
           vp.restoreTranscript()
-          vp.printAboveDock("  " & styleSuccess("✓ Forked into new session ") & styleBold(rt.session.id))
-        except IOError, OSError:
-          vp.printAboveDock("  " & styleError(getCurrentExceptionMsg()))
+          vp.printAboveDock("  " & styleSuccess("✓ Forked into new session ") & styleBold(forkRes.value.sessionId))
+        else:
+          vp.printAboveDock("  " & styleError(forkRes.error))
       of "/export":
-        try:
-          let written = rt.session.exportSessionToFile(arg)
-          vp.printAboveDock("  " & styleSuccess("✓ Exported session transcript to ") & styleBold(written))
-        except CatchableError as e:
-          vp.printAboveDock("  " & styleError("Failed to export session: " & e.msg))
+        let expRes = opExportSession(rt, arg)
+        if expRes.ok:
+          vp.printAboveDock("  " & styleSuccess("✓ Exported session transcript to ") & styleBold(expRes.value))
+        else:
+          vp.printAboveDock("  " & styleError("Failed to export session: " & expRes.error))
       of "/resume":
-        let sessions = listSessions(rt.sessionsRoot, rt.cfg.cwd)
+        let sessions = opListSessions(rt)
         if sessions.len == 0:
           vp.printAboveDock("  " & styleBrand("No saved sessions found for this workspace."))
         else:
@@ -2127,14 +2196,14 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           let chosen = pickSavedSession(sessions)
           resumeEditor()
           if chosen >= 0:
-            try:
-              rt.switchSession(rt.session.reopenSession(sessions[chosen].filePath))
+            let swRes = opSwitchSession(rt, sessions[chosen].filePath)
+            if swRes.ok:
               vp.restoreTranscript()
               vp.printAboveDock("  " & styleSuccess("✓ Resumed session ") & rt.session.id)
-              for diagnostic in rt.session.diagnostics:
+              for diagnostic in swRes.value:
                 vp.printAboveDock("  " & styleWarning(diagnostic))
-            except IOError, OSError:
-              vp.printAboveDock("  " & styleError(getCurrentExceptionMsg()))
+            else:
+              vp.printAboveDock("  " & styleError(swRes.error))
       of "/compact":
         reporter.report(hsWorking)
         defer: reporter.report(hsIdle)
@@ -2148,19 +2217,18 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           if vp.fullScreen:
             pollKeysDuringCommand(vp, compactAbort, deferredCompact)
           vp.refreshWorkingPaint()
-        let res = rt.compactSession(force = true, abort = compactAbort)
+        let res = opCompactSession(rt, abort = compactAbort)
         vp.setWorkingStatus()
         if compactAbort.aborted:
           vp.printAboveDock("  " & styleWarning("Compaction cancelled."))
-        elif res.isSome:
+        elif res.ok:
           vp.printAboveDock("  " & styleSuccess("✓ Compacted session history."))
         else:
           vp.printAboveDock("  " & styleBrand("Nothing to compact (conversation is short or compaction failed)."))
         if deferredCompact.strip().len > 0:
           runDeferredInput(deferredCompact, cols)
       of "/clear":
-        discard rt.session.branchTo("")
-        rt.restoreSessionState()
+        discard opBranchTo(rt, "")
         vp.restoreTranscript()
         vp.printAboveDock("  " & styleSuccess("✓ Started a clean conversation branch."))
       of "/reload":

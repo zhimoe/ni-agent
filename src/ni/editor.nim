@@ -1019,6 +1019,7 @@ proc formatEditorLineWithCursor(line: string, cursorCol, width: int): tuple[rows
     if curW + 1 > width and curW > 0:
       result.rows.add(curRow)
       curRow = ""
+      curW = 0
     result.caret = (result.rows.len, curW)
     if colorsActive():
       curRow.add("\x1b[7m \x1b[27m")
@@ -1055,15 +1056,25 @@ proc formatCompactCount*(n: int): string =
   else:
     formatFloat(n.float / 1_000_000.0, ffDecimal, 1) & "M"
 
+proc wrapUserPrompt*(displayText: string, width: int): seq[string] =
+  ## Indent each displayed row of the submitted message.
+  for line in stripAnsi(displayText).replace("\r\n", "\n").split('\n'):
+    result.add(wrapAnsiText(line, width, firstIndent = "  ", contIndent = "  "))
+
 proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int,
                         maxRows = high(int), caret: ptr EditorCaret = nil): seq[string] =
   ## Render the dock with working status above the input and usage in the footer.
   let cols = clamp(termCols, 20, 300)
-  # Reserve the two borders, footer, and one visible input row before showing queues or suggestions.
-  let showWorking = status.workingStatus.len > 0 and maxRows >= 5
   let searching = ed.searchingHistory()
-  let showMatch = searching and maxRows >= 5 + int(showWorking)
-  let spareRows = max(4, maxRows) - 4 - int(showWorking) - int(showMatch)
+  let shellPrefix = if searching: 0 else: ed.shellPrefixLen()
+  # Reserve the input and footer, then budget the optional mode and status rows.
+  var spareRows = max(0, maxRows - 2)
+  let showMode = (searching or shellPrefix > 0) and spareRows > 0
+  spareRows -= int(showMode)
+  let showWorking = status.workingStatus.len > 0 and spareRows > 0
+  spareRows -= int(showWorking)
+  let showMatch = searching and spareRows > 0
+  spareRows -= int(showMatch)
   let queueRows = min(status.queuedMessages.len, spareRows div 3)
   let totalSuggestions = if ed.acKind != ackNone: ed.acItems.len else: 0
   let menuRows = min(totalSuggestions, min(AutocompleteMaxVisible + 1, (spareRows - queueRows + 1) div 2))
@@ -1115,22 +1126,18 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
       let hit = ed.history[search.matches[search.position]].replace('\n', ' ')
       let index = $(search.position + 1) & "/" & $search.matches.len
       result.add(styleMuted(fitScreenRow("  " & index & "  " & stripAnsi(hit), cols)))
-  let shellPrefix = if searching: 0 else: ed.shellPrefixLen()
-  let rule = "─".repeat(cols)
-  if searching:
-    let label = "── History search "
-    result.add(styleSpecial(label & "─".repeat(cols - visibleWidth(label))))
-  elif shellPrefix > 0:
-    let label = truncateVisible(if shellPrefix == 2: "── Bash · Local only " else: "── Bash ", cols)
-    result.add(styleTool(label & "─".repeat(cols - visibleWidth(label))))
-  else:
-    result.add(styleBorder(rule))
+  if showMode:
+    let label = if searching: styleSpecial("  History search")
+                elif shellPrefix == 2: styleTool("  Bash · Local only")
+                else: styleTool("  Bash")
+    result.add(fitScreenRow(label, cols))
 
   let prefixFirst = if searching: styleSpecial("? ")
-    elif shellPrefix > 0: styleTool("$ ") else: styleBold(styleBrand("❯ "))
-  let prefixCont = if shellPrefix > 0: styleTool("· ") else: styleMuted("· ")
+    elif shellPrefix > 0: styleTool("$ ") else: "  "
+  let prefixCont = if shellPrefix > 0: styleTool("· ") else: "  "
   let contentWidth = max(10, cols - 3)
 
+  let inputStart = result.len
   let inputLines = if searching: @[ed.historySearch.query] else: ed.lines
   let isEmpty = inputLines.len == 1 and inputLines[0].len == 0
   if isEmpty:
@@ -1164,10 +1171,15 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
     for i in firstRow ..< min(wrappedInput.len, firstRow + inputRows):
       result.add(userBarRow(wrappedInput[i], termCols))
 
-  result.add(if shellPrefix > 0: styleTool(rule) else: styleBorder(rule))
+  # Add breathing room only when both rows fit alongside the visible draft.
+  if result.len - inputStart + 2 <= inputRows:
+    let padding = userBarRow("", termCols)
+    result.insert(padding, inputStart)
+    result.add(padding)
+    if not caret.isNil: inc caret[].row
 
   # Two-column justified footer matching Pi's FooterComponent:
-  # Left:  🌿 ni · ~/workspace (branch) [• sessionName]
+  # Left:  ◈ ni · ~/workspace (branch) [• sessionName]
   # Right: total tok ↑in ↓out [Rcache] [$cost] [ctx%/win] · model:thinking
   var leftRest = ""
   if status.cwd.len > 0:
@@ -1175,7 +1187,7 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
     if status.gitBranch.len > 0:
       leftRest.add(" (" & status.gitBranch & ")")
     if status.sessionName.len > 0:
-      leftRest.add(" • " & truncateVisible(status.sessionName, 18))
+      leftRest.add(" · " & truncateVisible(status.sessionName, 18))
 
   var statsParts: seq[string] = @[]
   if status.totalTokens > 0:
@@ -1195,7 +1207,7 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
     else:
       $status.contextPct & "% ctx"
     if status.contextPct > 90:
-      statsParts.add(styleWarning(ctxDisp))
+      statsParts.add(styleError(ctxDisp))
     elif status.contextPct > 70:
       statsParts.add(styleWarning(ctxDisp))
     else:
@@ -1217,7 +1229,7 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
   elif statsParts.len > 0:
     rightStyled = styleMuted(statsParts.join(" "))
 
-  let leftStyled = styleBold(styleBrand(NiEmoji & " ni")) & styleMuted(leftRest)
+  let leftStyled = styleBold(styleBrand(NiMark & " ni")) & styleMuted(leftRest)
   let leftW = visibleWidth(leftStyled)
   let rightW = visibleWidth(rightStyled)
 
@@ -1291,9 +1303,7 @@ proc readPromptInteractive*(ed: InputEditor, status: EditorStatusInfo): EditorOu
       clearRenderedLines(renderedCount)
       renderedCount = 0
       if outcome.kind == eokSubmit and outcome.displayText.strip().len > 0 and shellPrefixLen(outcome.text) == 0:
-        let lines = outcome.displayText.split('\n')
-        stdout.write(styleBold(styleBrand("❯ ")) & styleBold(lines[0]) & "\n")
-        for i in 1 ..< lines.len:
-          stdout.write(styleMuted("· ") & lines[i] & "\n")
+        for line in wrapUserPrompt(outcome.displayText, cols - 1):
+          stdout.writeLine(userBarRow(line, cols - 1))
       endSyncOutput()
       return outcome
