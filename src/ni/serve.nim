@@ -332,7 +332,6 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
           session.busy.store(false, moRelease)
 
       of "compact":
-        session.busy.store(true, moRelease)
         let emit = proc(record: JsonNode) =
           publish(session, encodeJsonUtf8(record))
         let onEvent = makeJsonEventPrinter(emit)
@@ -349,8 +348,6 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
         except CatchableError as e:
           publish(session, encodeJsonUtf8(%*{"type": "error", "message": e.msg}))
           sendWorkerReply(req, replyErr(500, e.msg))
-        finally:
-          session.busy.store(false, moRelease)
 
       of "messages":
         {.cast(gcsafe).}:
@@ -480,29 +477,29 @@ proc callWorker(session: HttpSession, op: string, payload: JsonNode = newJObject
                 requireIdle = false): Future[WorkerReply] {.async.} =
   if session.closed.load(moAcquire):
     return replyErr(410, "Session is closed")
-  if requireIdle and session.busy.load(moAcquire):
+  if requireIdle and session.busy.exchange(true, moAcquireRelease):
     return replyErr(409, "Session is busy")
   let replyCh = cast[ptr Channel[WorkerReply]](allocShared0(sizeof(Channel[WorkerReply])))
   replyCh[].open(1)
-  let req = WorkerRequest(op: op, payload: encodeJsonUtf8(payload), reply: replyCh)
-  if not session.commands.trySend(req):
+  try:
+    let req = WorkerRequest(op: op, payload: encodeJsonUtf8(payload), reply: replyCh)
+    if not session.commands.trySend(req):
+      return replyErr(503, "Session queue is full")
+    while true:
+      let (available, reply) = replyCh[].tryRecv()
+      if available:
+        return reply
+      if session.closed.load(moAcquire):
+        let (finalAvail, finalReply) = replyCh[].tryRecv()
+        if finalAvail:
+          return finalReply
+        return replyErr(410, "Session is closed")
+      await sleepAsync(5)
+  finally:
     replyCh[].close()
     deallocShared(replyCh)
-    return replyErr(503, "Session queue is full")
-  while true:
-    let (available, reply) = replyCh[].tryRecv()
-    if available:
-      replyCh[].close()
-      deallocShared(replyCh)
-      return reply
-    if session.closed.load(moAcquire):
-      let (finalAvail, finalReply) = replyCh[].tryRecv()
-      replyCh[].close()
-      deallocShared(replyCh)
-      if finalAvail:
-        return finalReply
-      return replyErr(410, "Session is closed")
-    await sleepAsync(5)
+    if requireIdle:
+      session.busy.store(false, moRelease)
 
 proc buildHttpSession(state: ServeState, cwd: string, existingSessionPath = ""): HttpSession =
   if not dirExists(cwd):
@@ -756,8 +753,10 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
             images.add(%*{"data": item{"data"}.getStr(),
               "mimeType": item{"mimeType"}.getStr("image/png")})
       let turnId = $nowUnixMs()
+      if session.busy.exchange(true, moAcquireRelease):
+        respondError(req, Http409, "Session is busy")
+        return
       session.abort.aborted = false
-      session.busy.store(true, moRelease)
       let command = %*{"text": text, "images": images}
       if not session.commands.trySend(WorkerRequest(op: "prompt", payload: encodeJsonUtf8(command))):
         session.busy.store(false, moRelease)
