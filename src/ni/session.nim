@@ -1,6 +1,6 @@
 # Pi v3 compatible JSONL tree session manager (persistence, branching, resume, fork, and compaction).
 
-import std/[algorithm, json, monotimes, options, os, random, sets, strutils, tables, tempfiles, times]
+import std/[algorithm, json, locks, monotimes, options, os, random, sets, strutils, tables, tempfiles, times]
 when defined(windows):
   import std/winlean
 else:
@@ -58,6 +58,12 @@ type
     messageCount*: int
     modifiedTime*: Time
 
+  ActiveContextSnapshot* = tuple[
+    messages: seq[AgentMessage],
+    lastModel: Option[tuple[provider, modelId: string]],
+    lastThinking: Option[ThinkingLevel]
+  ]
+
   SessionManager* = ref object
     id*: string
     cwd*: string
@@ -74,6 +80,12 @@ type
     writer: SessionLock
     needsLineBreak: bool
     closed: bool
+    revision: int
+    cachedContextValid: bool
+    cachedContextRev: int
+    cachedLeafId: string
+    cachedEntryCount: int
+    cachedContext: ActiveContextSnapshot
 
 proc `=destroy`(lock: SessionLock) =
   when defined(windows):
@@ -353,6 +365,8 @@ proc appendRawEntry(sm: SessionManager, entry: SessionEntry) =
   sm.indexById[e.id] = sm.entries.len
   sm.entries.add(e)
   sm.leafId = e.id
+  inc sm.revision
+  sm.cachedContextValid = false
 
   if e.kind == sekMessage and e.message.role == mrAssistant:
     sm.totalUsage.inputTokens += e.message.usage.inputTokens
@@ -593,6 +607,8 @@ proc branchTo*(sm: SessionManager, targetEntryId: string): bool =
     finally:
       if fileExists(temporary): removeFile(temporary)
   sm.leafId = targetEntryId
+  inc sm.revision
+  sm.cachedContextValid = false
   true
 
 proc pathTo*(sm: SessionManager, entryId: string): seq[SessionEntry] =
@@ -620,12 +636,12 @@ proc commonAncestor*(sm: SessionManager, a, b: string): string =
     result = pathA[i].id
     inc i
 
-proc buildActiveContext*(sm: SessionManager): tuple[
-  messages: seq[AgentMessage],
-  lastModel: Option[tuple[provider, modelId: string]],
-  lastThinking: Option[ThinkingLevel]
-] =
+proc buildActiveContext*(sm: SessionManager): ActiveContextSnapshot =
   ## Reconstruct LLM-ready message history from the active branch, honoring the latest CompactionEntry.
+  if sm.cachedContextValid and sm.cachedContextRev == sm.revision and
+      sm.cachedLeafId == sm.leafId and sm.cachedEntryCount == sm.entries.len:
+    return sm.cachedContext
+
   let branch = sm.activeBranchEntries()
   var lastModel = none(tuple[provider, modelId: string])
   var lastThinking = none(ThinkingLevel)
@@ -663,17 +679,112 @@ proc buildActiveContext*(sm: SessionManager): tuple[
       if e.kind == sekMessage and e.message.role != mrSystem:
         msgs.add(e.message)
 
-  (msgs, lastModel, lastThinking)
+  result = (msgs, lastModel, lastThinking)
+  sm.cachedContext = result
+  sm.cachedContextRev = sm.revision
+  sm.cachedLeafId = sm.leafId
+  sm.cachedEntryCount = sm.entries.len
+  sm.cachedContextValid = true
 
 # Session discovery, continue, resume, and fork helpers
 
-proc summarizeSessionFile(path: string): Option[SessionSummaryInfo] =
+type
+  SessionSummaryCacheEntry = object
+    mtime: Time
+    size: BiggestInt
+    info: SessionSummaryInfo
+
+const MaxSessionSummaryCacheEntries = 2048
+
+var summaryCacheLock: Lock
+initLock(summaryCacheLock)
+var summaryCache = initTable[string, SessionSummaryCacheEntry]()
+
+proc extractTopLevelJsonType(line: string): string =
+  ## Fast scan for `"type":"..."` near the start of a JSONL line without full JSON allocation.
+  ## Returns "" when ambiguous so callers fall back to parseJson.
+  var i = 0
+  let n = line.len
+  while i < n and line[i] in {' ', '\t'}: inc i
+  if i >= n or line[i] != '{': return ""
+  inc i
+  var depth = 1
+  while i < n and depth > 0:
+    while i < n and line[i] in {' ', '\t', ','}: inc i
+    if i >= n or line[i] != '"':
+      return ""
+    inc i
+    let keyStart = i
+    while i < n and line[i] != '"':
+      if line[i] == '\\':
+        return ""
+      inc i
+    if i >= n: return ""
+    let key = line[keyStart ..< i]
+    inc i
+    while i < n and line[i] in {' ', '\t'}: inc i
+    if i >= n or line[i] != ':': return ""
+    inc i
+    while i < n and line[i] in {' ', '\t'}: inc i
+    if i >= n: return ""
+    if key == "type" and depth == 1:
+      if line[i] != '"': return ""
+      inc i
+      let valStart = i
+      while i < n and line[i] != '"':
+        if line[i] == '\\': return ""
+        inc i
+      if i >= n: return ""
+      return line[valStart ..< i]
+    # Skip simple scalar values to find `"type"` if it isn't the first key.
+    case line[i]
+    of '"':
+      inc i
+      while i < n:
+        if line[i] == '\\':
+          i += 2
+          continue
+        if line[i] == '"':
+          inc i
+          break
+        inc i
+    of '{', '[':
+      return ""
+    else:
+      while i < n and line[i] notin {',', '}', ' ', '\t'}:
+        inc i
+  ""
+
+proc extractFirstUserPromptFromNode(node: JsonNode): string =
+  if node.hasKey("message") and node["message"]{"role"}.getStr("") == "user":
+    let c = node["message"]{"content"}
+    if not c.isNil:
+      if c.kind == JString:
+        let s = c.getStr().strip()
+        if s.len > 0: return s.splitLines()[0]
+      elif c.kind == JArray and c.len > 0 and c[0].kind == JObject:
+        let s = c[0]{"text"}.getStr("").strip()
+        if s.len > 0: return s.splitLines()[0]
+  ""
+
+proc summarizeSessionFile*(path: string): Option[SessionSummaryInfo] =
   let native = storagePath(path)
   if not fileExists(native):
     return none(SessionSummaryInfo)
   try:
-    let mtime = getLastModificationTime(native)
-    let raw = replaceInvalidUtf8(stripUtf8Bom(readFile(native)))
+    let absPath = normalizedPath(absolutePath(path))
+    let fInfo = getFileInfo(native)
+    let mtime = fInfo.lastWriteTime
+    let fsize = fInfo.size
+
+    acquire(summaryCacheLock)
+    if summaryCache.hasKey(absPath):
+      let cached = summaryCache[absPath]
+      if cached.mtime == mtime and cached.size == fsize:
+        release(summaryCacheLock)
+        return some(cached.info)
+    release(summaryCacheLock)
+
     var sid = extractFilename(path)
     var cwd = ""
     var ts = ""
@@ -681,30 +792,54 @@ proc summarizeSessionFile(path: string): Option[SessionSummaryInfo] =
     var firstPrompt = ""
     var msgCount = 0
 
-    for line in raw.replace("\r\n", "\n").split('\n'):
+    let f = open(native, fmRead)
+    defer: f.close()
+    var line = ""
+    var firstLine = true
+    while f.readLine(line):
+      if firstLine:
+        line = stripUtf8Bom(line)
+        firstLine = false
       let t = line.strip()
       if t.len == 0: continue
-      let node = try: parseJson(t) except CatchableError: continue
-      if node.kind != JObject: continue
-      case node{"type"}.getStr("")
+      let fastType = extractTopLevelJsonType(t)
+      case fastType
       of "session":
-        sid = node{"id"}.getStr(sid)
-        cwd = node{"cwd"}.getStr("")
-        ts = node{"timestamp"}.getStr("")
+        let node = try: parseJson(replaceInvalidUtf8(t)) except CatchableError: continue
+        if node.kind == JObject:
+          sid = node{"id"}.getStr(sid)
+          cwd = node{"cwd"}.getStr("")
+          ts = node{"timestamp"}.getStr("")
       of "session_info":
-        let n = node{"name"}.getStr("")
-        if n.len > 0: customName = n
+        let node = try: parseJson(replaceInvalidUtf8(t)) except CatchableError: continue
+        if node.kind == JObject:
+          let n = node{"name"}.getStr("")
+          if n.len > 0: customName = n
       of "message":
         inc msgCount
-        if firstPrompt.len == 0 and node.hasKey("message") and node["message"]{"role"}.getStr("") == "user":
-          let c = node["message"]{"content"}
-          if not c.isNil:
-            if c.kind == JString:
-              firstPrompt = c.getStr().strip().splitLines()[0]
-            elif c.kind == JArray and c.len > 0 and c[0].kind == JObject:
-              firstPrompt = c[0]{"text"}.getStr("").strip().splitLines()[0]
-      else:
+        if firstPrompt.len == 0 and "\"user\"" in t:
+          let node = try: parseJson(replaceInvalidUtf8(t)) except CatchableError: continue
+          if node.kind == JObject:
+            firstPrompt = extractFirstUserPromptFromNode(node)
+      of "model_change", "thinking_level_change", "compaction", "label", "branch_summary":
         discard
+      else:
+        let node = try: parseJson(replaceInvalidUtf8(t)) except CatchableError: continue
+        if node.kind != JObject: continue
+        case node{"type"}.getStr("")
+        of "session":
+          sid = node{"id"}.getStr(sid)
+          cwd = node{"cwd"}.getStr("")
+          ts = node{"timestamp"}.getStr("")
+        of "session_info":
+          let n = node{"name"}.getStr("")
+          if n.len > 0: customName = n
+        of "message":
+          inc msgCount
+          if firstPrompt.len == 0:
+            firstPrompt = extractFirstUserPromptFromNode(node)
+        else:
+          discard
 
     var disp = if customName.len > 0: customName
                elif firstPrompt.len > 0: firstPrompt
@@ -712,15 +847,21 @@ proc summarizeSessionFile(path: string): Option[SessionSummaryInfo] =
     if disp.len > 72:
       disp = disp[0 ..< 69] & "..."
 
-    return some(SessionSummaryInfo(
+    let summary = SessionSummaryInfo(
       id: sid,
-      filePath: normalizedPath(absolutePath(path)),
+      filePath: absPath,
       cwd: cwd,
       timestamp: ts,
       displayName: disp,
       messageCount: msgCount,
       modifiedTime: mtime
-    ))
+    )
+    acquire(summaryCacheLock)
+    if summaryCache.len >= MaxSessionSummaryCacheEntries:
+      summaryCache.clear()
+    summaryCache[absPath] = SessionSummaryCacheEntry(mtime: mtime, size: fsize, info: summary)
+    release(summaryCacheLock)
+    return some(summary)
   except CatchableError:
     return none(SessionSummaryInfo)
 
