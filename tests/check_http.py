@@ -75,6 +75,18 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 else:
                     self.send_stream("permission denied")
                 return
+            if prompt == "burst":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for idx in range(540):
+                    payload = {"choices": [{"delta": {"content": "x"}}]}
+                    self.wfile.write(("data: " + json.dumps(payload) + "\n\n").encode())
+                end_payload = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+                self.wfile.write(("data: " + json.dumps(end_payload) + "\n\ndata: [DONE]\n\n").encode())
+                self.wfile.flush()
+                return
             if prompt == "slow":
                 self.server.release.wait(10)
             self.send_stream("http " + prompt)
@@ -243,6 +255,19 @@ def main():
             assert status == 201, (status, created)
             session_id = created["sessionId"]
 
+            # Multiple open sessions must not duplicate /v1/models entries.
+            status, created_two = request(port, "POST", "/v1/sessions", token="test-token",
+                                          body={"cwd": str(workspace)})
+            assert status == 201, (status, created_two)
+            second_session_id = created_two["sessionId"]
+            status, models_two = request(port, "GET", "/v1/models", token="test-token")
+            assert status == 200
+            http_models = [m for m in models_two["models"] if m["id"] == "http"]
+            assert len(http_models) == 1, models_two
+            status, _ = request(port, "POST", f"/v1/sessions/{second_session_id}/close",
+                                token="test-token")
+            assert status == 202, status
+
             events = []
             stop = threading.Event()
             reader = threading.Thread(target=read_sse,
@@ -322,12 +347,39 @@ def main():
             assert status == 200 and messages["messages"], messages
             assert "http hello" in json.dumps(messages), messages
 
+            # SessionOps routes: tree, stats, model, thinking, rewind journal, fork.
+            status, tree = request(port, "GET", f"/v1/sessions/{session_id}/tree",
+                                   token="test-token")
+            assert status == 200 and tree["leafId"], tree
+            status, stats = request(port, "GET", f"/v1/sessions/{session_id}/stats",
+                                    token="test-token")
+            assert status == 200 and stats["sessionId"] == session_id, stats
+            status, model_res = request(port, "POST", f"/v1/sessions/{session_id}/model",
+                                        token="test-token", body={"model": "local-test/http"})
+            assert status == 200 and model_res["model"]["id"] == "http", model_res
+            status, think_res = request(port, "POST", f"/v1/sessions/{session_id}/thinking",
+                                        token="test-token", body={"level": "off"})
+            assert status == 200 and think_res["level"] == "off", think_res
+            status, journal_res = request(port, "GET", f"/v1/sessions/{session_id}/rewind/journal",
+                                          token="test-token")
+            assert status == 200 and journal_res["pending"] is False, journal_res
+            status, forked = request(port, "POST", f"/v1/sessions/{session_id}/fork",
+                                     token="test-token", body={})
+            assert status == 201 and forked["sessionId"] != session_id, forked
+            status, _ = request(port, "POST", f"/v1/sessions/{forked['sessionId']}/close",
+                                token="test-token")
+            assert status == 202, status
+
             status, _ = request(port, "POST", f"/v1/sessions/{session_id}/prompt",
                                 token="test-token", body={"text": "slow"})
             assert status == 202
             time.sleep(0.3)
             status, _ = request(port, "POST", f"/v1/sessions/{session_id}/prompt",
                                 token="test-token", body={"text": "second"})
+            assert status == 409, status
+            # Mutating session ops must be serialized and return 409 while a turn is active.
+            status, _ = request(port, "POST", f"/v1/sessions/{session_id}/rewind",
+                                token="test-token", body={"entryId": tree["leafId"]})
             assert status == 409, status
             provider.release.set()
             deadline = time.monotonic() + 10
@@ -337,6 +389,37 @@ def main():
                 if not descriptor.get("busy"):
                     break
                 time.sleep(0.05)
+
+            # History truncation & overflow resync: emit >512 events then reconnect with a stale Last-Event-ID.
+            burst_start = len(events)
+            status, _ = request(port, "POST", f"/v1/sessions/{session_id}/prompt",
+                                token="test-token", body={"text": "burst"})
+            assert status == 202, status
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                status, descriptor = request(port, "GET", f"/v1/sessions/{session_id}",
+                                             token="test-token")
+                if not descriptor.get("busy"):
+                    break
+                time.sleep(0.05)
+            assert not descriptor.get("busy"), descriptor
+            # Allow SSE reader to drain either agent_end or an explicit queue_overflow resync signal.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if any(ev.get("type") in {"agent_end", "resync_required"}
+                       for ev in events[burst_start:]):
+                    break
+                time.sleep(0.05)
+            assert any(
+                ev.get("type") == "agent_end" or
+                (ev.get("type") == "resync_required" and ev.get("reason") == "queue_overflow")
+                for ev in events[burst_start:]
+            ), events[burst_start:burst_start + 10]
+            stale_replay = read_replay(port, "test-token", session_id, 0, timeout=5)
+            assert any(
+                ev.get("type") == "resync_required" and ev.get("reason") == "history_truncated"
+                for ev in stale_replay
+            ), stale_replay[:5]
 
             stop.set()
             reader.join(timeout=5)
