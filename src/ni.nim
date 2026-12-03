@@ -474,30 +474,14 @@ proc runRewindSubcommand(args: seq[string]): int =
       stderr.writeLine("Unknown session entry: " & entryId)
       return 1
 
-    var rw: RewindResult
-    var plan: RewindPlan
-    var hasPlan = false
-    if noFiles:
-      rw = RewindResult(targetEntryId: entryId, dryRun: dryRun)
-      if not dryRun:
-        rw.branchMoved = sm.branchTo(entryId)
-        if not rw.branchMoved:
-          rw.errorMessage = "Could not move the session branch."
-    else:
-      let storeOpt = openFileSnapshotStore(sm)
-      if storeOpt.isSome and storeOpt.get.hasRewindJournal:
-        stderr.writeLine("Warning: a previous rewind did not finish. Journal: " &
-          storeOpt.get.journalPath)
-      if storeOpt.isNone:
-        rw = RewindResult(targetEntryId: entryId, dryRun: dryRun)
-        if not dryRun:
-          rw.branchMoved = sm.branchTo(entryId)
-          if not rw.branchMoved:
-            rw.errorMessage = "Could not move the session branch."
-      else:
-        plan = planRewind(sm, storeOpt.get, entryId)
-        hasPlan = true
-        rw = applyRewind(sm, storeOpt.get, plan, force = force, dryRun = dryRun, moveFiles = true)
+    let outcome = executeRewind(sm, entryId, moveFiles = not noFiles,
+      force = force, dryRun = dryRun)
+    if outcome.pendingJournal.pending:
+      stderr.writeLine("Warning: a previous rewind did not finish (" &
+        outcome.pendingJournal.status & "). Journal: " & outcome.pendingJournal.path)
+    let rw = outcome.result
+    let plan = outcome.plan
+    let hasPlan = outcome.hasPlan
 
     if asJson:
       stdout.writeLine(encodeJsonUtf8(resultToJson(rw)))

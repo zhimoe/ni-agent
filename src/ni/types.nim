@@ -1,6 +1,6 @@
 # Core domain types, tagged unions, and JSON wire serialization for ni.
 
-import std/[json, options, tables, times, strutils]
+import std/[atomics, json, options, tables, times, strutils]
 
 const MaxFileSnapshotBytes* = 8 * 1024 * 1024
 
@@ -151,8 +151,8 @@ type
   PermissionPromptCallback* = proc(action: PermissionAction, target: string, reason: string): PermissionDecision {.closure.}
 
   AbortFlag* = ref object
-    aborted*: bool
-    retrying*: bool
+    abortedFlag: Atomic[bool]
+    retryingFlag: Atomic[bool]
     onIdle*: proc() {.closure.}
 
   StreamEventKind* = enum
@@ -209,9 +209,25 @@ proc nowIsoUtc*(): string =
   ## Current UTC timestamp formatted as ISO-8601.
   now().utc.format("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'")
 
+proc aborted*(abort: AbortFlag): bool {.inline.} =
+  if abort.isNil: false else: abort.abortedFlag.load(moAcquire)
+
+proc `aborted=`*(abort: AbortFlag, value: bool) {.inline.} =
+  if not abort.isNil:
+    abort.abortedFlag.store(value, moRelease)
+
+proc retrying*(abort: AbortFlag): bool {.inline.} =
+  if abort.isNil: false else: abort.retryingFlag.load(moAcquire)
+
+proc `retrying=`*(abort: AbortFlag, value: bool) {.inline.} =
+  if not abort.isNil:
+    abort.retryingFlag.store(value, moRelease)
+
 proc newAbortFlag*(): AbortFlag =
   ## Allocate a fresh cancellation flag shared across one agent turn.
-  AbortFlag(aborted: false)
+  new(result)
+  result.abortedFlag.store(false, moRelaxed)
+  result.retryingFlag.store(false, moRelaxed)
 
 proc pollAbort*(abort: AbortFlag): bool =
   if abort.isNil:

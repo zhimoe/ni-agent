@@ -293,12 +293,14 @@ proc resolveRecordPath*(record: FileChangeRecord, cwd: string): string =
 
 proc restoreFile*(path, contents: string, mode: int): bool =
   ## Atomically replace a file, preserving the recorded mode when possible.
-  let dir = parentDir(path)
-  if dir.len > 0:
-    createStorageDir(dir)
-  let (f, temporary) = createTempFile(".ni-rewind-", "",
-    storagePath(if dir.len > 0: dir else: getCurrentDir()))
+  var temporary = ""
   try:
+    let dir = parentDir(path)
+    if dir.len > 0:
+      createStorageDir(dir)
+    let (f, tempPath) = createTempFile(".ni-rewind-", "",
+      storagePath(if dir.len > 0: dir else: getCurrentDir()))
+    temporary = tempPath
     try:
       f.write(contents)
       f.flushFile()
@@ -314,8 +316,11 @@ proc restoreFile*(path, contents: string, mode: int): bool =
   except CatchableError:
     result = false
   finally:
-    if fileExists(temporary):
-      removeFile(temporary)
+    if temporary.len > 0 and fileExists(temporary):
+      try:
+        removeFile(temporary)
+      except CatchableError:
+        discard
 
 proc journalPath*(store: FileSnapshotStore): string =
   store.root / "rewind-journal.json"

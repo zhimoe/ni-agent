@@ -45,6 +45,7 @@ type
     filesMoved*: bool
     branchMoved*: bool
     errorMessage*: string
+    journalPath*: string
     files*: seq[RewindFileResult]
 
   Side = object
@@ -166,7 +167,9 @@ proc hasBlockingFailure(res: RewindResult): bool =
     if file.status == rfsFailed:
       return true
 
-proc writeJournal(store: FileSnapshotStore, plan: RewindPlan): bool =
+proc writeJournal(store: FileSnapshotStore, plan: RewindPlan,
+                  outcomes: openArray[RewindFileResult] = [],
+                  status = "in_progress"): bool =
   try:
     createStorageDir(store.root)
     var actions = newJArray()
@@ -183,11 +186,21 @@ proc writeJournal(store: FileSnapshotStore, plan: RewindPlan): bool =
         "mode": action.mode,
         "reason": action.reason
       })
+    var completed = newJArray()
+    for outcome in outcomes:
+      completed.add(%*{
+        "path": outcome.path,
+        "displayPath": outcome.displayPath,
+        "status": $outcome.status,
+        "reason": outcome.reason
+      })
     let node = %*{
       "version": 1,
+      "status": status,
       "targetEntryId": plan.targetEntryId,
       "startedAt": nowIsoUtc(),
-      "actions": actions
+      "actions": actions,
+      "results": completed
     }
     let path = storagePath(store.journalPath)
     let (f, temporary) = createTempFile(".ni-journal-", "", storagePath(store.root))
@@ -260,22 +273,46 @@ proc applyRewind*(sm: SessionManager, store: FileSnapshotStore, plan: RewindPlan
           fileResult.reason = "could not restore file"
       else:
         try:
-          if fileExists(nativePath):
-            removeFile(nativePath)
-          fileResult.status = rfsDeleted
+          if dirExists(nativePath):
+            fileResult.status = rfsFailed
+            fileResult.reason = "target path is a directory"
+          else:
+            if fileExists(nativePath):
+              removeFile(nativePath)
+            fileResult.status = rfsDeleted
         except CatchableError as e:
           fileResult.status = rfsFailed
           fileResult.reason = e.msg
       result.files.add(fileResult)
 
+  if moveFiles and hasBlockingFailure(result):
+    var failedPaths: seq[string] = @[]
+    var movedAny = false
+    for file in result.files:
+      if file.status == rfsFailed:
+        failedPaths.add(file.displayPath)
+      elif file.status in {rfsRestored, rfsDeleted}:
+        movedAny = true
+    result.filesMoved = movedAny
+    result.branchMoved = false
+    result.journalPath = store.journalPath
+    discard writeJournal(store, plan, result.files, status = "partial_failure")
+    result.errorMessage = "Rewind failed for " & $failedPaths.len & " file(s) (" &
+      failedPaths.join(", ") & "); session branch was not moved. Journal kept at " &
+      store.journalPath
+    return
+
   if sm.branchTo(plan.targetEntryId):
     result.branchMoved = true
     result.filesMoved = moveFiles and plan.actions.len > 0
   else:
+    if moveFiles and plan.actions.len > 0:
+      result.journalPath = store.journalPath
+      discard writeJournal(store, plan, result.files, status = "branch_move_failed")
     result.errorMessage = "Could not move the session branch to " & plan.targetEntryId
     return
 
-  if moveFiles and not hasBlockingFailure(result):
+  if moveFiles:
     store.clearRewindJournal()
 
 proc planSummary*(plan: RewindPlan): string =
@@ -311,6 +348,8 @@ proc resultToJson*(res: RewindResult): JsonNode =
     "error": res.errorMessage,
     "files": files
   }
+  if res.journalPath.len > 0:
+    result["journalPath"] = %res.journalPath
 
 proc planToJson*(plan: RewindPlan): JsonNode =
   var actions = newJArray()
@@ -329,3 +368,71 @@ proc planToJson*(plan: RewindPlan): JsonNode =
     "actions": actions,
     "skipped": plan.skipped
   }
+
+type
+  RewindJournalInfo* = object
+    pending*: bool
+    path*: string
+    targetEntryId*: string
+    status*: string
+    startedAt*: string
+    raw*: JsonNode
+
+proc inspectRewindJournal*(sm: SessionManager): RewindJournalInfo =
+  ## Inspect any unfinished rewind journal for `sm`.
+  let storeOpt = openFileSnapshotStore(sm)
+  if storeOpt.isNone or not storeOpt.get.hasRewindJournal:
+    return RewindJournalInfo(pending: false)
+  result.pending = true
+  result.path = storeOpt.get.journalPath
+  let rawOpt = storeOpt.get.readRewindJournal()
+  if rawOpt.isSome:
+    result.raw = rawOpt.get
+    result.targetEntryId = result.raw{"targetEntryId"}.getStr("")
+    result.status = result.raw{"status"}.getStr("in_progress")
+    result.startedAt = result.raw{"startedAt"}.getStr("")
+  else:
+    result.status = "unreadable"
+
+proc journalInfoToJson*(info: RewindJournalInfo): JsonNode =
+  result = %*{
+    "pending": info.pending,
+    "path": info.path,
+    "targetEntryId": info.targetEntryId,
+    "status": info.status,
+    "startedAt": info.startedAt
+  }
+  if not info.raw.isNil:
+    result["journal"] = info.raw
+
+proc clearPendingRewindJournal*(sm: SessionManager): bool =
+  ## Remove a pending rewind journal after the user reconciles workspace state.
+  let storeOpt = openFileSnapshotStore(sm)
+  if storeOpt.isNone or not storeOpt.get.hasRewindJournal:
+    return false
+  storeOpt.get.clearRewindJournal()
+  not storeOpt.get.hasRewindJournal
+
+proc executeRewind*(sm: SessionManager, entryId: string,
+                    moveFiles = true, force = false, dryRun = false): tuple[
+                      plan: RewindPlan, hasPlan: bool, result: RewindResult,
+                      pendingJournal: RewindJournalInfo] =
+  ## Canonical rewind execution shared by CLI, TUI, RPC, HTTP, and SDK.
+  if entryId.len == 0:
+    raise newException(ValueError, "entryId is required")
+  if not sm.indexById.hasKey(entryId):
+    raise newException(ValueError, "Unknown session entry: " & entryId)
+  result.pendingJournal = inspectRewindJournal(sm)
+  let storeOpt = if moveFiles: openFileSnapshotStore(sm) else: none(FileSnapshotStore)
+  if not moveFiles or storeOpt.isNone:
+    result.plan = RewindPlan(targetEntryId: entryId)
+    result.result = RewindResult(targetEntryId: entryId, dryRun: dryRun)
+    if not dryRun:
+      result.result.branchMoved = sm.branchTo(entryId)
+      if not result.result.branchMoved:
+        result.result.errorMessage = "Could not move the session branch."
+  else:
+    result.plan = planRewind(sm, storeOpt.get, entryId)
+    result.hasPlan = true
+    result.result = applyRewind(sm, storeOpt.get, result.plan,
+      force = force, dryRun = dryRun, moveFiles = true)

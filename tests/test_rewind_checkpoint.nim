@@ -192,6 +192,36 @@ suite "File snapshots and rewind":
     discard sm.appendMessage(newUserMessage("start"))
     check openFileSnapshotStore(sm).isNone
 
+  test "partial file failure keeps session leaf unchanged and preserves journal for recovery":
+    let ws = workspace("ni_rewind_partial_fail")
+    defer: removeDir(storagePath(ws.root))
+    let sm = newTestSession(ws.cwd, ws.sessions)
+    defer: sm.close()
+    let startId = sm.appendMessage(newUserMessage("start"))
+    let store = openFileSnapshotStore(sm).get()
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let afterId = recordChange(sm, store, policy, "call_1", "blocked.txt", none(string), some("ni"))
+
+    # Replace the tracked file with a non-empty directory so deleting it fails.
+    removeFile(ws.cwd / "blocked.txt")
+    createDir(ws.cwd / "blocked.txt")
+    writeFile(ws.cwd / "blocked.txt" / "nested.txt", "keep")
+
+    let plan = planRewind(sm, store, startId)
+    let res = applyRewind(sm, store, plan, force = true)
+    check not res.branchMoved
+    check sm.leafId == afterId
+    check res.errorMessage.len > 0
+    check res.journalPath.len > 0
+    check "failed:blocked.txt" in fileStatuses(res)
+
+    let journal = inspectRewindJournal(sm)
+    check journal.pending
+    check journal.status == "partial_failure"
+    check journal.targetEntryId == startId
+    check clearPendingRewindJournal(sm)
+    check not inspectRewindJournal(sm).pending
+
 suite "Rewind CLI":
   test "log, rewind, export, and import work end to end":
     let niBin = getCurrentDir() / addFileExt("ni", ExeExt)
