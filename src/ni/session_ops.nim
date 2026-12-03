@@ -1,0 +1,357 @@
+# Transport-neutral session and runtime domain operations shared by TUI, RPC, HTTP, ACP, and SDK.
+
+import std/[json, options, strutils, tables]
+import ./[types, config, provider, session, agent, state_json, file_snapshots, rewind, goal]
+
+type
+  SessionOpErrorKind* = enum
+    soekNone
+    soekInvalidArgs
+    soekNotFound
+    soekConflict
+    soekUnavailable
+    soekIoError
+    soekInternal
+
+  SessionOpResult*[T] = object
+    ok*: bool
+    value*: T
+    errorKind*: SessionOpErrorKind
+    error*: string
+
+proc opOk*[T](val: T): SessionOpResult[T] =
+  SessionOpResult[T](ok: true, value: val, errorKind: soekNone)
+
+proc opErr*[T](kind: SessionOpErrorKind, msg: string): SessionOpResult[T] =
+  SessionOpResult[T](ok: false, errorKind: kind, error: msg)
+
+proc opListModels*(rt: AgentRuntime, includeUnconfigured = false):
+    seq[tuple[model: ModelConfig, configured: bool]] =
+  rt.providerRegistry.listSelectableModels(rt.cfg, rt.cliApiKey,
+    includeUnconfigured = includeUnconfigured)
+
+proc opListModelsJson*(rt: AgentRuntime): JsonNode =
+  result = newJArray()
+  for item in opListModels(rt):
+    if item.configured:
+      result.add(modelToRpcJson(item.model))
+
+proc opSetModel*(rt: AgentRuntime, providerId, modelId: string,
+                 allowPatternFallback = false): SessionOpResult[ModelConfig] =
+  let prov = providerId.strip()
+  let mid = modelId.strip()
+  if prov.len == 0 and mid.len == 0:
+    return opErr[ModelConfig](soekInvalidArgs, "model is required")
+  var matched = none(ModelConfig)
+  for pid, pcfg in rt.providerRegistry.providers.pairs:
+    if prov.len > 0 and pid != prov:
+      continue
+    for candidate in pcfg.models:
+      if candidate.id == mid or pid & "/" & candidate.id == mid or (mid.len == 0 and prov.len > 0):
+        matched = some(candidate)
+        break
+    if matched.isSome:
+      break
+  if matched.isNone and allowPatternFallback:
+    try:
+      let (resolved, suffixThinking) = rt.providerRegistry.resolveModel(
+        rt.cfg, (if prov.len > 0 and mid.len > 0: prov & "/" & mid elif mid.len > 0: mid else: prov),
+        "", rt.cliApiKey)
+      matched = some(resolved)
+      if suffixThinking.isSome:
+        let clamped = clampThinkingLevel(resolved, suffixThinking.get)
+        rt.switchModel(resolved)
+        rt.switchThinkingLevel(clamped)
+        return opOk(resolved)
+    except CatchableError as e:
+      return opErr[ModelConfig](soekNotFound, e.msg)
+  if matched.isNone:
+    return opErr[ModelConfig](soekNotFound, "Unknown model " & prov & "/" & mid)
+  let model = matched.get
+  rt.switchModel(model)
+  let level = clampThinkingLevel(model, rt.thinkingLevel)
+  if level != rt.thinkingLevel:
+    rt.switchThinkingLevel(level)
+  opOk(model)
+
+proc opCycleModel*(rt: AgentRuntime): SessionOpResult[Option[tuple[model: ModelConfig,
+    thinkingLevel: ThinkingLevel]]] =
+  let models = opListModels(rt)
+  if models.len <= 1:
+    return opOk(none(tuple[model: ModelConfig, thinkingLevel: ThinkingLevel]))
+  var current = -1
+  for index, item in models:
+    if item.model.id == rt.currentModel.id and item.model.provider == rt.currentModel.provider:
+      current = index
+      break
+  let model = models[(current + 1) mod models.len].model
+  rt.switchModel(model)
+  let level = clampThinkingLevel(model, rt.thinkingLevel)
+  if level != rt.thinkingLevel:
+    rt.switchThinkingLevel(level)
+  opOk(some((model: model, thinkingLevel: level)))
+
+proc opAvailableThinkingLevels*(rt: AgentRuntime): seq[ThinkingLevel] =
+  supportedThinkingLevels(rt.currentModel)
+
+proc opSetThinkingLevel*(rt: AgentRuntime, rawLevel: string, strict = false):
+    SessionOpResult[ThinkingLevel] =
+  let trimmed = rawLevel.strip().toLowerAscii()
+  if strict and trimmed notin ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"]:
+    return opErr[ThinkingLevel](soekInvalidArgs,
+      "Invalid thinking level: " & rawLevel & " (expected off, minimal, low, medium, high, xhigh, max)")
+  let parsed = parseThinkingLevel(trimmed, rt.thinkingLevel)
+  let clamped = clampThinkingLevel(rt.currentModel, parsed)
+  rt.switchThinkingLevel(clamped)
+  opOk(clamped)
+
+proc opCycleThinkingLevel*(rt: AgentRuntime): SessionOpResult[Option[ThinkingLevel]] =
+  let levels = supportedThinkingLevels(rt.currentModel)
+  if levels.len <= 1:
+    return opOk(none(ThinkingLevel))
+  let curIdx = levels.find(rt.thinkingLevel)
+  let nextLv = levels[(max(0, curIdx) + 1) mod levels.len]
+  rt.switchThinkingLevel(nextLv)
+  opOk(some(nextLv))
+
+proc opNewSession*(rt: AgentRuntime, parentSessionPath = ""): SessionOpResult[string] =
+  try:
+    rt.switchSession(newSessionManager(rt.cfg.cwd, rt.sessionsRoot,
+      persist = rt.session.persist, parentSessionPath = parentSessionPath))
+    opOk(rt.session.id)
+  except CatchableError as e:
+    opErr[string](soekIoError, e.msg)
+
+proc opSwitchSession*(rt: AgentRuntime, sessionSpec: string): SessionOpResult[seq[string]] =
+  let found = findSessionByIdOrPath(rt.sessionsRoot, rt.cfg.cwd, sessionSpec)
+  if found.isNone:
+    return opErr[seq[string]](soekNotFound, "Session not found: " & sessionSpec)
+  try:
+    rt.switchSession(rt.session.reopenSession(found.get))
+    opOk(rt.session.diagnostics)
+  except IOError, OSError:
+    opErr[seq[string]](soekIoError, getCurrentExceptionMsg())
+  except CatchableError as e:
+    opErr[seq[string]](soekInternal, e.msg)
+
+proc opForkSession*(rt: AgentRuntime, entryId = "", before = false,
+                    requireUserMessage = false):
+    SessionOpResult[tuple[sessionId, text: string]] =
+  var text = ""
+  if requireUserMessage:
+    var selected = none(SessionEntry)
+    for entry in rt.session.activeBranchEntries():
+      if entry.id == entryId and entry.kind == sekMessage and entry.message.role == mrUser:
+        selected = some(entry)
+        break
+    if selected.isNone:
+      return opErr[tuple[sessionId, text: string]](soekInvalidArgs,
+        "Select a user message on the active branch to fork")
+    text = collectText(selected.get.message.userBlocks)
+  elif entryId.len > 0 and not rt.session.indexById.hasKey(entryId):
+    return opErr[tuple[sessionId, text: string]](soekNotFound,
+      "Unknown session entry: " & entryId)
+  try:
+    rt.switchSession(rt.session.forkSessionAtEntry(entryId, rt.sessionsRoot, before = before))
+    opOk((sessionId: rt.session.id, text: text))
+  except IOError, OSError:
+    opErr[tuple[sessionId, text: string]](soekIoError, getCurrentExceptionMsg())
+  except CatchableError as e:
+    opErr[tuple[sessionId, text: string]](soekInternal, e.msg)
+
+proc opCloneSession*(rt: AgentRuntime): SessionOpResult[string] =
+  let forked = opForkSession(rt, entryId = "", before = false, requireUserMessage = false)
+  if not forked.ok:
+    return opErr[string](forked.errorKind, forked.error)
+  opOk(forked.value.sessionId)
+
+proc opBranchTo*(rt: AgentRuntime, entryId: string): SessionOpResult[bool] =
+  if entryId.len > 0 and not rt.session.indexById.hasKey(entryId):
+    return opErr[bool](soekNotFound, "Unknown session entry: " & entryId)
+  try:
+    let moved = rt.session.branchTo(entryId)
+    if moved:
+      rt.restoreSessionState()
+    opOk(moved)
+  except CatchableError as e:
+    opErr[bool](soekIoError, e.msg)
+
+proc opSetSessionName*(rt: AgentRuntime, name: string): SessionOpResult[string] =
+  let cleaned = name.strip()
+  if cleaned.len > 0:
+    try:
+      rt.session.appendSessionName(cleaned)
+    except CatchableError as e:
+      return opErr[string](soekIoError, e.msg)
+  opOk(cleaned)
+
+proc opGetMessages*(rt: AgentRuntime, includeSystem = false): JsonNode =
+  let (msgs, _, _) = rt.session.buildActiveContext()
+  result = newJArray()
+  if includeSystem:
+    result.add(AgentMessage(role: mrSystem, systemContent: rt.runtimeSystemPrompt()).toJson())
+  for m in msgs:
+    result.add(m.toJson())
+
+proc opGetTree*(rt: AgentRuntime): JsonNode =
+  let leafId = if rt.session.leafId.len > 0: %rt.session.leafId else: newJNull()
+  %*{"tree": rt.session.sessionTreeToJson(), "leafId": leafId}
+
+proc opGetEntries*(rt: AgentRuntime, sinceEntryId = none(string)): SessionOpResult[JsonNode] =
+  let session = rt.session
+  let leafId = if session.leafId.len > 0: %session.leafId else: newJNull()
+  var first = 0
+  if sinceEntryId.isSome:
+    let entryId = sinceEntryId.get
+    let index = session.indexById.getOrDefault(entryId, -1)
+    if index < 0:
+      return opErr[JsonNode](soekNotFound, "Entry not found: " & entryId)
+    first = index + 1
+  let entries = newJArray()
+  for i in first ..< session.entries.len:
+    entries.add(entryToJson(session.entries[i]))
+  opOk(%*{"entries": entries, "leafId": leafId})
+
+proc opGetForkMessages*(rt: AgentRuntime): JsonNode =
+  let messages = newJArray()
+  for entry in rt.session.entries:
+    if entry.kind == sekMessage and entry.message.role == mrUser:
+      var text = ""
+      for blockItem in entry.message.userBlocks:
+        if blockItem.kind == ckText:
+          text.add(blockItem.text)
+      if text.len > 0:
+        messages.add(%*{"entryId": entry.id, "text": text})
+  %*{"messages": messages}
+
+proc opGetSessionStats*(rt: AgentRuntime): JsonNode =
+  let (msgs, _, _) = rt.session.buildActiveContext()
+  let u = rt.session.totalUsage
+  var userMessages, assistantMessages, toolCalls, toolResults, totalMessages: int
+  for entry in rt.session.entries:
+    if entry.kind != sekMessage:
+      continue
+    inc totalMessages
+    case entry.message.role
+    of mrUser: inc userMessages
+    of mrAssistant:
+      inc assistantMessages
+      toolCalls += collectToolCalls(entry.message.assistantBlocks).len
+    of mrToolResult: inc toolResults
+    of mrSystem: discard
+  result = %*{
+    "sessionId": rt.session.id,
+    "sessionFile": rt.session.filePath,
+    "entryCount": rt.session.entries.len,
+    "messageCount": msgs.len,
+    "userMessages": userMessages,
+    "assistantMessages": assistantMessages,
+    "toolCalls": toolCalls,
+    "toolResults": toolResults,
+    "totalMessages": totalMessages,
+    "tokens": {
+      "input": u.inputTokens,
+      "output": u.outputTokens,
+      "cacheRead": u.cacheReadTokens,
+      "cacheWrite": u.cacheWriteTokens,
+      "total": u.totalTokens
+    },
+    "cost": u.costTotal
+  }
+  let contextUsage = rt.buildContextUsageJson(msgs)
+  if not contextUsage.isNil:
+    result["contextUsage"] = contextUsage
+
+proc opExportSession*(rt: AgentRuntime, outPath = ""): SessionOpResult[string] =
+  try:
+    opOk(rt.session.exportSessionToFile(outPath))
+  except CatchableError as e:
+    opErr[string](soekIoError, e.msg)
+
+proc opListSessions*(rt: AgentRuntime): seq[SessionSummaryInfo] =
+  listSessions(rt.sessionsRoot, rt.cfg.cwd)
+
+proc opGetRewindPlan*(rt: AgentRuntime, entryId: string): SessionOpResult[RewindPlan] =
+  if entryId.len == 0:
+    return opErr[RewindPlan](soekInvalidArgs, "entryId is required")
+  if not rt.session.indexById.hasKey(entryId):
+    return opErr[RewindPlan](soekNotFound, "Unknown session entry: " & entryId)
+  let storeOpt = openFileSnapshotStore(rt.session)
+  if storeOpt.isNone:
+    return opOk(RewindPlan(targetEntryId: entryId))
+  try:
+    opOk(planRewind(rt.session, storeOpt.get, entryId))
+  except CatchableError as e:
+    opErr[RewindPlan](soekInternal, e.msg)
+
+proc opRewindSession*(rt: AgentRuntime, entryId: string,
+                      moveFiles = true, force = false, dryRun = false):
+    SessionOpResult[RewindResult] =
+  if entryId.len == 0:
+    return opErr[RewindResult](soekInvalidArgs, "entryId is required")
+  if not rt.session.indexById.hasKey(entryId):
+    return opErr[RewindResult](soekNotFound, "Unknown session entry: " & entryId)
+  try:
+    let outcome = executeRewind(rt.session, entryId,
+      moveFiles = moveFiles, force = force, dryRun = dryRun)
+    if outcome.result.branchMoved:
+      rt.restoreSessionState()
+    opOk(outcome.result)
+  except CatchableError as e:
+    opErr[RewindResult](soekInternal, e.msg)
+
+proc opGetRewindJournal*(rt: AgentRuntime): RewindJournalInfo =
+  inspectRewindJournal(rt.session)
+
+proc opClearRewindJournal*(rt: AgentRuntime): bool =
+  clearPendingRewindJournal(rt.session)
+
+proc opCompactSession*(rt: AgentRuntime, customInstructions = "",
+                       onEvent: AgentEventCallback = nil,
+                       abort: AbortFlag = nil): SessionOpResult[JsonNode] =
+  let beforeMsgs = rt.session.activeBranchEntries().len
+  var compactionResult = newJNull()
+  try:
+    let summaryOpt = rt.compactSession(force = true, onEvent = proc(ev: AgentEvent) =
+      if ev.kind == aekCompaction and ev.summaryText.len > 0:
+        compactionResult = %*{
+          "summary": ev.summaryText,
+          "firstKeptEntryId": ev.firstKeptId,
+          "tokensBefore": ev.tokensBefore,
+          "estimatedTokensAfter": ev.estimatedTokensAfter,
+          "usage": ev.compactionUsage.toJson(),
+          "entriesBefore": beforeMsgs
+        }
+      if not onEvent.isNil:
+        onEvent(ev),
+      abort = abort, customInstructions = customInstructions)
+    if summaryOpt.isSome:
+      opOk(compactionResult)
+    else:
+      opErr[JsonNode](soekUnavailable, "Conversation is too short or compaction failed")
+  except CatchableError as e:
+    opErr[JsonNode](soekInternal, e.msg)
+
+proc opGetGoal*(rt: AgentRuntime): JsonNode =
+  if rt.goalStore.isNil or not rt.goalStore.hasGoal():
+    return newJNull()
+  rt.goalStore.state.goalToJson()
+
+proc opSetGoal*(rt: AgentRuntime, text: string, verifierModel = ""): SessionOpResult[JsonNode] =
+  let cleaned = text.strip()
+  if cleaned.len == 0:
+    return opErr[JsonNode](soekInvalidArgs, "goal is required")
+  if not rt.setGoal(cleaned, verifierModel):
+    return opErr[JsonNode](soekUnavailable, "Goal mode is disabled in settings.")
+  opOk(rt.goalStore.state.goalToJson())
+
+proc opUpdateGoal*(rt: AgentRuntime, action: string): SessionOpResult[JsonNode] =
+  if rt.goalStore.isNil or not rt.goalStore.hasGoal():
+    return opErr[JsonNode](soekNotFound, "No goal is set.")
+  case action.toLowerAscii()
+  of "cancel": rt.goalStore.cancelGoal()
+  of "pause": rt.goalStore.pauseGoal()
+  of "resume": rt.goalStore.resumeGoal()
+  else:
+    return opErr[JsonNode](soekInvalidArgs, "Unknown goal action: " & action)
+  opOk(rt.goalStore.state.goalToJson())

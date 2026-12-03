@@ -2,7 +2,7 @@
 # One connection speaks exactly one negotiated version; business logic is shared.
 
 import std/[json, options, os, strutils]
-import ./[types, config, trust, provider, session, agent, runtime_factory, tools, release_info, utf8, goal, cli_options]
+import ./[types, config, trust, session, agent, runtime_factory, tools, release_info, utf8, cli_options, session_ops]
 
 const
   AcpProtocols = [1, 2]
@@ -531,16 +531,17 @@ proc handleSetConfigOption(state: AcpState, id: JsonNode, params: JsonNode) =
     return
   let option = params{"optionId"}.getStr(params{"configId"}.getStr("")).toLowerAscii()
   let value = params{"value"}
-  try:
-    if option in ["model", "modelId"] and value.kind == JString:
-      let (model, _) = state.session.providerRegistry.resolveModel(
-        state.session.cfg, value.getStr(), "", state.session.rt.cliApiKey)
-      state.session.rt.switchModel(model)
-    elif option in ["thinking", "effort"] and value.kind == JString:
-      state.session.rt.switchThinkingLevel(parseThinkingLevel(value.getStr()))
-    sendResult(id, newJObject())
-  except CatchableError as e:
-    sendError(id, -32602, e.msg)
+  if option in ["model", "modelId"] and value.kind == JString:
+    let res = opSetModel(state.session.rt, "", value.getStr(), allowPatternFallback = true)
+    if not res.ok:
+      sendError(id, -32602, res.error)
+      return
+  elif option in ["thinking", "effort"] and value.kind == JString:
+    let res = opSetThinkingLevel(state.session.rt, value.getStr())
+    if not res.ok:
+      sendError(id, -32602, res.error)
+      return
+  sendResult(id, newJObject())
 
 proc handleGoal(state: AcpState, id: JsonNode, params: JsonNode) =
   if state.session.isNil:
@@ -554,27 +555,24 @@ proc handleGoal(state: AcpState, id: JsonNode, params: JsonNode) =
   let text = params{"goal"}.getStr(params{"text"}.getStr(""))
   case action
   of "get":
-    discard
+    sendResult(id, %*{"goal": opGetGoal(rt)})
   of "set", "arm":
-    if text.strip().len == 0:
-      sendError(id, -32602, "goal is required")
-      return
-    if not rt.setGoal(text, params{"verifierModel"}.getStr("")):
-      sendError(id, -32602, "Goal mode is disabled")
-      return
-  of "cancel":
-    rt.goalStore.cancelGoal()
-  of "pause":
-    rt.goalStore.pauseGoal()
-  of "resume":
-    rt.goalStore.resumeGoal()
+    let res = opSetGoal(rt, text, params{"verifierModel"}.getStr(""))
+    if not res.ok:
+      sendError(id, -32602, res.error)
+    else:
+      sendResult(id, %*{"goal": res.value})
+  of "cancel", "pause", "resume":
+    let res = opUpdateGoal(rt, action)
+    if not res.ok:
+      if res.errorKind == soekNotFound:
+        sendResult(id, %*{"goal": newJNull()})
+      else:
+        sendError(id, -32602, res.error)
+    else:
+      sendResult(id, %*{"goal": res.value})
   else:
     sendError(id, -32602, "Unknown goal action: " & action)
-    return
-  if rt.goalStore.hasGoal():
-    sendResult(id, %*{"goal": rt.goalStore.state.goalToJson()})
-  else:
-    sendResult(id, %*{"goal": newJNull()})
 
 proc handleRequest(state: AcpState, id: JsonNode, methodName: string, params: JsonNode) =
   if methodName == "initialize":

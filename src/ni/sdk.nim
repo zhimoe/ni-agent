@@ -2,7 +2,7 @@
 
 import std/[json, options, os, strutils]
 import ./[types, config, trust, provider, session, agent, runtime_factory,
-          state_json, file_snapshots, rewind, goal]
+          rewind, session_ops]
 
 type
   NiAgentOptions* = object
@@ -179,68 +179,58 @@ proc loadSession*(a: NiAgent, path: string) =
 proc forkSession*(a: NiAgent, entryId: string): string =
   if a.isNil or a.closed:
     raise newException(IOError, "NiAgent is closed.")
-  let forked = a.bundle.rt.session.forkSessionAtEntry(entryId, a.bundle.rt.sessionsRoot)
-  a.bundle.rt.switchSession(forked)
-  forked.id
+  let res = opForkSession(a.bundle.rt, entryId)
+  if not res.ok:
+    raise newException(IOError, res.error)
+  res.value.sessionId
 
 proc setModel*(a: NiAgent, providerModel: string) =
   if a.isNil or a.closed:
     raise newException(IOError, "NiAgent is closed.")
-  let (model, _) = a.bundle.providerRegistry.resolveModel(a.bundle.cfg, providerModel,
-    "", a.bundle.rt.cliApiKey)
-  a.bundle.rt.switchModel(model)
+  let res = opSetModel(a.bundle.rt, "", providerModel, allowPatternFallback = true)
+  if not res.ok:
+    raise newException(ValueError, res.error)
 
 proc setThinking*(a: NiAgent, level: ThinkingLevel) =
   if a.isNil or a.closed:
     raise newException(IOError, "NiAgent is closed.")
-  a.bundle.rt.switchThinkingLevel(level)
+  a.bundle.rt.switchThinkingLevel(clampThinkingLevel(a.bundle.rt.currentModel, level))
 
 proc setGoal*(a: NiAgent, text: string, verifierModel = ""): bool =
   ## Arm a verified goal; the next prompt and later turns run the verifier.
   if a.isNil or a.closed:
     raise newException(IOError, "NiAgent is closed.")
-  a.bundle.rt.setGoal(text, verifierModel)
+  opSetGoal(a.bundle.rt, text, verifierModel).ok
 
 proc goal*(a: NiAgent): JsonNode =
   ## Return the current goal state, or JSON null when none is set.
-  if a.isNil or a.closed or a.bundle.rt.goalStore.isNil or
-      not a.bundle.rt.goalStore.hasGoal():
+  if a.isNil or a.closed:
     return newJNull()
-  a.bundle.rt.goalStore.state.goalToJson()
+  opGetGoal(a.bundle.rt)
 
 proc cancelGoal*(a: NiAgent) =
-  if not a.isNil and not a.closed and not a.bundle.rt.goalStore.isNil:
-    a.bundle.rt.goalStore.cancelGoal()
+  if not a.isNil and not a.closed:
+    discard opUpdateGoal(a.bundle.rt, "cancel")
 
 proc pauseGoal*(a: NiAgent) =
-  if not a.isNil and not a.closed and not a.bundle.rt.goalStore.isNil:
-    a.bundle.rt.goalStore.pauseGoal()
+  if not a.isNil and not a.closed:
+    discard opUpdateGoal(a.bundle.rt, "pause")
 
 proc resumeGoal*(a: NiAgent) =
-  if not a.isNil and not a.closed and not a.bundle.rt.goalStore.isNil:
-    a.bundle.rt.goalStore.resumeGoal()
+  if not a.isNil and not a.closed:
+    discard opUpdateGoal(a.bundle.rt, "resume")
 
 proc listModels*(a: NiAgent): JsonNode =
   ## Return configured models in the same shape as the RPC model list.
-  result = newJArray()
   if a.isNil or a.closed:
-    return
-  for item in a.bundle.providerRegistry.listSelectableModels(a.bundle.cfg, a.bundle.rt.cliApiKey):
-    if item.configured:
-      result.add(modelToRpcJson(item.model))
+    return newJArray()
+  opListModelsJson(a.bundle.rt)
 
 proc rewind*(a: NiAgent, entryId: string, files = true, force = false): RewindResult =
   ## Move the conversation branch and tracked files in this agent's session.
   if a.isNil or a.closed:
     raise newException(IOError, "NiAgent is closed.")
-  let storeOpt = openFileSnapshotStore(a.bundle.rt.session)
-  if not files or storeOpt.isNone:
-    result = RewindResult(targetEntryId: entryId)
-    result.branchMoved = a.bundle.rt.session.branchTo(entryId)
-    if not result.branchMoved:
-      result.errorMessage = "Could not move the session branch."
-  else:
-    let plan = planRewind(a.bundle.rt.session, storeOpt.get, entryId)
-    result = applyRewind(a.bundle.rt.session, storeOpt.get, plan,
-      force = force, moveFiles = true)
-  a.bundle.rt.restoreSessionState()
+  let res = opRewindSession(a.bundle.rt, entryId, moveFiles = files, force = force)
+  if not res.ok:
+    return RewindResult(targetEntryId: entryId, errorMessage: res.error)
+  res.value

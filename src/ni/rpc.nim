@@ -1,7 +1,7 @@
 # Headless JSONL RPC mode (`ni --mode rpc`) compatible with Pi's stdin/stdout embedding protocol.
 
-import std/[deques, json, options, strutils, tables]
-import ./[types, config, provider, tools, skills, session, agent, event_json, state_json, file_snapshots, rewind, utf8, taint, goal]
+import std/[deques, json, options, strutils]
+import ./[types, config, provider, tools, skills, session, agent, event_json, state_json, rewind, utf8, taint, session_ops]
 
 type
   RpcInputKind = enum
@@ -239,87 +239,61 @@ proc runRpcMode*(rt: AgentRuntime): int =
     of "set_model":
       let prov = cmdNode{"provider"}.getStr("")
       let mid = cmdNode{"modelId"}.getStr("")
-      var model: Option[ModelConfig]
-      for providerId, providerConfig in rt.providerRegistry.providers.pairs:
-        if prov.len > 0 and providerId != prov: continue
-        for candidate in providerConfig.models:
-          if candidate.id == mid or providerId & "/" & candidate.id == mid or (mid.len == 0 and prov.len > 0):
-            model = some(candidate)
-            break
-        if model.isSome: break
-      if model.isNone:
-        writeRpcLine(rpcErr(reqId, "set_model", "Unknown model " & prov & "/" & mid))
+      let res = opSetModel(rt, prov, mid)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, "set_model", res.error))
       else:
-        rt.switchModel(model.get)
-        let level = clampThinkingLevel(model.get, rt.thinkingLevel)
-        if level != rt.thinkingLevel: rt.switchThinkingLevel(level)
-        writeRpcLine(rpcOk(reqId, "set_model", modelToRpcJson(model.get)))
+        writeRpcLine(rpcOk(reqId, "set_model", modelToRpcJson(res.value)))
 
     of "get_available_models":
-      var arr = newJArray()
-      for item in rt.providerRegistry.listSelectableModels(rt.cfg, rt.cliApiKey):
-        if item.configured: arr.add(modelToRpcJson(item.model))
-      writeRpcLine(rpcOk(reqId, "get_available_models", %*{ "models": arr }))
+      writeRpcLine(rpcOk(reqId, "get_available_models", %*{ "models": opListModelsJson(rt) }))
 
     of "cycle_model":
-      let models = rt.providerRegistry.listSelectableModels(rt.cfg, rt.cliApiKey)
-      if models.len <= 1:
+      let res = opCycleModel(rt)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
+      elif res.value.isNone:
         writeRpcLine(rpcOk(reqId, cmdType, newJNull()))
       else:
-        var current = -1
-        for index, item in models:
-          if item.model.id == rt.currentModel.id and item.model.provider == rt.currentModel.provider:
-            current = index
-            break
-        let model = models[(current + 1) mod models.len].model
-        rt.switchModel(model)
-        let level = clampThinkingLevel(model, rt.thinkingLevel)
-        if level != rt.thinkingLevel: rt.switchThinkingLevel(level)
-        writeRpcLine(rpcOk(reqId, cmdType, %*{"model": modelToRpcJson(model), "thinkingLevel": $level, "isScoped": false}))
+        let chosen = res.value.get
+        writeRpcLine(rpcOk(reqId, cmdType, %*{
+          "model": modelToRpcJson(chosen.model),
+          "thinkingLevel": $chosen.thinkingLevel,
+          "isScoped": false
+        }))
 
     of "set_thinking_level":
-      let lv = parseThinkingLevel(cmdNode{"level"}.getStr("medium"), rt.thinkingLevel)
-      rt.switchThinkingLevel(clampThinkingLevel(rt.currentModel, lv))
+      discard opSetThinkingLevel(rt, cmdNode{"level"}.getStr("medium"))
       writeRpcLine(rpcOk(reqId, "set_thinking_level"))
 
     of "cycle_thinking_level":
-      let levels = supportedThinkingLevels(rt.currentModel)
-      if levels.len <= 1:
-        writeRpcLine(rpcOk(reqId, "cycle_thinking_level", newJNull()))
+      let res = opCycleThinkingLevel(rt)
+      if res.ok and res.value.isSome:
+        writeRpcLine(rpcOk(reqId, "cycle_thinking_level", %*{ "level": $res.value.get }))
       else:
-        let curIdx = levels.find(rt.thinkingLevel)
-        let nextLv = levels[(max(0, curIdx) + 1) mod levels.len]
-        rt.switchThinkingLevel(nextLv)
-        writeRpcLine(rpcOk(reqId, "cycle_thinking_level", %*{ "level": $nextLv }))
+        writeRpcLine(rpcOk(reqId, "cycle_thinking_level", newJNull()))
 
     of "get_available_thinking_levels":
       var lArr = newJArray()
-      for lv in supportedThinkingLevels(rt.currentModel):
+      for lv in opAvailableThinkingLevels(rt):
         lArr.add(%($lv))
       writeRpcLine(rpcOk(reqId, "get_available_thinking_levels", %*{ "levels": lArr }))
 
     of "compact":
-      let beforeMsgs = rt.session.activeBranchEntries().len
       currentAbort = newAbortFlag()
       currentAbort.onIdle = drainActiveInput
       compacting = true
       let instructions = cmdNode{"customInstructions"}.getStr("")
-      var compactionResult = newJNull()
-      let summaryOpt = rt.compactSession(force = true, onEvent = proc(ev: AgentEvent) =
-        if ev.kind == aekCompaction and ev.summaryText.len > 0:
-          compactionResult = %*{"summary": ev.summaryText, "firstKeptEntryId": ev.firstKeptId,
-            "tokensBefore": ev.tokensBefore, "estimatedTokensAfter": ev.estimatedTokensAfter,
-            "usage": ev.compactionUsage.toJson(), "entriesBefore": beforeMsgs}
-        emitAgentEventJson(ev), abort = currentAbort,
-        customInstructions = instructions)
+      let res = opCompactSession(rt, customInstructions = instructions,
+        onEvent = emitAgentEventJson, abort = currentAbort)
       for id in abortRequests: writeRpcLine(rpcOk(id, "abort"))
       abortRequests.setLen(0)
       currentAbort = nil
       compacting = false
-      if summaryOpt.isSome:
-        writeRpcLine(rpcOk(reqId, "compact", compactionResult))
+      if res.ok:
+        writeRpcLine(rpcOk(reqId, "compact", res.value))
       else:
-        writeRpcLine(rpcErr(reqId, "compact", "Conversation is too short or compaction failed"))
+        writeRpcLine(rpcErr(reqId, "compact", res.error))
 
     of "set_auto_compaction":
       rt.cfg.settings.compaction.enabled = cmdNode{"enabled"}.getBool(true)
@@ -330,29 +304,27 @@ proc runRpcMode*(rt: AgentRuntime): int =
       writeRpcLine(rpcOk(reqId, "set_auto_retry"))
 
     of "get_goal":
-      if rt.goalStore.isNil or not rt.goalStore.hasGoal():
-        writeRpcLine(rpcOk(reqId, "get_goal", newJNull()))
-      else:
-        writeRpcLine(rpcOk(reqId, "get_goal", rt.goalStore.state.goalToJson()))
+      writeRpcLine(rpcOk(reqId, "get_goal", opGetGoal(rt)))
 
     of "set_goal":
-      let text = cmdNode{"goal"}.getStr(cmdNode{"text"}.getStr("")).strip()
-      if text.len == 0:
-        writeRpcLine(rpcErr(reqId, "set_goal", "Missing `goal`"))
-      elif not rt.setGoal(text, cmdNode{"verifierModel"}.getStr("")):
-        writeRpcLine(rpcErr(reqId, "set_goal", "Goal mode is disabled in settings."))
+      let text = cmdNode{"goal"}.getStr(cmdNode{"text"}.getStr(""))
+      let res = opSetGoal(rt, text, cmdNode{"verifierModel"}.getStr(""))
+      if not res.ok:
+        let msg = if text.strip().len == 0: "Missing `goal`" else: res.error
+        writeRpcLine(rpcErr(reqId, "set_goal", msg))
       else:
-        writeRpcLine(rpcOk(reqId, "set_goal", rt.goalStore.state.goalToJson()))
+        writeRpcLine(rpcOk(reqId, "set_goal", res.value))
 
     of "cancel_goal", "pause_goal", "resume_goal":
-      if rt.goalStore.isNil or not rt.goalStore.hasGoal():
-        writeRpcLine(rpcErr(reqId, cmdType, "No goal is set."))
+      let action = case cmdType
+        of "cancel_goal": "cancel"
+        of "pause_goal": "pause"
+        else: "resume"
+      let res = opUpdateGoal(rt, action)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
       else:
-        case cmdType
-        of "cancel_goal": rt.goalStore.cancelGoal()
-        of "pause_goal": rt.goalStore.pauseGoal()
-        else: rt.goalStore.resumeGoal()
-        writeRpcLine(rpcOk(reqId, cmdType, rt.goalStore.state.goalToJson()))
+        writeRpcLine(rpcOk(reqId, cmdType, res.value))
 
     of "bash":
       let cmdStr = cmdNode{"command"}.getStr("")
@@ -390,210 +362,109 @@ proc runRpcMode*(rt: AgentRuntime): int =
 
     of "new_session":
       let parentSess = cmdNode{"parentSession"}.getStr("")
-      let sessionsRoot = rt.sessionsRoot
-      rt.switchSession(newSessionManager(rt.cfg.cwd, sessionsRoot, persist = rt.session.persist, parentSessionPath = parentSess))
-      writeRpcLine(rpcOk(reqId, "new_session", %*{ "cancelled": false, "sessionId": rt.session.id }))
+      let res = opNewSession(rt, parentSess)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, "new_session", res.error))
+      else:
+        writeRpcLine(rpcOk(reqId, "new_session", %*{ "cancelled": false, "sessionId": res.value }))
 
     of "switch_session":
       let spath = cmdNode{"sessionPath"}.getStr("")
-      let found = findSessionByIdOrPath(rt.sessionsRoot, rt.cfg.cwd, spath)
-      if found.isNone:
-        writeRpcLine(rpcErr(reqId, "switch_session", "Session not found: " & spath))
+      let res = opSwitchSession(rt, spath)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
       else:
-        try:
-          rt.switchSession(rt.session.reopenSession(found.get))
-          for diagnostic in rt.session.diagnostics:
-            stderr.writeLine("Warning: " & diagnostic)
-          writeRpcLine(rpcOk(reqId, "switch_session", %*{ "cancelled": false }))
-        except IOError, OSError:
-          writeRpcLine(rpcErr(reqId, cmdType, getCurrentExceptionMsg()))
+        for diagnostic in res.value:
+          stderr.writeLine("Warning: " & diagnostic)
+        writeRpcLine(rpcOk(reqId, "switch_session", %*{ "cancelled": false }))
 
     of "fork":
       let entryId = cmdNode{"entryId"}.getStr("")
-      var selected: Option[SessionEntry]
-      for entry in rt.session.activeBranchEntries():
-        if entry.id == entryId and entry.kind == sekMessage and entry.message.role == mrUser:
-          selected = some(entry)
-          break
-      if selected.isNone:
-        writeRpcLine(rpcErr(reqId, cmdType, "Select a user message on the active branch to fork"))
+      let res = opForkSession(rt, entryId, before = true, requireUserMessage = true)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
       else:
-        let text = collectText(selected.get.message.userBlocks)
-        try:
-          rt.switchSession(rt.session.forkSessionAtEntry(entryId, rt.sessionsRoot, before = true))
-          writeRpcLine(rpcOk(reqId, cmdType, %*{"text": text, "cancelled": false, "sessionId": rt.session.id}))
-        except IOError, OSError:
-          writeRpcLine(rpcErr(reqId, cmdType, getCurrentExceptionMsg()))
+        writeRpcLine(rpcOk(reqId, cmdType, %*{
+          "text": res.value.text,
+          "cancelled": false,
+          "sessionId": res.value.sessionId
+        }))
 
     of "clone":
-      try:
-        rt.switchSession(rt.session.forkSessionAtEntry("", rt.sessionsRoot))
-        writeRpcLine(rpcOk(reqId, cmdType, %*{"cancelled": false, "sessionId": rt.session.id}))
-      except IOError, OSError:
-        writeRpcLine(rpcErr(reqId, cmdType, getCurrentExceptionMsg()))
+      let res = opCloneSession(rt)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
+      else:
+        writeRpcLine(rpcOk(reqId, cmdType, %*{ "cancelled": false, "sessionId": res.value }))
 
     of "rewind":
       let entryId = cmdNode{"entryId"}.getStr("")
-      if entryId.len == 0:
-        writeRpcLine(rpcErr(reqId, cmdType, "entryId is required"))
-      elif not rt.session.indexById.hasKey(entryId):
-        writeRpcLine(rpcErr(reqId, cmdType, "Unknown session entry: " & entryId))
+      let moveFiles = cmdNode{"files"}.getBool(true)
+      let force = cmdNode{"force"}.getBool(false)
+      let dryRun = cmdNode{"dryRun"}.getBool(false)
+      let res = opRewindSession(rt, entryId, moveFiles = moveFiles, force = force, dryRun = dryRun)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
       else:
-        let moveFiles = cmdNode{"files"}.getBool(true)
-        let force = cmdNode{"force"}.getBool(false)
-        let dryRun = cmdNode{"dryRun"}.getBool(false)
-        try:
-          if not moveFiles:
-            let moved = if dryRun: false else: rt.session.branchTo(entryId)
-            var data = %*{
-              "entryId": entryId, "dryRun": dryRun, "filesMoved": false,
-              "branchMoved": moved, "error": "", "files": newJArray()
-            }
-            if not dryRun and not moved:
-              data["error"] = %"Could not move the session branch."
-            if moved:
-              rt.restoreSessionState()
-            writeRpcLine(rpcOk(reqId, cmdType, data))
-          else:
-            let storeOpt = openFileSnapshotStore(rt.session)
-            if storeOpt.isNone:
-              let moved = if dryRun: false else: rt.session.branchTo(entryId)
-              var data = %*{
-                "entryId": entryId, "dryRun": dryRun, "filesMoved": false,
-                "branchMoved": moved, "error": "", "files": newJArray()
-              }
-              if not dryRun and not moved:
-                data["error"] = %"Could not move the session branch."
-              if moved:
-                rt.restoreSessionState()
-              writeRpcLine(rpcOk(reqId, cmdType, data))
-            else:
-              let plan = planRewind(rt.session, storeOpt.get, entryId)
-              let res = applyRewind(rt.session, storeOpt.get, plan,
-                force = force, dryRun = dryRun, moveFiles = true)
-              if res.branchMoved:
-                rt.restoreSessionState()
-              writeRpcLine(rpcOk(reqId, cmdType, resultToJson(res)))
-        except CatchableError as e:
-          writeRpcLine(rpcErr(reqId, cmdType, e.msg))
+        writeRpcLine(rpcOk(reqId, cmdType, resultToJson(res.value)))
 
     of "get_rewind_plan":
       let entryId = cmdNode{"entryId"}.getStr("")
-      if entryId.len == 0:
-        writeRpcLine(rpcErr(reqId, cmdType, "entryId is required"))
-      elif not rt.session.indexById.hasKey(entryId):
-        writeRpcLine(rpcErr(reqId, cmdType, "Unknown session entry: " & entryId))
+      let res = opGetRewindPlan(rt, entryId)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
       else:
-        let storeOpt = openFileSnapshotStore(rt.session)
-        if storeOpt.isNone:
-          writeRpcLine(rpcOk(reqId, cmdType, %*{
-            "entryId": entryId, "actions": newJArray(), "skipped": newJArray()
-          }))
-        else:
-          try:
-            let plan = planRewind(rt.session, storeOpt.get, entryId)
-            writeRpcLine(rpcOk(reqId, cmdType, planToJson(plan)))
-          except CatchableError as e:
-            writeRpcLine(rpcErr(reqId, cmdType, e.msg))
+        writeRpcLine(rpcOk(reqId, cmdType, planToJson(res.value)))
+
+    of "get_rewind_journal":
+      writeRpcLine(rpcOk(reqId, cmdType, journalInfoToJson(opGetRewindJournal(rt))))
+
+    of "clear_rewind_journal":
+      writeRpcLine(rpcOk(reqId, cmdType, %*{"cleared": opClearRewindJournal(rt)}))
 
     of "get_fork_messages":
-      let messages = newJArray()
-      for entry in rt.session.entries:
-        if entry.kind == sekMessage and entry.message.role == mrUser:
-          var text = ""
-          for blockItem in entry.message.userBlocks:
-            if blockItem.kind == ckText:
-              text.add(blockItem.text)
-          if text.len > 0:
-            messages.add(%*{"entryId": entry.id, "text": text})
-      writeRpcLine(rpcOk(reqId, cmdType, %*{"messages": messages}))
+      writeRpcLine(rpcOk(reqId, cmdType, opGetForkMessages(rt)))
 
     of "get_entries", "get_tree":
-      let session = rt.session
-      let leafId = if session.leafId.len > 0: %session.leafId else: newJNull()
       if cmdType == "get_tree":
-        writeRpcLine(rpcOk(reqId, cmdType, %*{"tree": session.sessionTreeToJson(), "leafId": leafId}))
+        writeRpcLine(rpcOk(reqId, cmdType, opGetTree(rt)))
       else:
-        var first = 0
+        var sinceOpt = none(string)
         if cmdNode.hasKey("since"):
           let since = cmdNode["since"]
           if since.kind != JString:
             writeRpcLine(rpcErr(reqId, cmdType, "`since` must be an entry ID string"))
             continue
-          let entryId = since.getStr()
-          let index = session.indexById.getOrDefault(entryId, -1)
-          if index < 0:
-            writeRpcLine(rpcErr(reqId, cmdType, "Entry not found: " & entryId))
-            continue
-          first = index + 1
-        let entries = newJArray()
-        for i in first ..< session.entries.len:
-          entries.add(entryToJson(session.entries[i]))
-        writeRpcLine(rpcOk(reqId, cmdType, %*{"entries": entries, "leafId": leafId}))
+          sinceOpt = some(since.getStr())
+        let res = opGetEntries(rt, sinceOpt)
+        if not res.ok:
+          writeRpcLine(rpcErr(reqId, cmdType, res.error))
+        else:
+          writeRpcLine(rpcOk(reqId, cmdType, res.value))
 
     of "get_messages":
-      let (msgs, _, _) = rt.session.buildActiveContext()
-      var mArr = newJArray()
-      mArr.add(AgentMessage(role: mrSystem, systemContent: rt.runtimeSystemPrompt()).toJson())
-      for m in msgs:
-        mArr.add(m.toJson())
-      writeRpcLine(rpcOk(reqId, "get_messages", %*{ "messages": mArr }))
+      writeRpcLine(rpcOk(reqId, "get_messages", %*{ "messages": opGetMessages(rt, includeSystem = true) }))
 
     of "get_last_assistant_text":
       writeRpcLine(rpcOk(reqId, "get_last_assistant_text", %*{ "text": rt.lastAssistantText }))
 
     of "set_session_name":
-      let sname = cmdNode{"name"}.getStr("").strip()
-      if sname.len > 0:
-        rt.session.appendSessionName(sname)
-      writeRpcLine(rpcOk(reqId, "set_session_name"))
+      let res = opSetSessionName(rt, cmdNode{"name"}.getStr(""))
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, "set_session_name", res.error))
+      else:
+        writeRpcLine(rpcOk(reqId, "set_session_name"))
 
     of "get_session_stats":
-      let (msgs, _, _) = rt.session.buildActiveContext()
-      let u = rt.session.totalUsage
-      var userMessages, assistantMessages, toolCalls, toolResults, totalMessages: int
-      for entry in rt.session.entries:
-        if entry.kind != sekMessage:
-          continue
-        inc totalMessages
-        case entry.message.role
-        of mrUser: inc userMessages
-        of mrAssistant:
-          inc assistantMessages
-          toolCalls += collectToolCalls(entry.message.assistantBlocks).len
-        of mrToolResult: inc toolResults
-        of mrSystem: discard
-      let data = %*{
-        "sessionId": rt.session.id,
-        "sessionFile": rt.session.filePath,
-        "entryCount": rt.session.entries.len,
-        "messageCount": msgs.len,
-        "userMessages": userMessages,
-        "assistantMessages": assistantMessages,
-        "toolCalls": toolCalls,
-        "toolResults": toolResults,
-        "totalMessages": totalMessages,
-        "tokens": {
-          "input": u.inputTokens,
-          "output": u.outputTokens,
-          "cacheRead": u.cacheReadTokens,
-          "cacheWrite": u.cacheWriteTokens,
-          "total": u.totalTokens
-        },
-        "cost": u.costTotal
-      }
-      let contextUsage = rt.buildContextUsageJson(msgs)
-      if not contextUsage.isNil:
-        data["contextUsage"] = contextUsage
-      writeRpcLine(rpcOk(reqId, "get_session_stats", data))
+      writeRpcLine(rpcOk(reqId, "get_session_stats", opGetSessionStats(rt)))
 
     of "export_html":
       let outPath = cmdNode{"outputPath"}.getStr("")
-      try:
-        let written = rt.session.exportSessionToFile(outPath)
-        writeRpcLine(rpcOk(reqId, "export_html", %*{ "path": written }))
-      except CatchableError as e:
-        writeRpcLine(rpcErr(reqId, "export_html", e.msg))
+      let res = opExportSession(rt, outPath)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, "export_html", res.error))
+      else:
+        writeRpcLine(rpcOk(reqId, "export_html", %*{ "path": res.value }))
 
     of "get_commands":
       var cArr = newJArray()
