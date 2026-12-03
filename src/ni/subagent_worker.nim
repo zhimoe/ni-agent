@@ -1,6 +1,6 @@
 # Private child entry point. One worker process can receive follow-up tasks.
 
-import std/[json, jsonutils, monotimes, options, os, sets, strutils, tables, times]
+import std/[atomics, json, jsonutils, monotimes, options, os, sets, strutils, tables, times]
 when defined(windows):
   import std/[sequtils, winlean]
 else:
@@ -8,11 +8,15 @@ else:
 import ./[agent, config, provider, sandbox, session, subagents, subagent_profiles,
           tools, trust, types, utf8, jsonschema]
 
+const ParentEofSentinel = "\0"
+
 var inputLines: Channel[string]
+var parentClosed: Atomic[bool]
 
 proc feedInput() {.thread.} =
   # Own stdin with raw reads so a follow-up line is never swallowed by a
-  # parent-death watcher. EOF means the parent exited; stop this worker too.
+  # parent-death watcher. EOF signals the main thread to exit cleanly so defer
+  # blocks still release sandbox scratch, session locks, and nested workers.
   var buffer = ""
   var byte: char
   while true:
@@ -26,7 +30,9 @@ proc feedInput() {.thread.} =
       if count < 0 and osLastError() == OSErrorCode(EINTR):
         continue
     if count <= 0:
-      quit(130)
+      parentClosed.store(true, moRelease)
+      inputLines.send(ParentEofSentinel)
+      return
     if byte == '\n':
       if buffer.len > 0 and buffer[^1] == '\r':
         buffer.setLen(buffer.len - 1)
@@ -61,10 +67,13 @@ proc resultFrame(request: SubagentRequest, stopReason, output, error, schemaErro
   }
 
 proc runSubagentWorker*(): int =
+  parentClosed.store(false, moRelaxed)
   inputLines.open()
   var inputThread: Thread[void]
   createThread(inputThread, feedInput)
   let firstLine = inputLines.recv()
+  if firstLine == ParentEofSentinel or parentClosed.load(moAcquire):
+    return 130
   if firstLine.strip().len == 0: return 1
   let request = jsonTo(parseJson(firstLine), SubagentRequest)
   if request.task.len == 0 or request.task.len > SubagentMaxTaskBytes or request.agentDir.len == 0:
@@ -168,10 +177,11 @@ proc runSubagentWorker*(): int =
 
   var firstRun = true
   var schema = request.outputSchema
-  while true:
+  while not parentClosed.load(moAcquire):
     var task = request.task
     if not firstRun:
       let nextLine = inputLines.recv()
+      if nextLine == ParentEofSentinel or parentClosed.load(moAcquire): break
       if nextLine.strip().len == 0: continue
       let frame = try: parseJson(nextLine)
         except CatchableError: break
@@ -185,11 +195,14 @@ proc runSubagentWorker*(): int =
     firstRun = false
 
     let abort = newAbortFlag()
+    abort.aborted = parentClosed.load(moAcquire)
     let started = getMonoTime()
     let timeoutSeconds = if request.timeoutSeconds > 0: request.timeoutSeconds else: SubagentRunSeconds
     var timedOut = false
     abort.onIdle = proc() =
-      if (getMonoTime() - started).inSeconds >= timeoutSeconds:
+      if parentClosed.load(moAcquire):
+        abort.aborted = true
+      elif (getMonoTime() - started).inSeconds >= timeoutSeconds:
         timedOut = true
         abort.aborted = true
     var turns = 0
@@ -201,6 +214,9 @@ proc runSubagentWorker*(): int =
         of aekAssistantEnd:
           sendFrame(%*{"type": "usage", "turns": turns, "usage": toJson(sm.totalUsage)})
         else: discard)
+    abort.onIdle = nil
+    if parentClosed.load(moAcquire):
+      break
 
     var outputText = clip(collectText(reply.assistantBlocks))
     var structured: JsonNode = newJNull()
@@ -252,5 +268,5 @@ proc runSubagentWorker*(): int =
       usage = sm.totalUsage,
       sessionId = sm.id,
       sessionPath = sm.filePath))
-  # Keep stdout/stderr pipes open until the parent closes them or exits.
-  0
+  # Return cleanly so defer blocks close sandbox scratch, session locks, and nested workers.
+  if parentClosed.load(moAcquire): 130 else: 0
