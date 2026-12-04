@@ -65,3 +65,6 @@ suite "Embedding SDK":
 
     first.close()
     first.close()
+    first.interrupt()
+    expect IOError:
+      discard first.prompt("after close")

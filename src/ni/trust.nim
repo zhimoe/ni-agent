@@ -29,6 +29,12 @@ type
 
   CommandSandboxProc* = proc(exe: string, args: seq[string], cwd: string): tuple[exe: string, args: seq[string]] {.closure.}
 
+  PermissionRuleDecision* = enum
+    prdNone = "none"
+    prdAllow = "allow"
+    prdAsk = "ask"
+    prdDeny = "deny"
+
   SecurityPolicy* = ref object
     cwd*: string
     agentDir*: string
@@ -39,6 +45,7 @@ type
     sandboxTempDir*: string
     sandboxWrap*: CommandSandboxProc
     workspaceReadsOnly*: bool
+    rules*: PermissionRules
 
 proc canonicalKey*(p: string): string =
   ## Normalize a directory or file path for trust comparisons (case-insensitive on Windows).
@@ -98,6 +105,111 @@ proc isPathWithinDir*(baseDir, candidatePath: string): bool =
 proc isSensitivePath*(policy: SecurityPolicy, targetPath: string): tuple[sensitive: bool, reason: string]
 proc askOrDeny(policy: SecurityPolicy, action: PermissionAction, target, reason: string): string
 
+proc globMatchImpl(pattern, text: string, pi, ti: int, isPath: bool): bool =
+  var p = pi
+  var t = ti
+  while p < pattern.len:
+    if pattern[p] == '*':
+      if p + 1 < pattern.len and pattern[p + 1] == '*':
+        while p < pattern.len and pattern[p] == '*':
+          inc p
+        if p == pattern.len:
+          return true
+        for k in t .. text.len:
+          if globMatchImpl(pattern, text, p, k, isPath):
+            return true
+        return false
+      else:
+        inc p
+        if p == pattern.len:
+          return not isPath or ('/' notin text[t .. ^1])
+        for k in t .. text.len:
+          if isPath and k > t and text[k - 1] == '/':
+            break
+          if globMatchImpl(pattern, text, p, k, isPath):
+            return true
+        return false
+    elif pattern[p] == '?':
+      if t >= text.len or (isPath and text[t] == '/'):
+        return false
+      inc p
+      inc t
+    else:
+      if t >= text.len or pattern[p] != text[t]:
+        return false
+      inc p
+      inc t
+  t == text.len
+
+proc matchPermissionRule*(rule, toolKind, target: string, cwd = ""): bool =
+  ## Match rules like `bash(git status*)`, `shell(nimble test*)`, `read(src/**)`, `write(*.md)`, or bare `bash`.
+  let trimmed = rule.strip()
+  if trimmed.len == 0:
+    return false
+  let openParen = trimmed.find('(')
+  var ruleTool = trimmed.toLowerAscii()
+  var pattern = ""
+  var hasPattern = false
+  if openParen > 0 and trimmed.endsWith(")"):
+    ruleTool = trimmed[0 ..< openParen].strip().toLowerAscii()
+    pattern = trimmed[openParen + 1 ..< trimmed.high].strip()
+    hasPattern = true
+
+  let kindLow = toolKind.toLowerAscii()
+  let toolMatch =
+    if ruleTool == "*": true
+    elif ruleTool == kindLow: true
+    elif ruleTool == "shell" and kindLow in ["bash", "powershell"]: true
+    elif ruleTool in ["bash", "powershell"] and kindLow in ["bash", "powershell"]: true
+    else: false
+  if not toolMatch:
+    return false
+  if not hasPattern or pattern == "*" or pattern == "**":
+    return true
+
+  if kindLow in ["bash", "powershell", "shell"]:
+    proc collapseWs(s: string): string =
+      s.strip().splitWhitespace().join(" ")
+    let normCmd = collapseWs(target)
+    let normPat = collapseWs(pattern)
+    when defined(windows):
+      return globMatchImpl(normPat.toLowerAscii(), normCmd.toLowerAscii(), 0, 0, isPath = false)
+    else:
+      return globMatchImpl(normPat, normCmd, 0, 0, isPath = false)
+  else:
+    let normPat = pattern.replace('\\', '/')
+    let normAbs = safeCanonicalPath(target).replace('\\', '/')
+    var candidates = @[normAbs, target.replace('\\', '/')]
+    if cwd.len > 0:
+      let rel = try: relativePath(safeCanonicalPath(target), safeCanonicalPath(cwd)).replace('\\', '/')
+        except CatchableError: ""
+      if rel.len > 0 and not rel.startsWith(".."):
+        candidates.add(rel)
+    for cand in candidates:
+      when defined(windows):
+        if globMatchImpl(normPat.toLowerAscii(), cand.toLowerAscii(), 0, 0, isPath = true):
+          return true
+      else:
+        if globMatchImpl(normPat, cand, 0, 0, isPath = true):
+          return true
+    false
+
+proc evaluatePermissionRules*(policy: SecurityPolicy, toolKind, target: string):
+    tuple[decision: PermissionRuleDecision, matchedRule: string] =
+  ## Evaluate user-scoped permission rules with precedence: deny > ask > allow.
+  if policy.isNil:
+    return (prdNone, "")
+  for r in policy.rules.deny:
+    if matchPermissionRule(r, toolKind, target, policy.cwd):
+      return (prdDeny, r)
+  for r in policy.rules.ask:
+    if matchPermissionRule(r, toolKind, target, policy.cwd):
+      return (prdAsk, r)
+  for r in policy.rules.allow:
+    if matchPermissionRule(r, toolKind, target, policy.cwd):
+      return (prdAllow, r)
+  (prdNone, "")
+
 proc checkFileRead*(policy: SecurityPolicy, path: string): string =
   if policy.isNil:
     return ""
@@ -106,6 +218,14 @@ proc checkFileRead*(policy: SecurityPolicy, path: string): string =
       return "Sandbox only allows file tools to access the workspace: " & path
     if policy.workspaceReadsOnly and policy.isSensitivePath(path).sensitive:
       return "Subagents cannot read sensitive workspace files: " & path
+  let (ruleDec, matchedRule) = policy.evaluatePermissionRules("read", path)
+  case ruleDec
+  of prdDeny:
+    return "Blocked by permission deny rule (" & matchedRule & "): " & path
+  of prdAsk:
+    return policy.askOrDeny(paSensitiveFile, path, "Matched permission ask rule: " & matchedRule)
+  else:
+    discard
   if policy.mode == smStrict:
     let (sens, sensReason) = policy.isSensitivePath(path)
     if sens:
@@ -308,6 +428,11 @@ proc checkFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool
   let sandboxDenial = policy.checkFileRead(targetPath)
   if sandboxDenial.len > 0:
     return sandboxDenial
+  let toolKind = if isEdit: "edit" else: "write"
+  let (ruleDec, matchedRule) = policy.evaluatePermissionRules(toolKind, targetPath)
+  if ruleDec == prdDeny:
+    return "Blocked by permission deny rule (" & matchedRule & "): " & targetPath
+
   let (sens, sensReason) = policy.isSensitivePath(targetPath)
   if sens:
     return policy.askOrDeny(paSensitiveFile, targetPath, sensReason)
@@ -319,7 +444,11 @@ proc checkFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool
       "Target path is outside workspace root (" & policy.cwd & ")"
     )
 
-  if policy.mode == smStrict:
+  if ruleDec == prdAsk:
+    let act = if isEdit: paFileEdit else: paFileWrite
+    return policy.askOrDeny(act, targetPath, "Matched permission ask rule: " & matchedRule)
+
+  if policy.mode == smStrict and ruleDec != prdAllow:
     let act = if isEdit: paFileEdit else: paFileWrite
     return policy.askOrDeny(act, targetPath, "Strict mode requires confirmation for file modifications")
 
@@ -407,9 +536,16 @@ proc checkShellExecution*(policy: SecurityPolicy, command: string): string =
   ## Return "" when executing shell command is allowed, or an error description when denied.
   if policy.isNil:
     return ""
+  let (ruleDec, matchedRule) = policy.evaluatePermissionRules("bash", command)
+  if ruleDec == prdDeny:
+    return "Blocked by permission deny rule (" & matchedRule & ")"
   let (isDang, why) = classifyDangerousCommand(command)
   if isDang:
     return policy.askOrDeny(paShellCommand, command, why)
+  if ruleDec == prdAsk:
+    return policy.askOrDeny(paShellCommand, command, "Matched permission ask rule: " & matchedRule)
+  if ruleDec == prdAllow:
+    return ""
   if policy.mode == smStrict:
     return policy.askOrDeny(paShellCommand, command, "Strict mode requires confirmation for shell execution")
   ""

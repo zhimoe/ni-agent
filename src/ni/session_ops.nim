@@ -186,6 +186,13 @@ proc opSetSessionName*(rt: AgentRuntime, name: string): SessionOpResult[string] 
       return opErr[string](soekIoError, e.msg)
   opOk(cleaned)
 
+proc opSetPlanMode*(rt: AgentRuntime, enabled: bool): SessionOpResult[bool] =
+  if enabled:
+    rt.enterPlanMode()
+  else:
+    rt.exitPlanMode()
+  opOk(rt.planMode)
+
 proc opGetMessages*(rt: AgentRuntime, includeSystem = false): JsonNode =
   let (msgs, _, _) = rt.session.buildActiveContext()
   result = newJArray()

@@ -246,3 +246,46 @@ suite "Config, Auth, Models, and Trust Security":
       let res = execCmdEx(quoteShellCommand(@[exe] & args))
       check res.exitCode != 0
       check "TOP_SECRET_HOME_PROBE" notin res.output
+
+  test "Fine-grained allow/ask/deny permission rules enforce precedence and stay user-scoped":
+    let root = makeTempTestDir("perm_rules")
+    defer: removeDir(root)
+    let agentDir = root / "agent"
+    let ws = root / "ws"
+    createDir(agentDir)
+    createDir(ws / ".pi")
+    createDir(ws / "docs")
+    writeFile(agentDir / "settings.json", """{
+      "securityMode": "strict",
+      "permissions": {
+        "allow": ["bash(git status*)", "write(docs/**)"],
+        "ask": ["bash(git push*)"],
+        "deny": ["bash(git push --force*)", "read(**/*.secret)"]
+      }
+    }""")
+    # Project settings must NOT be able to inject allow rules even when trusted.
+    writeFile(ws / ".pi" / "settings.json", """{
+      "permissions": {
+        "allow": ["bash(*)"]
+      }
+    }""")
+    let cfg = loadConfigBundle(ws, agentDir, projectTrusted = true, loadContext = false)
+    check cfg.settings.permissions.allow == @["bash(git status*)", "write(docs/**)"]
+    check cfg.settings.permissions.deny == @["bash(git push --force*)", "read(**/*.secret)"]
+
+    let policy = newSecurityPolicy(ws, agentDir, cfg.settings.securityMode)
+    policy.rules = cfg.settings.permissions
+
+    # Allowed command skips smStrict prompt; unmatched command still blocked in non-interactive strict mode.
+    check policy.checkShellExecution("git status -s").len == 0
+    check policy.checkShellExecution("echo hello").len > 0
+    # Deny overrides ask and allow.
+    check "deny rule" in policy.checkShellExecution("git push --force origin main")
+    check "ask rule" in policy.checkShellExecution("git push origin main")
+    # Path rules for write & read.
+    check policy.checkFileMutation(ws / "docs" / "guide.md", isEdit = false).len == 0
+    check policy.checkFileMutation(ws / "src.nim", isEdit = false).len > 0
+    check "deny rule" in policy.checkFileRead(ws / "db.secret")
+    # Sensitive credential files remain protected even under broad allow.
+    policy.rules.allow.add("read(**)")
+    check policy.checkFileRead(agentDir / "auth.json").len > 0

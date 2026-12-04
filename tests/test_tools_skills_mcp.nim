@@ -1,7 +1,7 @@
 # Unit and live subprocess integration tests for built-in tools, Agent Skills, MCP (stdio + HTTP SSE), and clipboard helpers.
 
 import std/[json, options, os, sets, strutils, tables, unittest]
-import ../src/ni/[types, config, trust, tools, skills, mcp, terminal_io]
+import ../src/ni/[types, config, trust, tools, skills, mcp, terminal_io, lsp, doctor]
 when defined(macosx) or defined(linux):
   import ../src/ni/sandbox
 
@@ -332,3 +332,101 @@ for raw in sys.stdin:
     check blocks.len == 2
     check blocks[0] == "echo 123"
     check blocks[1] == "ls -la"
+
+  test "ni doctor checks, shell completions, and stdio LSP diagnostics client":
+    let tmp = getTempDir() / ("ni_doctor_lsp_" & $nowUnixMs())
+    let ws = tmp / "ws"
+    let agentDir = tmp / "agent"
+    createDir(ws)
+    createDir(agentDir)
+    defer: removeDir(tmp)
+
+    # 1. Doctor checks produce structured JSON with core sections
+    let checks = runDoctorChecks(ws, agentDir, projectTrusted = false, checkMcp = false)
+    let reportJson = doctorChecksToJson(checks)
+    check reportJson.hasKey("checks")
+    check reportJson["checks"].len >= 6
+    check "ni doctor" in formatDoctorReport(checks)
+
+    # 2. Shell completions for bash, zsh, and fish
+    for sh in ["bash", "zsh", "fish"]:
+      let script = generateShellCompletions(sh)
+      check script.len > 100
+      check "doctor" in script
+      check "completions" in script
+      check "output-schema" in script
+      check "max-cost" in script
+
+    # 3. Lightweight stdio LSP client against a mock Python LSP server
+    let pyExe = if findExe("python3").len > 0: findExe("python3") else: findExe("python")
+    if pyExe.len > 0:
+      let mockLsp = tmp / "mock_lsp.py"
+      writeFile(mockLsp, """
+import json, sys
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b'\r\n', b'\n'):
+            break
+        k, _, v = line.decode('utf-8').partition(':')
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get('content-length', '0'))
+    if n <= 0:
+        return None
+    body = sys.stdin.buffer.read(n)
+    return json.loads(body.decode('utf-8'))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode('ascii') + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get('method')
+    if m == 'initialize':
+        send_msg({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'capabilities': {}}})
+    elif m == 'textDocument/didOpen':
+        uri = msg['params']['textDocument']['uri']
+        send_msg({
+            'jsonrpc': '2.0',
+            'method': 'textDocument/publishDiagnostics',
+            'params': {
+                'uri': uri,
+                'diagnostics': [{
+                    'range': {'start': {'line': 2, 'character': 4}, 'end': {'line': 2, 'character': 9}},
+                    'severity': 1,
+                    'source': 'mock-lsp',
+                    'message': 'undefined identifier foo'
+                }]
+            }
+        })
+    elif m == 'shutdown':
+        send_msg({'jsonrpc': '2.0', 'id': msg['id'], 'result': None})
+    elif m == 'exit':
+        break
+""")
+      var lspCfg = LspSettings(enabled: true, timeoutMs: 3000, servers: initOrderedTable[string, LspServerConfig]())
+      lspCfg.servers["mock"] = LspServerConfig(
+        command: pyExe,
+        args: @[mockLsp],
+        extensions: @[".demo"],
+        languageId: "demo",
+        timeoutMs: 3000
+      )
+      let mgr = newLspManager(ws, lspCfg)
+      defer: mgr.closeAll()
+      let demoFile = ws / "sample.demo"
+      writeFile(demoFile, "line1\nline2\n    foo()\n")
+      let diags = mgr.notifyAndCollectDiagnostics(demoFile, readFile(demoFile))
+      check diags.len == 1
+      check diags[0].line == 3
+      check diags[0].col == 5
+      check diags[0].severity == "error"
+      check "undefined identifier foo" in formatLspDiagnostics(diags)

@@ -57,6 +57,7 @@ proc buildRuntimeBundle*(opts: RuntimeBuildOptions, session: SessionManager,
     applyConfigOverrides(effectiveCfg, opts)
   let security = newSecurityPolicy(effectiveCfg.cwd, effectiveCfg.agentDir,
     effectiveCfg.settings.securityMode, opts.securityPrompt)
+  security.rules = effectiveCfg.settings.permissions
   var sandboxConfigured = false
   var mcpManager: McpManager = nil
   var rt: AgentRuntime = nil

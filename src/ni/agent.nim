@@ -1,13 +1,14 @@
 # Core multi-turn Agent runtime: @file expansion, context compaction, streaming LLM turns, and tool execution loop.
 
-import std/[algorithm, base64, hashes, json, locks, monotimes, options, os, strutils, tables, times]
+import std/[algorithm, atomics, base64, hashes, json, locks, monotimes, options, os, sets, strutils, tables, times]
 import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, subagents,
           subagent_profiles, loopguard, file_snapshots, utf8, taint, hooks, goal,
-          workspace_diff, jsonschema, redaction]
+          workspace_diff, jsonschema, redaction, lsp]
 
 const MaxAgentTurnsPerRun* = 64
 const EmptyReplyNudge* = "Continue the task. Your previous reply was empty; if the work is complete, briefly confirm what changed."
 const ParallelReadOnlyTools* = ["read", "ls", "find", "grep"]
+const PlanReadOnlyTools* = ["read", "grep", "find", "ls", "ask_question", "tool_search", "list_mcp_resources", "read_mcp_resource"]
 const MaxParallelReadTools* = 8
 
 type
@@ -100,6 +101,7 @@ type
     totalUsage*: Usage
     autoCompactionEnabled*: bool
     oauthBacked*: bool
+    planMode*: bool
     model*: ModelConfig
     thinkingLevel*: ThinkingLevel
 
@@ -124,6 +126,13 @@ type
     cliAppendPrompts*: seq[string]
     askQuestion*: AskQuestionCallback
     maxTurnsPerRun*: Positive
+    maxCostUsd*: float
+    timeoutSeconds*: int
+    planMode*: bool
+    lastPlanText*: string
+    prePlanActiveTools: HashSet[string]
+    prePlanWorkspaceReadsOnly: bool
+    lspManager*: LspManager
     steeringQueue*: seq[QueuedPrompt]
     followUpQueue*: seq[QueuedPrompt]
     steeringMode*: QueueMode
@@ -428,7 +437,7 @@ proc runGoalCheck*(rt: AgentRuntime, onEvent: AgentEventCallback = nil,
       redactToolText(result.error, rt.cfg.settings.safety)))
 
 proc runtimeSystemPrompt*(rt: AgentRuntime): string =
-  buildSystemPrompt(PromptBuildInput(
+  result = buildSystemPrompt(PromptBuildInput(
     cwd: rt.cfg.cwd,
     customSystemPrompt: rt.cfg.customSystemPrompt,
     appendSystemPrompt: rt.cfg.appendSystemPrompt,
@@ -438,6 +447,38 @@ proc runtimeSystemPrompt*(rt: AgentRuntime): string =
     skills: rt.skills,
     mcpManager: rt.mcpManager
   ))
+  if rt.planMode:
+    result.add("\n\n## Plan Mode (Read-Only)\n" &
+      "You are currently in read-only Plan Mode. Do NOT attempt to edit files or run mutating commands. " &
+      "Inspect the codebase using read-only tools and output a concise, actionable Markdown implementation plan " &
+      "covering: (1) Goal & Scope, (2) Exact Files & Changes, (3) Risks & Edge Cases, and (4) Verification Plan.")
+
+proc enterPlanMode*(rt: AgentRuntime) =
+  ## Lock the runtime to read-only exploration tools for planning.
+  if rt.isNil or rt.planMode:
+    return
+  rt.planMode = true
+  rt.prePlanActiveTools = rt.toolRegistry.activeNames
+  var allowed = initHashSet[string]()
+  for name in rt.toolRegistry.activeNames:
+    if name in PlanReadOnlyTools:
+      allowed.incl(name)
+  rt.toolRegistry.activeNames = allowed
+  if not rt.security.isNil:
+    rt.prePlanWorkspaceReadsOnly = rt.security.workspaceReadsOnly
+    rt.security.workspaceReadsOnly = true
+  rt.refreshStatusSnapshot()
+
+proc exitPlanMode*(rt: AgentRuntime) =
+  ## Restore active tools and security policy after leaving Plan Mode.
+  if rt.isNil or not rt.planMode:
+    return
+  rt.planMode = false
+  rt.toolRegistry.activeNames = rt.prePlanActiveTools
+  rt.prePlanActiveTools.clear()
+  if not rt.security.isNil:
+    rt.security.workspaceReadsOnly = rt.prePlanWorkspaceReadsOnly
+  rt.refreshStatusSnapshot()
 
 proc promptIdentityHash*(rt: AgentRuntime): string =
   ## Hash everything that forms the provider cache prefix: system prompt and
@@ -652,6 +693,9 @@ proc newAgentRuntime*(
   result.subagentProfileDiagnostics = discoveredProfiles.diagnostics
   result.maxAgentDepth = SubagentMaxDepth
   result.goalStore = openGoalStore(session)
+  if not security.isNil and security.rules.allow.len == 0 and security.rules.ask.len == 0 and security.rules.deny.len == 0:
+    security.rules = cfg.settings.permissions
+  result.lspManager = newLspManager(cfg.cwd, cfg.settings.lsp, security)
   result.restoreSessionState(keepModel, keepThinking)
 
 proc close*(rt: AgentRuntime) =
@@ -660,6 +704,8 @@ proc close*(rt: AgentRuntime) =
     return
   rt.locksClosed = true
   rt.askQuestion = nil
+  if not rt.lspManager.isNil:
+    rt.lspManager.closeAll()
   if not rt.security.isNil:
     rt.security.prompt = nil
   deinitLock(rt.queueLock)
@@ -688,6 +734,7 @@ proc refreshStatusSnapshot*(rt: AgentRuntime) =
     totalUsage: rt.session.totalUsage,
     autoCompactionEnabled: (not rt.cfg.isNil and rt.cfg.settings.compaction.enabled),
     oauthBacked: oauthBacked,
+    planMode: rt.planMode,
     model: rt.currentModel,
     thinkingLevel: rt.thinkingLevel
   )
@@ -861,11 +908,21 @@ proc prepareSubagent(rt: AgentRuntime, profile: AgentProfile,
     else:
       result.contextMessages = arr
 
-proc makePoolIdleCallback(previousIdle: AbortIdleCallback, pool: SubagentManager): AbortIdleCallback =
+proc makeRunIdleCallback(
+  previousIdle: AbortIdleCallback,
+  pool: SubagentManager,
+  hasDeadline: bool,
+  deadline: MonoTime,
+  timedOutFlag: ref Atomic[bool]
+): AbortIdleCallback =
   proc(): bool =
     if not previousIdle.isNil and previousIdle():
       return true
-    pool.poll()
+    if hasDeadline and getMonoTime() >= deadline:
+      timedOutFlag[].store(true, moRelease)
+      return true
+    if not pool.isNil:
+      pool.poll()
     false
 
 proc runPrompt*(
@@ -880,6 +937,12 @@ proc runPrompt*(
   ## Submit a user prompt and run the agent tool-calling loop to completion.
   let turnAbort = if abort.isNil: newAbortFlag() else: abort
   let previousIdle = turnAbort.onIdle
+  let runStarted = getMonoTime()
+  let hasDeadline = rt.timeoutSeconds > 0
+  let runDeadline = if hasDeadline: runStarted + initDuration(seconds = rt.timeoutSeconds) else: runStarted
+  let timedOutFlag = new(Atomic[bool])
+  timedOutFlag[].store(false, moRelaxed)
+  let costBefore = rt.session.totalUsage.costTotal
   var pool: SubagentManager = nil
   if rt.subagentsEnabled:
     if rt.subagentManager.isNil:
@@ -887,8 +950,8 @@ proc runPrompt*(
         rt.cfg.settings.safety)
     pool = rt.subagentManager
     pool.beginRun()
-  if not pool.isNil:
-    turnAbort.onIdle = makePoolIdleCallback(previousIdle, pool)
+  if not pool.isNil or hasDeadline:
+    turnAbort.onIdle = makeRunIdleCallback(previousIdle, pool, hasDeadline, runDeadline, timedOutFlag)
   defer: turnAbort.onIdle = previousIdle
   rt.refreshStatusSnapshot()
   if not pool.isNil:
@@ -980,8 +1043,23 @@ proc runPrompt*(
     abortAfter: rt.cfg.settings.loopDetection.abortAfter))
 
   while true:
+    if hasDeadline and getMonoTime() >= runDeadline:
+      timedOutFlag[].store(true, moRelease)
+      turnAbort.aborted = true
+    if timedOutFlag[].load(moAcquire):
+      lastAssistant.stopReason = srTimeout
+      lastAssistant.errorMessage = "Run exceeded timeout of " & $rt.timeoutSeconds & "s"
+      break
     if turnAbort.aborted:
       lastAssistant.stopReason = srAborted
+      break
+    if rt.maxCostUsd > 0.0 and (rt.session.totalUsage.costTotal - costBefore) >= rt.maxCostUsd:
+      lastAssistant.stopReason = srBudgetLimit
+      lastAssistant.errorMessage = "Run exceeded cost budget ($" &
+        formatFloat(rt.session.totalUsage.costTotal - costBefore, ffDecimal, 4) & " / $" &
+        formatFloat(rt.maxCostUsd, ffDecimal, 4) & ")"
+      if not onEvent.isNil:
+        onEvent(AgentEvent(kind: aekNotice, text: lastAssistant.errorMessage))
       break
     if turns >= rt.maxTurnsPerRun:
       lastAssistant.stopReason = srTurnLimit
@@ -1029,6 +1107,8 @@ proc runPrompt*(
     let txt = collectText(assistantMsg.assistantBlocks)
     if txt.strip().len > 0:
       rt.lastAssistantText = txt
+      if rt.planMode:
+        rt.lastPlanText = txt
 
     # Persist assistant turn unless completely empty error
     let assistantEntryId = if assistantMsg.assistantBlocks.len > 0 or assistantMsg.stopReason == srError:
@@ -1248,6 +1328,19 @@ proc runPrompt*(
       if outp.diff.len > 0:
         rt.lastDiff = outp.diff
 
+      if toolRan and outp.mutations.len > 0 and not rt.lspManager.isNil and rt.cfg.settings.lsp.enabled:
+        var allDiags: seq[LspDiagnostic] = @[]
+        for mut in outp.mutations:
+          if mut.after.isSome and isPathWithinDir(rt.cfg.cwd, mut.path):
+            let ds = rt.lspManager.notifyAndCollectDiagnostics(mut.path, mut.after.get)
+            for d in ds:
+              allDiags.add(d)
+        if allDiags.len > 0:
+          let formatted = redactToolText(formatLspDiagnostics(allDiags), rt.cfg.settings.safety)
+          outp.content.add(textBlock(formatted))
+          if not onEvent.isNil:
+            onEvent(AgentEvent(kind: aekNotice, text: "[lsp] " & $allDiags.len & " diagnostic(s) reported"))
+
       if not onEvent.isNil:
         onEvent(AgentEvent(kind: aekToolEnd, endToolCallId: tc.id, endToolName: tc.name, toolOutput: outp,
           toolDurationMs: durationMs))
@@ -1427,8 +1520,18 @@ proc runPrompt*(
         loopGuard.reset()
         emptyReplyRetries = 0
 
-  if turnAbort.aborted:
+  if timedOutFlag[].load(moAcquire):
+    lastAssistant.stopReason = srTimeout
+    if lastAssistant.errorMessage.len == 0:
+      lastAssistant.errorMessage = "Run exceeded timeout of " & $rt.timeoutSeconds & "s"
+  elif turnAbort.aborted:
     lastAssistant.stopReason = srAborted
+  elif rt.maxCostUsd > 0.0 and (rt.session.totalUsage.costTotal - costBefore) >= rt.maxCostUsd and
+      lastAssistant.stopReason == srStop:
+    lastAssistant.stopReason = srBudgetLimit
+    lastAssistant.errorMessage = "Run exceeded cost budget ($" &
+      formatFloat(rt.session.totalUsage.costTotal - costBefore, ffDecimal, 4) & " / $" &
+      formatFloat(rt.maxCostUsd, ffDecimal, 4) & ")"
   if not pool.isNil:
     pool.endRun(keepForeground = lastAssistant.stopReason notin {srAborted, srError})
     let subUsage = pool.drainUnreportedUsage()

@@ -1,11 +1,21 @@
 # Fixed-layout transcript viewport: in-app scrollback, pinned message headers, and full-screen composition for the alternate-buffer TUI.
 
-import std/strutils
+import std/[options, strutils]
 import ./[editor, terminal_io]
 
-const DefaultMaxTranscriptLines* = 20_000
+const
+  DefaultMaxTranscriptLines* = 20_000
+  MaxCollapsibleBlocks* = 64
 
 type
+  CollapsibleBlock* = object
+    id*: string
+    startLine*: int
+    currentLen*: int
+    segIdx*: int
+    collapsedLines*: seq[string]
+    expandedLines*: seq[string]
+    expanded*: bool
   SegmentKind* = enum
     segUser = "you"
     segAssistant = "assistant"
@@ -35,6 +45,7 @@ type
     maxLines*: int
     prunedLines*: int
     prunedSegments*: int
+    collapsibleBlocks*: seq[CollapsibleBlock]
 
 proc beginSegment*(t: Transcript, kind: SegmentKind, title = "", entryId = "", prompt = ""): int =
   ## Open a new logical message block; committed rows and the live tail attach to it.
@@ -82,6 +93,16 @@ proc pruneOldLines(t: Transcript) =
     t.tailSeg = max(0, t.tailSeg - keepFromSeg)
 
   t.scrollUp = clamp(t.scrollUp, 0, t.maxScrollUp())
+  var keptBlocks: seq[CollapsibleBlock] = @[]
+  for blk in t.collapsibleBlocks:
+    let shiftedStart = blk.startLine - dropCount
+    let shiftedSeg = blk.segIdx - (if keepFromSeg > 0 and keepFromSeg < t.segments.len + keepFromSeg: keepFromSeg else: 0)
+    if shiftedStart >= 0 and shiftedStart + blk.currentLen <= t.lines.len and shiftedSeg >= 0 and shiftedSeg < t.segments.len:
+      var nb = blk
+      nb.startLine = shiftedStart
+      nb.segIdx = shiftedSeg
+      keptBlocks.add(nb)
+  t.collapsibleBlocks = keptBlocks
 
 proc addLines*(t: Transcript, newLines: openArray[string]) =
   ## Commit permanent transcript rows into the current segment, keeping a scrolled-up view anchored.
@@ -94,6 +115,78 @@ proc addLines*(t: Transcript, newLines: openArray[string]) =
     t.lines.add(line)
     t.lineSeg.add(seg)
   t.pruneOldLines()
+
+proc addCollapsibleBlock*(t: Transcript, id: string, collapsedLines, expandedLines: seq[string]) =
+  ## Append a collapsible block (starting collapsed) into the current segment.
+  if collapsedLines.len == 0:
+    return
+  let seg = t.segments.high
+  let startAt = t.lines.len
+  t.addLines(collapsedLines)
+  if startAt < t.lines.len:
+    t.collapsibleBlocks.add(CollapsibleBlock(
+      id: id,
+      startLine: startAt,
+      currentLen: collapsedLines.len,
+      segIdx: seg,
+      collapsedLines: collapsedLines,
+      expandedLines: expandedLines,
+      expanded: false
+    ))
+    if t.collapsibleBlocks.len > MaxCollapsibleBlocks:
+      t.collapsibleBlocks.delete(0)
+
+proc toggleCollapsibleBlock*(t: Transcript, idx = -1, setExpanded = none(bool)): bool =
+  ## Toggle or set expansion state of a stored collapsible block (-1 = latest).
+  if t.collapsibleBlocks.len == 0:
+    return false
+  let targetIdx = if idx < 0: t.collapsibleBlocks.high else: idx
+  if targetIdx < 0 or targetIdx >= t.collapsibleBlocks.len:
+    return false
+  let blk = t.collapsibleBlocks[targetIdx]
+  let wantExpanded = if setExpanded.isSome: setExpanded.get else: not blk.expanded
+  if wantExpanded == blk.expanded:
+    return false
+  if blk.startLine < 0 or blk.startLine + blk.currentLen > t.lines.len:
+    return false
+  let replacement = if wantExpanded: blk.expandedLines else: blk.collapsedLines
+  let delta = replacement.len - blk.currentLen
+  let afterIdx = blk.startLine + blk.currentLen
+
+  var newLines = newSeqOfCap[string](t.lines.len + delta)
+  var newLineSeg = newSeqOfCap[int](t.lineSeg.len + delta)
+  for i in 0 ..< blk.startLine:
+    newLines.add(t.lines[i])
+    newLineSeg.add(t.lineSeg[i])
+  for line in replacement:
+    newLines.add(line)
+    newLineSeg.add(blk.segIdx)
+  for i in afterIdx ..< t.lines.len:
+    newLines.add(t.lines[i])
+    newLineSeg.add(t.lineSeg[i])
+  t.lines = newLines
+  t.lineSeg = newLineSeg
+
+  for sIdx in 0 ..< t.segStart.len:
+    if t.segStart[sIdx] >= afterIdx:
+      t.segStart[sIdx] = max(0, t.segStart[sIdx] + delta)
+
+  t.collapsibleBlocks[targetIdx].expanded = wantExpanded
+  t.collapsibleBlocks[targetIdx].currentLen = replacement.len
+  for bIdx in targetIdx + 1 ..< t.collapsibleBlocks.len:
+    t.collapsibleBlocks[bIdx].startLine += delta
+
+  if t.scrollUp > 0:
+    t.scrollUp = clamp(t.scrollUp + delta, 0, t.maxScrollUp())
+  else:
+    t.scrollUp = clamp(t.scrollUp, 0, t.maxScrollUp())
+  true
+
+proc toggleAllCollapsibleBlocks*(t: Transcript, expandAll: bool): int =
+  ## Expand or collapse all stored collapsible blocks; returns count changed.
+  for i in countdown(t.collapsibleBlocks.high, 0):
+    if t.toggleCollapsibleBlock(i, some(expandAll)):
+      inc result
 
 proc setTail*(t: Transcript, tailLines: openArray[string]) =
   ## Replace the live tail rows of the current segment without moving a scrolled-up view.

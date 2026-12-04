@@ -48,8 +48,13 @@ Ni reads configuration from `~/.pi/agent` by default (`%USERPROFILE%\.pi\agent` 
 # Interactive session with explicit model & reasoning effort
 ./ni -m anthropic/claude-sonnet-4-6:high
 
-# One-shot prompt referencing a workspace file
+# One-shot prompt referencing a workspace file, or validated JSON output with cost/time budgets
 ./ni -p "Summarize @src/ni/agent.nim"
+./ni -p "Return repo stats" --output-schema schema.json --output-file out.json --max-cost 0.50 --timeout 120
+
+# Environment diagnostics & shell autocompletion
+./ni doctor
+./ni completions zsh > ~/.zsh/completions/_ni
 
 # Structured JSONL stream or bidirectional RPC
 ./ni --mode json "List files in src/"
@@ -88,6 +93,8 @@ Verify an extracted package with `./ni --version` (`.\ni.exe --version` in Power
 - **Unicode-Accurate Layout:** Unified grapheme-cluster display width across `visibleWidth`, `truncateVisible`, `wrapAnsiText`, and mouse cell selection (CJK, combining marks, ZWJ sequences, skin-tone modifiers, `FE0F`, and flags).
 - **Streaming Markdown & Diffs:** Incremental Markdown, syntax-highlighted code blocks, GFM tables, and unified diffs without dropping mid-stream content in fullscreen mode.
 - **Rich Multiline Editor:** History search (`Ctrl+R`), slash-command & symlink-safe `@file` completion, `$VISUAL`/`$EDITOR` editing (`Ctrl+G`) via `0600` temporary files, bracketed paste collapsing, live steering (`Enter`), follow-up queueing (`Alt+Enter` / `Ctrl+Q` on Windows, configurable via `app.message.followUp` in `~/.pi/agent/keybindings.json`), and interrupt-without-losing-draft (`Esc`).
+- **Plan Mode, Review, Collapsible Logs & Clipboard Images:** Use `/plan [task|approve|off]` to lock read-only tools while drafting and approving a plan before execution; `/review [base-ref]` for read-only diff review; `Ctrl+O` / `/expand` to toggle truncated tool outputs; and `Ctrl+V` / `/paste` to attach PNG screenshots from the OS clipboard.
+- **Optional Post-Edit LSP Diagnostics:** Enable `"lsp": {"enabled": true}` in `~/.pi/agent/settings.json` to lazily start configured/detected stdio language servers (`nimlangserver`, `typescript-language-server`, `pyright-langserver`, `gopls`, `rust-analyzer`) and feed post-edit compiler/type diagnostics back to the model.
 - **Local Commands & Copy:** `!cmd` runs a shell command and attaches its output to context; `!!cmd` runs locally only. Use `/diff`, `/search [query]`, `/copy`, or fullscreen mouse drag-to-copy.
 - **Herdr Integration:** Automatically registers live agent status (idle, working, waiting for decision) in [Herdr](https://herdr.dev/tui/docs/configuration/#custom-command-keybindings). Optional launch keybinding in `~/.config/herdr/config.toml`:
 
@@ -101,7 +108,7 @@ command = "ni"
 
 ### 3. Security Boundaries, OS Sandboxing & Transcript Safety
 
-- **Tool & Security Modes:** Limit tools via `--tools read,grep,find,ls` or `--no-tools`. Under `--security strict`, sensitive file reads (e.g., `auth.json`, `.env`, `~/.ssh/id_rsa`) require explicit approval even when OS sandboxing is off, and command risk classification normalizes quotes, escapes, and split flags.
+- **Tool & Security Modes:** Limit tools via `--tools read,grep,find,ls` or `--no-tools`. Under `--security strict`, sensitive file reads (e.g., `auth.json`, `.env`, `~/.ssh/id_rsa`) require explicit approval even when OS sandboxing is off, and command risk classification normalizes quotes, escapes, and split flags. User-scoped `"permissions": {"allow": [...], "ask": [...], "deny": [...]}` rules support glob matching (`bash(git status*)`, `write(docs/**)`, `read(**/*.secret)`) with `deny > ask > allow` precedence.
 - **OS Process Sandbox (`--sandbox read-only` | `--sandbox workspace-write`):**
   - **macOS (Seatbelt):** Denies `$HOME` reads broadly and denies all network access; selectively permits the workspace, private scratch directory, and read-only toolchain paths while explicitly blocking `agentDir`, `.ssh`, `.aws`, `.kube`, `.gnupg`, `.netrc`, and `.git/hooks`/`config` writes.
   - **Linux (`bubblewrap`):** Fails closed with strict `--unshare-user --unshare-ipc --unshare-pid --unshare-net`, masks `$HOME` behind a read-only tmpfs, and selectively binds only the workspace, scratch, and toolchain directories.
@@ -188,6 +195,9 @@ Print (`-p`) and JSONL (`--mode json`) runs return deterministic exit codes (als
 | `1` | Error |
 | `2` | Model output truncated (`length`) |
 | `3` | Reached `--max-turns` limit |
+| `4` | Reached `--max-cost` USD budget limit |
+| `5` | Reached `--timeout` wall-clock limit |
+| `6` | Final output failed `--output-schema` validation |
 | `130` | Aborted / cancelled |
 
 ---
@@ -195,7 +205,7 @@ Print (`-p`) and JSONL (`--mode json`) runs return deterministic exit codes (als
 ## Testing & Verification
 
 ```sh
-# Build release binary and run full Nim unit & integration test suite (122 tests)
+# Build release binary and run full Nim unit & integration test suite (125 tests)
 nimble test
 
 # Type-check the embedding SDK example

@@ -106,7 +106,8 @@ proc stopReasonAcp(reason: StopReason): string =
   case reason
   of srStop: "end_turn"
   of srLength: "max_tokens"
-  of srTurnLimit: "max_turn_requests"
+  of srTurnLimit, srBudgetLimit, srTimeout: "max_turn_requests"
+  of srSchemaError: "refusal"
   of srAborted: "cancelled"
   of srError: "error"
   of srToolUse: "error"

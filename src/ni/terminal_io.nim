@@ -1,6 +1,8 @@
 # Cross-platform terminal I/O: ANSI/OSC8 styling, Unicode widths, raw keys, bracketed paste, and clipboard.
 
 import std/[base64, options, os, osproc, streams, strutils, terminal, unicode]
+when defined(macosx) or defined(windows):
+  import std/tempfiles
 when defined(windows):
   import std/[monotimes, times, winlean]
 else:
@@ -43,11 +45,13 @@ type
     kkCtrlK
     kkCtrlL
     kkCtrlN
+    kkCtrlO
     kkCtrlP
     kkCtrlQ
     kkCtrlR
     kkCtrlS
     kkCtrlU
+    kkCtrlV
     kkCtrlW
     kkCtrlY
     kkUndo
@@ -1117,11 +1121,13 @@ proc decodeInputKey(first: int): KeyEvent =
   of 12: return KeyEvent(kind: kkCtrlL)
   of 13: return KeyEvent(kind: kkEnter)
   of 14: return KeyEvent(kind: kkCtrlN)
+  of 15: return KeyEvent(kind: kkCtrlO)
   of 16: return KeyEvent(kind: kkCtrlP)
   of 17: return KeyEvent(kind: kkCtrlQ)
   of 18: return KeyEvent(kind: kkCtrlR)
   of 19: return KeyEvent(kind: kkCtrlS)
   of 21: return KeyEvent(kind: kkCtrlU)
+  of 22: return KeyEvent(kind: kkCtrlV)
   of 23: return KeyEvent(kind: kkCtrlW)
   of 25: return KeyEvent(kind: kkCtrlY)
   of 26, 31: return KeyEvent(kind: kkUndo)
@@ -1527,6 +1533,93 @@ proc copyToClipboard*(text: string): tuple[ok: bool, methodUsed: string] =
   if oscSent:
     return (true, "OSC52")
   (false, "unavailable")
+
+proc readClipboardImage*(): tuple[ok: bool, dataBase64: string, mimeType: string, error: string] =
+  ## Read a PNG image from the OS clipboard (macOS, Linux Wayland/X11, Windows) for multimodal prompts.
+  const MaxClipImageBytes = 10 * 1024 * 1024
+
+  proc finalizePngBytes(raw: string): tuple[ok: bool, dataBase64: string, mimeType: string, error: string] =
+    if raw.len < 8:
+      return (false, "", "", "Clipboard does not contain an image.")
+    if raw.len > MaxClipImageBytes:
+      return (false, "", "", "Clipboard image exceeds 10 MB limit.")
+    # Verify PNG magic header (`\x89PNG\r\n\x1a\n`)
+    if not raw.startsWith("\x89PNG\r\n\x1a\n"):
+      return (false, "", "", "Clipboard data is not a valid PNG image.")
+    (true, base64.encode(raw), "image/png", "")
+
+  when defined(macosx):
+    if findExe("pngpaste").len > 0:
+      try:
+        let (outp, code) = execCmdEx(quoteShellCommand([findExe("pngpaste"), "-"]))
+        if code == 0 and outp.len >= 8:
+          return finalizePngBytes(outp)
+      except CatchableError:
+        discard
+    if findExe("osascript").len > 0:
+      let (tmpF, tmpPath) = createTempFile("ni-clip-", ".png")
+      tmpF.close()
+      try:
+        when not defined(windows):
+          try: setFilePermissions(tmpPath, {fpUserRead, fpUserWrite}) except CatchableError: discard
+        let script = "set outPath to POSIX file " & strutils.escape(tmpPath) & "\n" &
+          "try\n" &
+          "  set imgData to the clipboard as «class PNGf»\n" &
+          "  set fh to open for access outPath with write permission\n" &
+          "  set eof fh to 0\n" &
+          "  write imgData to fh\n" &
+          "  close access fh\n" &
+          "  return \"ok\"\n" &
+          "on error\n" &
+          "  return \"no_image\"\n" &
+          "end try"
+        let (outp, code) = execCmdEx(quoteShellCommand([findExe("osascript"), "-e", script]))
+        if code == 0 and outp.strip() == "ok" and fileExists(tmpPath):
+          return finalizePngBytes(readFile(tmpPath))
+      except CatchableError as e:
+        return (false, "", "", "Failed to read macOS clipboard image: " & e.msg)
+      finally:
+        if fileExists(tmpPath):
+          try: removeFile(tmpPath) except CatchableError: discard
+    return (false, "", "", "No PNG image found on macOS clipboard.")
+
+  elif defined(windows):
+    let ps = if findExe("powershell.exe").len > 0: findExe("powershell.exe") else: findExe("powershell")
+    if ps.len == 0:
+      return (false, "", "", "PowerShell is unavailable to read clipboard image.")
+    let (tmpF, tmpPath) = createTempFile("ni-clip-", ".png")
+    tmpF.close()
+    try:
+      let cmd = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; " &
+        "$img = [System.Windows.Forms.Clipboard]::GetImage(); " &
+        "if ($null -eq $img) { exit 2 }; " &
+        "$img.Save('" & tmpPath.replace("'", "''") & "', [System.Drawing.Imaging.ImageFormat]::Png)"
+      let (_, code) = execCmdEx(quoteShellCommand([ps, "-NoProfile", "-STA", "-Command", cmd]))
+      if code == 0 and fileExists(tmpPath):
+        return finalizePngBytes(readFile(tmpPath))
+      return (false, "", "", "No image found on Windows clipboard.")
+    except CatchableError as e:
+      return (false, "", "", "Failed to read Windows clipboard image: " & e.msg)
+    finally:
+      if fileExists(tmpPath):
+        try: removeFile(tmpPath) except CatchableError: discard
+
+  else:
+    if getEnv("WAYLAND_DISPLAY").len > 0 and findExe("wl-paste").len > 0:
+      try:
+        let (outp, code) = execCmdEx(quoteShellCommand([findExe("wl-paste"), "--no-newline", "--type", "image/png"]))
+        if code == 0 and outp.len >= 8:
+          return finalizePngBytes(outp)
+      except CatchableError:
+        discard
+    if findExe("xclip").len > 0:
+      try:
+        let (outp, code) = execCmdEx(quoteShellCommand([findExe("xclip"), "-selection", "clipboard", "-t", "image/png", "-o"]))
+        if code == 0 and outp.len >= 8:
+          return finalizePngBytes(outp)
+      except CatchableError:
+        discard
+    return (false, "", "", "No PNG image found on clipboard (requires wl-paste on Wayland or xclip on X11).")
 
 proc extractCodeBlocks*(markdown: string): seq[string] =
   ## Extract fenced ``` code blocks from an assistant message for `/copy code` or `/copy <N>`.

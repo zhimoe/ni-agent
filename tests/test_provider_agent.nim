@@ -1,8 +1,8 @@
 # Unit and integration tests for LLM providers (SSE streaming, DeepSeek reasoning_content, OpenAI Responses), sessions, and Agent loop.
 
-import std/[json, options, os, strutils, tables, unittest]
+import std/[json, options, os, sets, strutils, tables, unittest]
 import ../src/ni/[types, config, trust, provider, tools, mcp, session, agent, loopguard, file_snapshots, rewind, sha256,
-                 storage_paths, turn_runner]
+                 storage_paths, turn_runner, tui, event_json]
 
 suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
   test "OpenAI Completions SSE streaming with DeepSeek reasoning_content & multi-chunk tool_calls":
@@ -885,3 +885,90 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check gemPlainMsg.stopReason == srStop
     check collectText(gemPlainMsg.assistantBlocks) == "plain gemini ok"
     check gemPlainMsg.usage.totalTokens == 9
+
+  test "Plan Mode restricts tools read-only, and Headless budgets & output-schema enforce exit codes":
+    let tmp = getTempDir() / ("ni_plan_headless_" & $nowUnixMs())
+    let ws = tmp / "ws"
+    let agentDir = tmp / "agent"
+    createDir(ws)
+    createDir(agentDir)
+    defer: removeDir(tmp)
+
+    var nextReply = """{"status":"ok","count":3}"""
+    var nextInputTokens = 1000
+    var nextDelayMs = 0
+    let mockTransport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      if nextDelayMs > 0:
+        for _ in 0 ..< (nextDelayMs div 20):
+          if not abort.isNil and abort.pollAbort():
+            return HttpStreamResponse(statusCode: 200)
+          sleep(20)
+      onLine("data: " & $(%*{"choices": [{"delta": {"content": nextReply}, "finish_reason": "stop"}]}))
+      onLine("data: " & $(%*{"choices": [], "usage": {"prompt_tokens": nextInputTokens, "completion_tokens": 500, "total_tokens": nextInputTokens + 500}}))
+      onLine("data: [DONE]")
+      HttpStreamResponse(statusCode: 200)
+
+    let cfg = loadConfigBundle(ws, agentDir, projectTrusted = false, loadContext = false)
+    let provReg = newProviderRegistry(cfg, mockTransport)
+    let toolReg = newToolRegistry(DefaultBuiltInTools)
+    let mcpMgr = McpManager(servers: initOrderedTable[string, McpServerSession](), diagnostics: @[], workspaceRoot: ws)
+    let sess = newSessionManager(ws, tmp / "sessions", persist = false)
+    defer: sess.close()
+    let sec = newSecurityPolicy(ws, agentDir, smBalanced)
+    var (model, _) = provReg.resolveModel(cfg, "deepseek/deepseek-chat")
+    model.cost = ModelPricing(input: 1000.0, output: 1000.0) # $0.001 per token for deterministic budget test
+
+    let rt = newAgentRuntime(cfg, provReg, toolReg, mcpMgr, @[], sec, sess, model, tlOff, cliApiKey = "test-key")
+    defer: rt.close()
+
+    # 1. Plan Mode narrows active tools to read-only and restores on exit
+    check "write" in rt.toolRegistry.activeNames
+    check "bash" in rt.toolRegistry.activeNames
+    rt.enterPlanMode()
+    check rt.planMode
+    check "read" in rt.toolRegistry.activeNames
+    check "write" notin rt.toolRegistry.activeNames
+    check "bash" notin rt.toolRegistry.activeNames
+    check "Plan Mode (Read-Only)" in rt.runtimeSystemPrompt()
+    rt.exitPlanMode()
+    check not rt.planMode
+    check "write" in rt.toolRegistry.activeNames
+    check "bash" in rt.toolRegistry.activeNames
+
+    # 2. Headless --output-schema valid JSON + --output-file
+    let schemaStr = """{"type":"object","required":["status","count"],"properties":{"status":{"type":"string"},"count":{"type":"integer"}}}"""
+    let outPath = tmp / "result.json"
+    let okCode = runPrintMode(rt, "return json", @[], HeadlessOptions(
+      outputSchemaRaw: schemaStr,
+      outputFile: outPath
+    ))
+    check okCode == 0
+    check fileExists(outPath)
+    let saved = parseJson(readFile(outPath))
+    check saved["status"].getStr() == "ok"
+    check saved["count"].getInt() == 3
+
+    # 3. Headless --output-schema validation failure returns exit code 6
+    nextReply = """{"status":"ok","count":"not-an-int"}"""
+    let badCode = runPrintMode(rt, "return invalid json", @[], HeadlessOptions(
+      outputSchemaRaw: schemaStr
+    ))
+    check badCode == 6
+
+    # 4. Headless --max-cost exceeded returns exit code 4
+    nextReply = "done"
+    let budgetCode = runPrintMode(rt, "expensive call", @[], HeadlessOptions(
+      maxCostUsd: 0.0001
+    ))
+    check budgetCode == 4
+
+    # 5. Headless --timeout exceeded returns exit code 5
+    nextDelayMs = 2500
+    let timeoutCode = runPrintMode(rt, "slow call", @[], HeadlessOptions(
+      timeoutSeconds: 1
+    ))
+    check timeoutCode == 5

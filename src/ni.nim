@@ -1,7 +1,7 @@
 # CLI entry point for `ni` coding agent (`ni`, `ni mcp ...`, `ni auth ...`).
 
 import std/[json, options, os, strutils, tables]
-import ./ni/[types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, acp, serve, sandbox, subagents, subagent_profiles, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info, cli_options]
+import ./ni/[types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, acp, serve, sandbox, subagents, subagent_profiles, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info, cli_options, doctor]
 
 proc printCliHelp() =
   stdout.writeLine("""
@@ -17,12 +17,18 @@ Usage:
   ni checkpoint import <dir> [--force]
   ni mcp <list|add|remove> [options]
   ni auth <login|logout|check> [options]
+  ni doctor [--json] [--check-mcp] [--agent-dir <dir>]
+  ni completions <bash|zsh|fish>
 
 Options:
   -p, --print                      Run prompt once, print final assistant text, and exit
       --mode <text|json|rpc>       Output interface (`text` default, `json` JSONL events, `rpc` headless JSONL RPC)
       --no-alt-screen              Use the terminal's regular scrollback in interactive mode
       --max-turns <N>              Limit agent turns per run (default: 64)
+      --max-cost <USD>             Stop run when total run USD cost reaches this limit (exit code 4)
+      --timeout <seconds>          Wall-clock run timeout in seconds (exit code 5)
+      --output-schema <path|json>  Validate final headless output against a JSON Schema (exit code 6 on mismatch)
+      --output-file <path>         Write final headless output (or validated JSON) atomically to file
       --goal <condition>           Arm a verified completion goal for this run
   -m, --model <pattern>            Select model (`provider/id` or pattern, optional `:thinking` suffix)
       --provider <name>            Select provider (`deepseek`, `anthropic`, `openai`, `google`, or custom ID)
@@ -675,6 +681,44 @@ proc main(): int =
       return runRewindSubcommand(rawArgs[1 .. ^1])
     of "checkpoint":
       return runCheckpointSubcommand(rawArgs[1 .. ^1])
+    of "doctor":
+      var asJson = false
+      var checkMcp = false
+      var agentDirArg = ""
+      var j = 1
+      while j < rawArgs.len:
+        case rawArgs[j]
+        of "--json": asJson = true
+        of "--check-mcp": checkMcp = true
+        of "--agent-dir": agentDirArg = optionValue(rawArgs, j)
+        of "-h", "--help":
+          stdout.writeLine("Usage: ni doctor [--json] [--check-mcp] [--agent-dir <dir>]")
+          return 0
+        else:
+          raise newException(CliArgumentError, "Unknown doctor option: " & rawArgs[j])
+        inc j
+      let cwd = getCurrentDir()
+      let effAgentDir = getAgentDir(agentDirArg)
+      let trusted = lookupSavedTrust(effAgentDir, cwd).get(false)
+      let checks = runDoctorChecks(cwd, effAgentDir, projectTrusted = trusted, checkMcp = checkMcp)
+      if asJson:
+        stdout.writeLine(encodeJsonUtf8(doctorChecksToJson(checks)))
+      else:
+        stdout.writeLine(formatDoctorReport(checks))
+      for c in checks:
+        if c.status == "fail":
+          return 1
+      return 0
+    of "completions":
+      if rawArgs.len < 2 or rawArgs[1] in ["-h", "--help"]:
+        stdout.writeLine("Usage: ni completions <bash|zsh|fish>")
+        return 0
+      try:
+        stdout.write(generateShellCompletions(rawArgs[1]))
+        return 0
+      except ValueError as e:
+        stderr.writeLine("Error: " & e.msg)
+        return 1
     else:
       discard
 
@@ -682,6 +726,10 @@ proc main(): int =
   var outputMode = "text"
   var noAltScreen = false
   var maxTurns: Positive = MaxAgentTurnsPerRun
+  var maxCostUsd = 0.0
+  var timeoutSeconds = 0
+  var outputSchemaRaw = ""
+  var outputFile = ""
   var goalText = ""
   var modelPat = ""
   var providerOv = ""
@@ -750,6 +798,22 @@ proc main(): int =
       if parsed <= 0:
         raise newException(CliArgumentError, "--max-turns expects a positive integer")
       maxTurns = parsed
+    of "--max-cost":
+      let raw = optionValue(rawArgs, i)
+      let parsed = try: parseFloat(raw) except ValueError: -1.0
+      if parsed <= 0.0:
+        raise newException(CliArgumentError, "--max-cost expects a positive USD number")
+      maxCostUsd = parsed
+    of "--timeout":
+      let raw = optionValue(rawArgs, i)
+      let parsed = try: parseInt(raw) except ValueError: 0
+      if parsed <= 0:
+        raise newException(CliArgumentError, "--timeout expects a positive integer (seconds)")
+      timeoutSeconds = parsed
+    of "--output-schema":
+      outputSchemaRaw = optionValue(rawArgs, i)
+    of "--output-file":
+      outputFile = optionValue(rawArgs, i)
     of "--goal":
       goalText = optionValue(rawArgs, i)
     of "-m", "--model":
@@ -989,14 +1053,23 @@ proc main(): int =
   for diagnostic in rt.subagentProfileDiagnostics:
     stderr.writeLine("Warning: " & diagnostic)
 
+  rt.maxCostUsd = maxCostUsd
+  rt.timeoutSeconds = timeoutSeconds
+  let headlessOpts = HeadlessOptions(
+    outputSchemaRaw: outputSchemaRaw,
+    outputFile: outputFile,
+    maxCostUsd: maxCostUsd,
+    timeoutSeconds: timeoutSeconds
+  )
+
   if outputMode == "rpc":
     return runRpcMode(rt)
 
   if outputMode == "json":
-    return runJsonMode(rt, initialPrompt, explicitFiles)
+    return runJsonMode(rt, initialPrompt, explicitFiles, headlessOpts)
 
   if printMode:
-    return runPrintMode(rt, initialPrompt, explicitFiles)
+    return runPrintMode(rt, initialPrompt, explicitFiles, headlessOpts)
 
   runInteractiveRepl(rt, initialPrompt, explicitFiles, noAltScreen = noAltScreen)
 

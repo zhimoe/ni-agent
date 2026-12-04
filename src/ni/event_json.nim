@@ -8,6 +8,9 @@ proc runStopMessage*(msg: AgentMessage, turnLimit: int): string =
   of srStop: ""
   of srLength: "Model response reached its output limit"
   of srTurnLimit: "Agent reached the limit of " & $turnLimit & (if turnLimit == 1: " turn" else: " turns")
+  of srBudgetLimit: (if msg.errorMessage.len > 0: msg.errorMessage else: "Agent reached the run cost budget limit")
+  of srTimeout: (if msg.errorMessage.len > 0: msg.errorMessage else: "Agent run timed out")
+  of srSchemaError: (if msg.errorMessage.len > 0: msg.errorMessage else: "Final output failed --output-schema validation")
   of srAborted: "Run cancelled"
   of srError: (if msg.errorMessage.len > 0: msg.errorMessage else: "Model request failed")
   of srToolUse: "Run ended before the model completed its response"
@@ -18,6 +21,9 @@ proc runExitCode*(reason: StopReason): int =
   of srError, srToolUse: 1
   of srLength: 2
   of srTurnLimit: 3
+  of srBudgetLimit: 4
+  of srTimeout: 5
+  of srSchemaError: 6
   of srAborted: 130
 
 proc writeAgentJson*(record: JsonNode) =

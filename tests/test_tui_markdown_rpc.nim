@@ -1,7 +1,7 @@
 # Comprehensive unit & E2E tests for TUI width/wrapping, InputEditor, Markdown/Syntax renderer, Gemini SSE, Prompt Templates, Fuzzy Edit, Session Tree/Export, and `--mode rpc`.
 
 import std/[json, options, os, osproc, sequtils, streams, strutils, tables, unittest]
-import ../src/ni/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, terminal_io, keybindings, editor, markdown, viewport, tui, session_ops, rewind]
+import ../src/ni/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, terminal_io, keybindings, editor, markdown, viewport, tui, session_ops, rewind, workspace_diff]
 
 proc readRpcOutput(stream: Stream): string =
   ## Windows pipes can return a short read between two JSONL responses.
@@ -1257,3 +1257,24 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     let treeJson = sm.sessionTreeToJson()
     check treeJson.kind == JArray
     check ($treeJson).len > 0
+
+    # Collapsible tool blocks toggle cleanly and preserve transcript segments
+    let ctr = newTranscript()
+    discard ctr.beginSegment(segTool, "bash")
+    ctr.addLines(["  ▸ bash"])
+    let fullOut = @["    line 1", "    line 2", "    line 3", "    line 4", "    line 5", "    line 6", "    line 7"]
+    let collapsedOut = @["    line 1", "    line 2", "    … +5 hidden lines"]
+    ctr.addCollapsibleBlock("tc_1", collapsedOut, fullOut)
+    discard ctr.beginSegment(segAssistant, "Reply")
+    ctr.addLines(["  Done."])
+    check ctr.lines.len == 1 + 3 + 1
+    check ctr.toggleCollapsibleBlock()
+    check ctr.lines.len == 1 + 7 + 1
+    check ctr.lines[ctr.segStart[ctr.segments.high]] == "  Done."
+    check ctr.toggleAllCollapsibleBlocks(expandAll = false) == 1
+    check ctr.lines.len == 1 + 3 + 1
+
+    # readReviewDiff rejects option-injection base refs starting with '-'
+    let revPolicy = newSecurityPolicy(getTempDir(), getTempDir(), smBalanced)
+    expect ValueError:
+      discard readReviewDiff(getTempDir(), revPolicy, "--output=/tmp/evil")

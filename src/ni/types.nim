@@ -21,6 +21,9 @@ type
     srError = "error"
     srAborted = "aborted"
     srTurnLimit = "turnLimit"
+    srBudgetLimit = "budgetLimit"
+    srTimeout = "timeout"
+    srSchemaError = "schemaError"
 
   ContentKind* = enum
     ckText
@@ -513,6 +516,9 @@ proc parseAgentMessage*(node: JsonNode): Option[AgentMessage] =
       of "error": srError
       of "aborted": srAborted
       of "turnLimit": srTurnLimit
+      of "budgetLimit": srBudgetLimit
+      of "timeout": srTimeout
+      of "schemaError": srSchemaError
       else: srStop
     some(AgentMessage(
       role: mrAssistant,

@@ -36,7 +36,7 @@ proc runGit(cwd: string, args: openArray[string]): tuple[output: string, code: i
   let res = runProcessCapture("git", args, cwd, currentEnv(), 30, nil)
   (res.output, res.exitCode)
 
-proc worktreeRootDir(agentDir: string): string =
+proc worktreeRootDir*(agentDir: string): string =
   ## Keep worktrees outside `agentDir` so sandboxed subagents (which forbid
   ## workspaces nested inside `agentDir`) can run in isolated worktrees.
   let base = getTempDir() / "ni-worktrees"

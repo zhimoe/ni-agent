@@ -66,6 +66,23 @@ type
     evidenceBytes*: int
     diffBytes*: int
 
+  PermissionRules* = object
+    allow*: seq[string]
+    ask*: seq[string]
+    deny*: seq[string]
+
+  LspServerConfig* = object
+    command*: string
+    args*: seq[string]
+    extensions*: seq[string]
+    languageId*: string
+    timeoutMs*: int
+
+  LspSettings* = object
+    enabled*: bool
+    timeoutMs*: int
+    servers*: OrderedTable[string, LspServerConfig]
+
   NiSettings* = object
     defaultProvider*: string
     defaultModel*: string
@@ -78,6 +95,8 @@ type
     safety*: SafetySettings
     hooks*: HookSettings
     goal*: GoalSettings
+    permissions*: PermissionRules
+    lsp*: LspSettings
     sessionDir*: string
     compaction*: CompactionSettings
     httpProxy*: string
@@ -353,6 +372,8 @@ proc defaultSettings*(): NiSettings =
     hooks: HookSettings(enabled: true, allowProject: false),
     goal: GoalSettings(enabled: true, maxChecksPerRun: 4, verifierModel: "",
       evidenceBytes: 32 * 1024, diffBytes: 12 * 1024),
+    permissions: PermissionRules(allow: @[], ask: @[], deny: @[]),
+    lsp: LspSettings(enabled: false, timeoutMs: 2500, servers: initOrderedTable[string, LspServerConfig]()),
     sessionDir: "",
     compaction: CompactionSettings(enabled: true, reserveTokens: 16384, keepRecentTokens: 20000),
     httpProxy: "",
@@ -470,6 +491,44 @@ proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUs
       s.goal.evidenceBytes = clamp(goal["evidenceBytes"].getInt(), 4096, 256 * 1024)
     if goal.hasKey("diffBytes") and goal["diffBytes"].kind == JInt:
       s.goal.diffBytes = clamp(goal["diffBytes"].getInt(), 0, 128 * 1024)
+
+  if isUserScope and node.hasKey("permissions") and node["permissions"].kind == JObject:
+    let perms = node["permissions"]
+    proc parseRuleList(arr: JsonNode): seq[string] =
+      if arr.isNil or arr.kind != JArray: return @[]
+      for item in arr.items:
+        if item.kind == JString:
+          let r = item.getStr().strip()
+          if r.len > 0: result.add(r)
+    if perms.hasKey("allow"): s.permissions.allow = parseRuleList(perms["allow"])
+    if perms.hasKey("ask"): s.permissions.ask = parseRuleList(perms["ask"])
+    if perms.hasKey("deny"): s.permissions.deny = parseRuleList(perms["deny"])
+
+  if isUserScope and node.hasKey("lsp") and node["lsp"].kind == JObject:
+    let lspNode = node["lsp"]
+    if lspNode.hasKey("enabled") and lspNode["enabled"].kind == JBool:
+      s.lsp.enabled = lspNode["enabled"].getBool()
+    if lspNode.hasKey("timeoutMs") and lspNode["timeoutMs"].kind == JInt:
+      s.lsp.timeoutMs = clamp(lspNode["timeoutMs"].getInt(), 200, 30_000)
+    if lspNode.hasKey("servers") and lspNode["servers"].kind == JObject:
+      for name, srv in lspNode["servers"].pairs:
+        if srv.kind != JObject: continue
+        let cmd = srv{"command"}.getStr("").strip()
+        if cmd.len == 0: continue
+        var cfgSrv = LspServerConfig(
+          command: cmd,
+          languageId: srv{"languageId"}.getStr(name),
+          timeoutMs: clamp(srv{"timeoutMs"}.getInt(s.lsp.timeoutMs), 200, 30_000)
+        )
+        if srv.hasKey("args") and srv["args"].kind == JArray:
+          for a in srv["args"].items:
+            if a.kind == JString: cfgSrv.args.add(a.getStr())
+        if srv.hasKey("extensions") and srv["extensions"].kind == JArray:
+          for ext in srv["extensions"].items:
+            if ext.kind == JString:
+              let e = ext.getStr().strip().toLowerAscii()
+              if e.len > 0: cfgSrv.extensions.add(if e.startsWith("."): e else: "." & e)
+        s.lsp.servers[name] = cfgSrv
 
   if node.hasKey("sessionDir") and node["sessionDir"].kind == JString:
     let rawDir = node["sessionDir"].getStr().strip()

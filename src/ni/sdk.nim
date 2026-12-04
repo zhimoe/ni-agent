@@ -1,6 +1,6 @@
 # Stable embedding facade. Do not import internal agent/session/tui modules directly.
 
-import std/[json, locks, options, os, strutils]
+import std/[atomics, json, locks, options, os, strutils]
 import ./[types, config, trust, provider, session, agent, runtime_factory,
           rewind, session_ops]
 
@@ -45,12 +45,30 @@ type
 
   NiEventCallback* = proc(ev: NiEvent) {.closure.}
 
+  OwnedLock = object
+    raw: Lock
+    initialized: bool
+
   NiAgent* = ref object
-    stateLock: Lock
+    stateLock: OwnedLock
     bundle: RuntimeBundle
     currentAbort: AbortFlag
     busy: bool
-    closed: bool
+    closed: Atomic[bool]
+
+proc `=destroy`(l: OwnedLock) =
+  if l.initialized:
+    var raw = l.raw
+    deinitLock(raw)
+
+proc `=copy`(dest: var OwnedLock, src: OwnedLock) {.error.}
+
+proc initOwnedLock(l: var OwnedLock) =
+  initLock(l.raw)
+  l.initialized = true
+
+proc isClosed(a: NiAgent): bool {.inline.} =
+  a.isNil or a.closed.load(moAcquire)
 
 proc mapEvent(ev: AgentEvent): Option[NiEvent] =
   case ev.kind
@@ -128,7 +146,7 @@ proc newNiAgent*(opts: NiAgentOptions): NiAgent =
     session = newSessionManager(cwd, sessionsRoot, persist = opts.persist)
   try:
     result = NiAgent(bundle: buildRuntimeBundle(buildOptions, session, cfg))
-    initLock(result.stateLock)
+    result.stateLock.initOwnedLock()
   except CatchableError:
     session.close()
     raise
@@ -136,27 +154,27 @@ proc newNiAgent*(opts: NiAgentOptions): NiAgent =
 proc prompt*(a: NiAgent, text: string, onEvent: NiEventCallback = nil,
              abort: AbortFlag = nil): AgentMessage =
   ## Run one blocking turn. `onEvent` runs on the calling thread.
-  if a.isNil:
+  if a.isClosed():
     raise newException(IOError, "NiAgent is closed.")
   var runBundle: RuntimeBundle
   var runAbort: AbortFlag
-  acquire(a.stateLock)
-  if a.closed or a.bundle.isNil:
-    release(a.stateLock)
+  acquire(a.stateLock.raw)
+  if a.closed.load(moAcquire) or a.bundle.isNil:
+    release(a.stateLock.raw)
     raise newException(IOError, "NiAgent is closed.")
   if a.busy:
-    release(a.stateLock)
+    release(a.stateLock.raw)
     raise newException(IOError, "NiAgent already has an active turn.")
   a.busy = true
   runAbort = if abort.isNil: newAbortFlag() else: abort
   a.currentAbort = runAbort
   runBundle = a.bundle
-  release(a.stateLock)
+  release(a.stateLock.raw)
   defer:
-    acquire(a.stateLock)
+    acquire(a.stateLock.raw)
     a.busy = false
     a.currentAbort = nil
-    release(a.stateLock)
+    release(a.stateLock.raw)
   let mapper = proc(ev: AgentEvent) =
     if onEvent.isNil:
       return
@@ -166,64 +184,63 @@ proc prompt*(a: NiAgent, text: string, onEvent: NiEventCallback = nil,
   runBundle.rt.runPrompt(text, onEvent = mapper, abort = runAbort, literalPrompt = true)
 
 proc interrupt*(a: NiAgent) =
-  if a.isNil:
+  if a.isClosed():
     return
-  acquire(a.stateLock)
+  acquire(a.stateLock.raw)
   let ab = a.currentAbort
-  release(a.stateLock)
+  release(a.stateLock.raw)
   if not ab.isNil:
     ab.aborted = true
 
 proc close*(a: NiAgent) =
-  if a.isNil:
+  if a.isClosed():
     return
   var toClose: RuntimeBundle = nil
   var waitAbort: AbortFlag = nil
-  acquire(a.stateLock)
-  if a.closed:
-    release(a.stateLock)
+  acquire(a.stateLock.raw)
+  if a.closed.load(moAcquire):
+    release(a.stateLock.raw)
     return
   if a.busy:
     waitAbort = a.currentAbort
-    release(a.stateLock)
+    release(a.stateLock.raw)
     if not waitAbort.isNil:
       waitAbort.aborted = true
     # Wait briefly for an active prompt to unwind before releasing its bundle.
     for _ in 0 ..< 500:
-      acquire(a.stateLock)
+      acquire(a.stateLock.raw)
       let stillBusy = a.busy
-      release(a.stateLock)
+      release(a.stateLock.raw)
       if not stillBusy:
         break
       sleep(10)
-    acquire(a.stateLock)
-    if a.closed or a.busy:
-      release(a.stateLock)
+    acquire(a.stateLock.raw)
+    if a.closed.load(moAcquire) or a.busy:
+      release(a.stateLock.raw)
       return
-  a.closed = true
+  a.closed.store(true, moRelease)
   toClose = a.bundle
   a.bundle = nil
-  release(a.stateLock)
+  release(a.stateLock.raw)
   if not toClose.isNil:
     toClose.close()
-  deinitLock(a.stateLock)
 
 proc sessionId*(a: NiAgent): string =
-  if a.isNil or a.closed: "" else: a.bundle.rt.session.id
+  if a.isClosed(): "" else: a.bundle.rt.session.id
 
 proc sessionPath*(a: NiAgent): string =
-  if a.isNil or a.closed: "" else: a.bundle.rt.session.filePath
+  if a.isClosed(): "" else: a.bundle.rt.session.filePath
 
 proc loadSession*(a: NiAgent, path: string) =
   ## Switch to a persisted session; the previous session is closed.
-  if a.isNil or a.closed:
+  if a.isClosed():
     raise newException(IOError, "NiAgent is closed.")
   let resolved = resolvePathFrom(path, a.bundle.cfg.cwd)
   let session = loadSessionFile(resolved, persist = a.bundle.rt.session.persist)
   a.bundle.rt.switchSession(session)
 
 proc forkSession*(a: NiAgent, entryId: string): string =
-  if a.isNil or a.closed:
+  if a.isClosed():
     raise newException(IOError, "NiAgent is closed.")
   let res = opForkSession(a.bundle.rt, entryId)
   if not res.ok:
@@ -231,50 +248,50 @@ proc forkSession*(a: NiAgent, entryId: string): string =
   res.value.sessionId
 
 proc setModel*(a: NiAgent, providerModel: string) =
-  if a.isNil or a.closed:
+  if a.isClosed():
     raise newException(IOError, "NiAgent is closed.")
   let res = opSetModel(a.bundle.rt, "", providerModel, allowPatternFallback = true)
   if not res.ok:
     raise newException(ValueError, res.error)
 
 proc setThinking*(a: NiAgent, level: ThinkingLevel) =
-  if a.isNil or a.closed:
+  if a.isClosed():
     raise newException(IOError, "NiAgent is closed.")
   a.bundle.rt.switchThinkingLevel(clampThinkingLevel(a.bundle.rt.currentModel, level))
 
 proc setGoal*(a: NiAgent, text: string, verifierModel = ""): bool =
   ## Arm a verified goal; the next prompt and later turns run the verifier.
-  if a.isNil or a.closed:
+  if a.isClosed():
     raise newException(IOError, "NiAgent is closed.")
   opSetGoal(a.bundle.rt, text, verifierModel).ok
 
 proc goal*(a: NiAgent): JsonNode =
   ## Return the current goal state, or JSON null when none is set.
-  if a.isNil or a.closed:
+  if a.isClosed():
     return newJNull()
   opGetGoal(a.bundle.rt)
 
 proc cancelGoal*(a: NiAgent) =
-  if not a.isNil and not a.closed:
+  if not a.isClosed():
     discard opUpdateGoal(a.bundle.rt, "cancel")
 
 proc pauseGoal*(a: NiAgent) =
-  if not a.isNil and not a.closed:
+  if not a.isClosed():
     discard opUpdateGoal(a.bundle.rt, "pause")
 
 proc resumeGoal*(a: NiAgent) =
-  if not a.isNil and not a.closed:
+  if not a.isClosed():
     discard opUpdateGoal(a.bundle.rt, "resume")
 
 proc listModels*(a: NiAgent): JsonNode =
   ## Return configured models in the same shape as the RPC model list.
-  if a.isNil or a.closed:
+  if a.isClosed():
     return newJArray()
   opListModelsJson(a.bundle.rt)
 
 proc rewind*(a: NiAgent, entryId: string, files = true, force = false): RewindResult =
   ## Move the conversation branch and tracked files in this agent's session.
-  if a.isNil or a.closed:
+  if a.isClosed():
     raise newException(IOError, "NiAgent is closed.")
   let res = opRewindSession(a.bundle.rt, entryId, moveFiles = files, force = force)
   if not res.ok:

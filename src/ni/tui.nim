@@ -4,7 +4,7 @@ import std/[algorithm, atomics, json, monotimes, options, os, sequtils, sets, st
 when not defined(windows):
   from std/posix import STDOUT_FILENO, SIGTERM, SIGHUP, write, exitnow, signal
 from std/unicode import toLower
-import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, session_ops, turn_runner]
+import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, session_ops, turn_runner, jsonschema]
 
 type
   DockViewport* = ref object
@@ -21,6 +21,7 @@ type
     contextPct: int
     activeTailLines*: seq[string]
     queuedShellCommands: seq[string]
+    pendingImages*: seq[ContentBlock]
     mouseSelection: Option[ScreenSelection]
     drawnFrame: seq[string]
     drawnCaret: EditorCaret
@@ -123,6 +124,10 @@ proc buildSlashCommandDefs*(rt: AgentRuntime): seq[SlashCommandDef] =
     SlashCommandDef(name: "thinking", argumentHint: "[level]", description: "Set reasoning level (off, low, medium, high, xhigh, max)", source: "builtin"),
     SlashCommandDef(name: "copy", argumentHint: "[last|code|diff|<N>]", description: "Copy last reply, fenced code block, or edit diff", source: "builtin"),
     SlashCommandDef(name: "diff", description: "Show staged, unstaged, and untracked workspace changes", source: "builtin"),
+    SlashCommandDef(name: "plan", argumentHint: "[task|approve|off]", description: "Toggle read-only Plan Mode or draft & approve an execution plan", source: "builtin"),
+    SlashCommandDef(name: "review", argumentHint: "[base-ref]", description: "Run read-only code review on current diff or base ref", source: "builtin"),
+    SlashCommandDef(name: "expand", argumentHint: "[last|all|collapse]", description: "Expand or collapse truncated tool outputs (or press Ctrl+O)", source: "builtin"),
+    SlashCommandDef(name: "paste", argumentHint: "[clear]", description: "Attach PNG image from OS clipboard (or press Ctrl+V)", source: "builtin"),
     SlashCommandDef(name: "search", argumentHint: "[query]", description: "Search the full active conversation", source: "builtin"),
     SlashCommandDef(name: "new", description: "Start a brand-new session", source: "builtin"),
     SlashCommandDef(name: "resume", description: "Select and resume a saved session", source: "builtin"),
@@ -178,7 +183,8 @@ proc buildModelAutocompleteItems*(rt: AgentRuntime): seq[AutocompleteItem] =
       score: (if isCfg: 100 else: 10)
     ))
 
-proc buildEditorStatus*(rt: AgentRuntime, gitBranch: string, workingStatus = "", contextPct = -1): EditorStatusInfo =
+proc buildEditorStatus*(rt: AgentRuntime, gitBranch: string, workingStatus = "", contextPct = -1,
+                        pendingImageCount = 0): EditorStatusInfo =
   let snap = rt.statusSnapshot()
   let u = snap.totalUsage
   let isSub = snap.oauthBacked
@@ -187,10 +193,19 @@ proc buildEditorStatus*(rt: AgentRuntime, gitBranch: string, workingStatus = "",
   var queued = steering
   for item in followUp: queued.add(item)
 
+  var badges: seq[string] = @[]
+  if snap.planMode:
+    badges.add("[PLAN]")
+  if pendingImageCount > 0:
+    badges.add("[+" & $pendingImageCount & " img]")
+  if snap.sessionName.len > 0:
+    badges.add(snap.sessionName)
+  let displaySessionName = badges.join(" ")
+
   EditorStatusInfo(
     cwd: rt.cfg.cwd,
     gitBranch: gitBranch,
-    sessionName: snap.sessionName,
+    sessionName: displaySessionName,
     modelLabel: snap.model.id,
     thinkingLabel: (if snap.model.reasoning: $snap.thinkingLevel else: "off"),
     contextPct: (if contextPct >= 0: contextPct else: snap.contextPct),
@@ -259,7 +274,7 @@ proc paintScreen(vp: DockViewport) =
   let snap = rt.statusSnapshot()
   vp.contextPct = snap.contextPct
   let tick = vp.workingTick()
-  var status = buildEditorStatus(rt, vp.gitBranch, vp.formatWorkingStatus(tick), snap.contextPct)
+  var status = buildEditorStatus(rt, vp.gitBranch, vp.formatWorkingStatus(tick), snap.contextPct, vp.pendingImages.len)
   status.queuedMessages.add(vp.queuedShellCommands)
   var caret: EditorCaret
   var frame = vp.transcript.composeScreen(vp.ed, status, cols, rows, addr caret)
@@ -796,7 +811,7 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       of aekNotice:
         stdout.writeLine(styleBrand("  " & ev.text))
       of aekRunEnd:
-        if ev.finalMessage.stopReason in {srLength, srTurnLimit, srToolUse}:
+        if ev.finalMessage.stopReason in {srLength, srTurnLimit, srToolUse, srBudgetLimit, srTimeout, srSchemaError}:
           stdout.writeLine(styleWarning(runStopMessage(ev.finalMessage, ev.totalTurns)))
       else: discard
 
@@ -919,8 +934,12 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       vp.transcript.finishToolRow(pending, ev.endToolCallId, ev.endToolName, ev.toolOutput.isError, ev.toolOutput.diff)
       var commit: seq[string] = @[]
       if ev.toolOutput.isError:
-        let errPreview = collectText(ev.toolOutput.content).splitLines()[0]
-        commit.add("    " & styleError(errPreview))
+        let errLines = collectText(ev.toolOutput.content).splitLines()
+        for idx, el in errLines.pairs:
+          commit.add("    " & styleError(el))
+          if idx >= 40:
+            commit.add("    " & styleMuted("… (" & $(errLines.len - idx - 1) & " more lines)"))
+            break
       else:
         if ev.toolOutput.diff.len > 0:
           for dl in formatColoredDiffLines(ev.toolOutput.diff):
@@ -929,7 +948,13 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
           commit.add(styleMuted("    " & line))
         if ev.toolOutput.activatedTools.len > 0:
           commit.add("    " & styleSuccess("+ Activated tools: ") & ev.toolOutput.activatedTools.join(", "))
-      vp.redrawDock(commit)
+      if vp.fullScreen and commit.len > 6:
+        var collapsed = commit[0 ..< 4]
+        collapsed.add("    " & styleMuted("… +" & $(commit.len - 4) & " hidden lines (Ctrl+O or /expand to toggle)"))
+        vp.transcript.addCollapsibleBlock(ev.endToolCallId, collapsed, commit)
+        vp.redrawDock()
+      else:
+        vp.redrawDock(commit)
 
     of aekCompaction:
       if ev.summaryText.len == 0: return
@@ -954,7 +979,7 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
     of aekRunEnd:
       vp.setWorkingStatus()
       vp.activeTailLines.setLen(0)
-      if ev.finalMessage.stopReason in {srLength, srTurnLimit, srToolUse}:
+      if ev.finalMessage.stopReason in {srLength, srTurnLimit, srToolUse, srBudgetLimit, srTimeout, srSchemaError}:
         discard vp.transcript.beginSegment(segNotice)
         vp.redrawDock(@["  " & styleWarning(runStopMessage(ev.finalMessage, ev.totalTurns))])
       else:
@@ -1162,13 +1187,76 @@ proc interactiveSecurityPrompt*(action: PermissionAction, target: string, reason
 
 # Print (-p) and JSONL (--mode json) non-interactive runners
 
-proc runPrintMode*(rt: AgentRuntime, prompt: string, explicitFiles: seq[string]): int =
+type
+  HeadlessOptions* = object
+    outputSchemaRaw*: string
+    outputFile*: string
+    maxCostUsd*: float
+    timeoutSeconds*: int
+
+proc parseOutputSchemaSpec(raw, cwd: string): JsonNode =
+  let trimmed = raw.strip()
+  if trimmed.len == 0:
+    return nil
+  let candidate = resolvePathFrom(trimmed, cwd)
+  let text = if fileExists(candidate): stripUtf8Bom(readFile(candidate)) else: trimmed
+  let parsed = parseJson(text)
+  if parsed.kind != JObject:
+    raise newException(ValueError, "--output-schema must be a JSON Schema object")
+  parsed
+
+proc prepareHeadlessRun(rt: AgentRuntime, headless: HeadlessOptions):
+    tuple[schema: JsonNode, prevCost: float, prevTimeout: int, prevAppends: seq[string]] =
+  result.prevCost = rt.maxCostUsd
+  result.prevTimeout = rt.timeoutSeconds
+  result.prevAppends = rt.cliAppendPrompts
+  if headless.maxCostUsd > 0.0:
+    rt.maxCostUsd = headless.maxCostUsd
+  if headless.timeoutSeconds > 0:
+    rt.timeoutSeconds = headless.timeoutSeconds
+  if headless.outputSchemaRaw.strip().len > 0:
+    result.schema = parseOutputSchemaSpec(headless.outputSchemaRaw, rt.cfg.cwd)
+    rt.cliAppendPrompts.add(
+      "Return ONLY a valid JSON value matching this JSON Schema (no markdown fences or extra prose):\n" &
+      encodeJsonUtf8(result.schema)
+    )
+
+proc validateAndWriteHeadlessOutput(
+  finalMsg: var AgentMessage,
+  schema: JsonNode,
+  outputFile, cwd: string
+): tuple[exitCode: int, outText: string, schemaErr: string] =
+  result.exitCode = runExitCode(finalMsg.stopReason)
+  result.outText = if finalMsg.stopReason == srError: "" else: collectText(finalMsg.assistantBlocks)
+  if not schema.isNil and result.exitCode == 0:
+    let extracted = jsonschema.extractJson(result.outText)
+    if extracted.value.isNone:
+      finalMsg.stopReason = srSchemaError
+      finalMsg.errorMessage = if extracted.error.len > 0: extracted.error
+        else: "Output did not contain a valid JSON value matching --output-schema"
+      return (runExitCode(srSchemaError), result.outText, finalMsg.errorMessage)
+    let errs = jsonschema.validate(schema, extracted.value.get)
+    if errs.len > 0:
+      finalMsg.stopReason = srSchemaError
+      finalMsg.errorMessage = "Output failed --output-schema validation: " & errs.join("; ")
+      return (runExitCode(srSchemaError), result.outText, finalMsg.errorMessage)
+    result.outText = encodeJsonUtf8(extracted.value.get)
+  if outputFile.strip().len > 0 and result.exitCode == 0:
+    let dest = resolvePathFrom(outputFile.strip(), cwd)
+    writeFileAtomic(dest, result.outText & (if result.outText.endsWith("\n"): "" else: "\n"))
+
+proc runPrintMode*(rt: AgentRuntime, prompt: string, explicitFiles: seq[string],
+                   headless = HeadlessOptions()): int =
   ## Run one prompt to completion, printing the final assistant text (Markdown-rendered when TTY, raw when piped).
-  let finalMsg = rt.runPrompt(prompt, explicitFiles)
-  let exitCode = runExitCode(finalMsg.stopReason)
-  let txt = if finalMsg.stopReason == srError: "" else: collectText(finalMsg.assistantBlocks)
-  if txt.len > 0:
-    if colorsActive() and isStdoutTty():
+  let prep = prepareHeadlessRun(rt, headless)
+  defer:
+    rt.maxCostUsd = prep.prevCost
+    rt.timeoutSeconds = prep.prevTimeout
+    rt.cliAppendPrompts = prep.prevAppends
+  var finalMsg = rt.runPrompt(prompt, explicitFiles)
+  let (exitCode, txt, schemaErr) = validateAndWriteHeadlessOutput(finalMsg, prep.schema, headless.outputFile, rt.cfg.cwd)
+  if txt.len > 0 and schemaErr.len == 0:
+    if prep.schema.isNil and colorsActive() and isStdoutTty():
       let (cols, _) = terminalSize()
       stdout.writeLine(renderMarkdownText(txt, max(40, cols - 2)))
     else:
@@ -1177,12 +1265,20 @@ proc runPrintMode*(rt: AgentRuntime, prompt: string, explicitFiles: seq[string])
     stderr.writeLine("Error: " & runStopMessage(finalMsg, rt.maxTurnsPerRun))
   exitCode
 
-
-proc runJsonMode*(rt: AgentRuntime, prompt: string, explicitFiles: seq[string]): int =
+proc runJsonMode*(rt: AgentRuntime, prompt: string, explicitFiles: seq[string],
+                  headless = HeadlessOptions()): int =
   ## Run one prompt to completion, emitting structured JSONL agent events on stdout.
+  let prep = prepareHeadlessRun(rt, headless)
+  defer:
+    rt.maxCostUsd = prep.prevCost
+    rt.timeoutSeconds = prep.prevTimeout
+    rt.cliAppendPrompts = prep.prevAppends
   writeAgentJson(rt.session.sessionHeaderToJson())
-  let finalMsg = rt.runPrompt(prompt, explicitFiles, onEvent = makeJsonEventPrinter())
-  runExitCode(finalMsg.stopReason)
+  var finalMsg = rt.runPrompt(prompt, explicitFiles, onEvent = makeJsonEventPrinter())
+  let (exitCode, _, schemaErr) = validateAndWriteHeadlessOutput(finalMsg, prep.schema, headless.outputFile, rt.cfg.cwd)
+  if schemaErr.len > 0:
+    writeAgentJson(%*{"type": "schema_error", "error": schemaErr, "exitCode": exitCode})
+  exitCode
 
 # Slash command handlers
 
@@ -1196,6 +1292,10 @@ proc helpMarkdown(): string =
 | `/thinking [level]` | Set reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `/copy [last\|code\|diff\|<N>]` | Copy last reply, fenced code block, or edit diff to clipboard |
 | `/diff` | Show the staged, unstaged, and untracked changes in this Git workspace |
+| `/plan [task\|approve\|off]` | Toggle read-only Plan Mode, or draft a plan and approve before execution |
+| `/review [base-ref]` | Run a read-only code review on the workspace diff (or diff since `<base-ref>`) |
+| `/expand [last\|all\|collapse]` | Expand or collapse truncated tool outputs (or press `Ctrl+O`) |
+| `/paste [clear]` | Attach a PNG image from the OS clipboard (or press `Ctrl+V`) |
 | `/search [query]` | Find text in the current conversation, including older saved messages |
 | `/new` · `/resume` · `/clear` | Start new session, resume saved session, or reset root branch |
 | `/tree` · `/rewind` · `/goal` · `/agents` · `/fork` · `/export` | Switch conversation branch, rewind files, run a verified goal, manage subagents, fork session, or export HTML/MD/JSONL |
@@ -1217,6 +1317,8 @@ proc hotkeysMarkdown(): string =
 | `Alt+Enter` (`Ctrl+Q` on Windows) | Default shortcut to queue a follow-up after the current reply |
 | `Ctrl+J` / `Shift+Enter` | Insert newline (or end line with `\`) |
 | `Ctrl+R` | Search input history. Repeat to go older, Enter to recall, or Esc to cancel. |
+| `Ctrl+O` | Expand or collapse the latest truncated tool output block |
+| `Ctrl+V` | Attach a PNG image from the OS clipboard to the next prompt |
 | `Tab` / `Shift+Tab` | Trigger or accept `/command`, `/model`, and `@file` autocomplete |
 | `↑` / `↓` · `Ctrl+P` / `Ctrl+N` | Navigate lines, autocomplete popup, or persistent history |
 | `Alt+B` / `Alt+F` · `Ctrl+A` / `Ctrl+E` | Jump by word or start/end of line |
@@ -1364,7 +1466,8 @@ proc reloadRuntimeResources(rt: AgentRuntime, vp: DockViewport) =
     lines.add("    " & styleWarning("! " & d))
   vp.printAboveDock(lines)
 
-proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArray[string] = []) =
+proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArray[string] = [],
+                        extraImages: openArray[ContentBlock] = []) =
   ## Run an agent prompt on a background worker thread while the main thread drives
   ## live keyboard/mouse input, rendering, status animation, and modal dialogs.
   let rt = vp.rt
@@ -1381,6 +1484,7 @@ proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArr
     rt,
     prompt,
     explicitFiles = explicitFiles,
+    extraImages = extraImages,
     abort = runAbort,
     bridgeAsk = interactive,
     bridgePermission = interactive
@@ -1650,10 +1754,12 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
   proc runTurn(prompt: string, explicitFiles: seq[string] = @[]) =
     reporter.report(hsWorking)
     defer: reporter.report(hsIdle)
+    let turnImages = vp.pendingImages
+    vp.pendingImages.setLen(0)
     let usageBefore = rt.session.totalUsage
     let startedAt = getMonoTime()
     if vp.fullScreen:
-      runAgentTurnDocked(vp, prompt, explicitFiles)
+      runAgentTurnDocked(vp, prompt, explicitFiles, turnImages)
       while vp.queuedShellCommands.len > 0:
         let command = vp.queuedShellCommands[0]
         vp.queuedShellCommands.delete(0)
@@ -1669,7 +1775,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         activeTurnRunning.store(false, moRelease)
         sigintAbortRequested.store(false, moRelease)
       discard rt.runPrompt(prompt, explicitFiles,
-        onEvent = makeInteractiveEventPrinter(rt.cfg.settings.hideThinkingBlock), abort = runAbort)
+        onEvent = makeInteractiveEventPrinter(rt.cfg.settings.hideThinkingBlock), abort = runAbort,
+        extraImages = turnImages)
     let receipt = formatUsageReceipt(usageDelta(rt.session.totalUsage, usageBefore),
       (getMonoTime() - startedAt).inMilliseconds)
     if receipt.len > 0:
@@ -1720,6 +1827,21 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.redrawDock()
         continue
       let ev = event.get
+      if ev.kind == kkCtrlO and not ed.searchingHistory():
+        if vp.transcript.toggleCollapsibleBlock():
+          vp.redrawDock()
+        continue
+      if ev.kind == kkCtrlV and not ed.searchingHistory():
+        let clip = readClipboardImage()
+        if clip.ok:
+          vp.pendingImages.add(imageBlock(clip.dataBase64, clip.mimeType))
+          let kb = max(1, (clip.dataBase64.len * 3) div 4096)
+          vp.printAboveDock("  " & styleSuccess("✓ Attached clipboard image ") &
+            styleMuted("(PNG, ~" & $kb & " KB; total " & $vp.pendingImages.len & ")"))
+          vp.redrawDock()
+        else:
+          vp.printAboveDock("  " & styleMuted(clip.error))
+        continue
       if ev.kind == kkCtrlG and not ed.searchingHistory():
         suspendEditor()
         if vp.fullScreen: exitFullScreen()
@@ -1738,7 +1860,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       vp.suspendDock()
       return 130
     let outcome = if vp.fullScreen: readDockedInput()
-      else: ed.readPromptInteractive(buildEditorStatus(rt, vp.gitBranch))
+      else: ed.readPromptInteractive(buildEditorStatus(rt, vp.gitBranch, pendingImageCount = vp.pendingImages.len))
     if sigintExitRequested.load(moAcquire):
       vp.suspendDock()
       return 130
@@ -1808,6 +1930,124 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             vp.redrawDock()
         else:
           handleWorkspaceDiff(vp)
+      of "/plan":
+        let lowArg = arg.toLowerAscii()
+        if lowArg.len == 0:
+          if rt.planMode:
+            rt.exitPlanMode()
+            vp.printAboveDock("  " & styleSuccess("✓ Exited Plan Mode (write tools restored)."))
+          else:
+            rt.enterPlanMode()
+            vp.printAboveDock("  " & styleBrand("✓ Entered read-only Plan Mode. ") &
+              styleMuted("Explore & draft a plan, then run `/plan approve` or `/plan off`."))
+          vp.redrawDock()
+        elif lowArg in ["off", "exit", "cancel"]:
+          rt.exitPlanMode()
+          vp.printAboveDock("  " & styleSuccess("✓ Exited Plan Mode (write tools restored)."))
+          vp.redrawDock()
+        elif lowArg == "approve":
+          let planText = rt.lastPlanText.strip()
+          rt.exitPlanMode()
+          vp.redrawDock()
+          if planText.len == 0:
+            vp.printAboveDock("  " & styleWarning("No drafted plan found; write tools are now restored."))
+          else:
+            let execPrompt = "The plan has been approved. Execute the plan step by step and verify all changes."
+            if vp.fullScreen: vp.beginUserTurn("/plan approve", cols)
+            runTurn(execPrompt)
+        else:
+          rt.enterPlanMode()
+          vp.redrawDock()
+          if vp.fullScreen: vp.beginUserTurn("/plan " & arg, cols)
+          runTurn("Create a concise, structured implementation plan for the following task (read-only exploration only):\n\n" & arg)
+          if rt.lastPlanText.strip().len > 0 and isInteractiveTerminal():
+            suspendEditor()
+            let choice = try:
+              promptQuestionWidget(AskQuestionItem(
+                id: "plan_handoff",
+                header: "Plan Approval",
+                question: "How would you like to proceed with this plan?",
+                options: @[
+                  QuestionOption(label: "Approve & Execute", description: "Exit read-only Plan Mode and implement the approved plan"),
+                  QuestionOption(label: "Keep Planning", description: "Stay in read-only Plan Mode to refine the plan"),
+                  QuestionOption(label: "Exit Plan Mode", description: "Restore write tools without starting execution")
+                ],
+                multiSelect: false,
+                allowOther: false
+              ))
+            finally:
+              resumeEditor()
+            if not choice.cancelled and choice.selected.len > 0:
+              case choice.selected[0]
+              of "Approve & Execute":
+                rt.exitPlanMode()
+                vp.redrawDock()
+                if vp.fullScreen: vp.beginUserTurn("/plan approve", cols)
+                runTurn("The plan has been approved. Execute the plan step by step and verify all changes.")
+              of "Exit Plan Mode":
+                rt.exitPlanMode()
+                vp.printAboveDock("  " & styleSuccess("✓ Exited Plan Mode."))
+                vp.redrawDock()
+              else:
+                vp.printAboveDock("  " & styleMuted("Staying in read-only Plan Mode. Run `/plan approve` when ready."))
+      of "/review":
+        let baseRef = arg.strip()
+        var sections: seq[WorkspaceDiffSection] = @[]
+        var diffErr = ""
+        try:
+          sections = readReviewDiff(rt.cfg.cwd, rt.security, baseRef)
+        except CatchableError as e:
+          diffErr = e.msg
+        if diffErr.len > 0:
+          vp.printAboveDock("  " & styleError(diffErr))
+        elif sections.len == 0:
+          vp.printAboveDock("  " & styleMuted("No workspace changes found to review."))
+        else:
+          var diffBuf = ""
+          for sec in sections:
+            diffBuf.add("### " & sec.title & "\n```diff\n" & sec.patch & "\n```\n\n")
+          let wasPlan = rt.planMode
+          if not wasPlan:
+            rt.enterPlanMode()
+          defer:
+            if not wasPlan:
+              rt.exitPlanMode()
+              vp.redrawDock()
+          let reviewPrompt = "Perform a strict read-only code review of the following Git diff. " &
+            "Report concrete bugs, security issues, concurrency/resource leaks, and missing edge cases grouped by severity (P0/P1/P2) " &
+            "with exact `path:line` anchors and concise fixes. If no issues are found, explicitly state that.\n\n" & diffBuf
+          if vp.fullScreen: vp.beginUserTurn("/review" & (if baseRef.len > 0: " " & baseRef else: ""), cols)
+          runTurn(reviewPrompt)
+      of "/expand":
+        let modeArg = arg.toLowerAscii()
+        if modeArg == "all":
+          let n = vp.transcript.toggleAllCollapsibleBlocks(expandAll = true)
+          if n > 0: vp.redrawDock()
+          else: vp.printAboveDock("  " & styleMuted("No collapsed tool outputs to expand."))
+        elif modeArg in ["collapse", "hide", "none"]:
+          let n = vp.transcript.toggleAllCollapsibleBlocks(expandAll = false)
+          if n > 0: vp.redrawDock()
+          else: vp.printAboveDock("  " & styleMuted("No expanded tool outputs to collapse."))
+        else:
+          if vp.transcript.toggleCollapsibleBlock():
+            vp.redrawDock()
+          else:
+            vp.printAboveDock("  " & styleMuted("No collapsible tool outputs available."))
+      of "/paste":
+        if arg.toLowerAscii() == "clear":
+          vp.pendingImages.setLen(0)
+          vp.printAboveDock("  " & styleMuted("Cleared attached clipboard images."))
+          vp.redrawDock()
+        else:
+          let clip = readClipboardImage()
+          if clip.ok:
+            vp.pendingImages.add(imageBlock(clip.dataBase64, clip.mimeType))
+            let kb = max(1, (clip.dataBase64.len * 3) div 4096)
+            vp.printAboveDock("  " & styleSuccess("✓ Attached clipboard image ") &
+              styleMuted("(PNG, ~" & $kb & " KB; total " & $vp.pendingImages.len & ")"))
+            vp.redrawDock()
+          else:
+            vp.printAboveDock("  " & styleWarning(clip.error))
       of "/search":
         let items = conversationSearchItems(rt.session)
         if items.len == 0:
