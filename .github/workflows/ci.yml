@@ -91,6 +91,9 @@ jobs:
           bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-net \
             --ro-bind / / --proc /proc --dev /dev -- /bin/true
 
+      - name: Compile lint
+        run: nim check --hints:off --styleCheck:error src/ni.nim
+
       - name: Build and run the test suite
         run: nimble test
 

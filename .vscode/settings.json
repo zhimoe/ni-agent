@@ -1,0 +1,10 @@
+{
+  // Use the official Nim language server (nimlangserver, installed via nimble)
+  // for completions, hover, diagnostics, and navigation.
+  "nim.provider": "lsp",
+
+  // `nim check` on this repository takes ~15s; rely on live LSP diagnostics
+  // instead of re-checking the project on every save.
+  "nim.lintOnSave": false,
+  "nim.buildOnSave": false
+}
