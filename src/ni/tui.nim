@@ -1618,7 +1618,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
   let keyReady = rt.providerRegistry.resolveProviderApiKey(rt.cfg, rt.currentModel.provider, rt.cliApiKey).isSome
 
   var banner: seq[string] = @[]
-  banner.add(styleBold(styleBrand(NiMark & " nim-agent")) & styleMuted(" · v" & NiVersion))
+  banner.add(styleBold(styleBrand(NiMark & " ni - coding agent")) & styleMuted(" · v" & NiVersion))
   banner.add(styleMuted("  Native intelligence, built with Nim."))
   banner.add(
     styleMuted("  Model · ") & styleBrand(rt.currentModel.provider & "/" & rt.currentModel.id) &
