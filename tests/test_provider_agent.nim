@@ -56,6 +56,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     let toolReg = newToolRegistry(cfg.settings.defaultTools)
     let mcpMgr = McpManager(servers: initOrderedTable[string, McpServerSession](), diagnostics: @[], workspaceRoot: ws)
     let sess = newSessionManager(ws, tmp / "sessions", persist = true, sessionName = "Test Run")
+    defer: sess.close()
     let sec = newSecurityPolicy(ws, agentDir, smBalanced)
     let (dsReasoner, _) = provReg.resolveModel(cfg, "deepseek/deepseek-reasoner")
 
@@ -78,6 +79,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
       thinkingLevel = tlHigh,
       askQuestion = mockAsk
     )
+    defer: rt.close()
 
     let finalMsg = rt.runPrompt("Create the chosen file")
     check askInvoked == true
@@ -102,6 +104,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check reloadedMsgs.len == 6 # user -> assistant(ask) -> toolResult -> assistant(write) -> toolResult -> assistant(done)
 
     let forked = forkSession(sess.filePath, ws, tmp / "sessions")
+    defer: forked.close()
     let (forkMsgs, _, _) = forked.buildActiveContext()
     check forkMsgs.len == 6
 
@@ -133,6 +136,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     defer: removeDir(tmp)
 
     let sess = newSessionManager(tmp, tmp / "sessions", persist = true)
+    defer: sess.close()
     discard sess.appendMessage(newUserMessage("检查输出 😀"))
     discard sess.appendMessage(AgentMessage(role: mrAssistant, assistantBlocks: @[
       toolCallBlock("call_utf8", "bash", %*{"command": "echo test"})
@@ -231,6 +235,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     createDir(tmp)
     defer: removeDir(tmp)
     let session = newSessionManager(tmp, tmp / "sessions")
+    defer: session.close()
     let first = session.appendMessage(newUserMessage("First"))
     let second = session.appendMessage(newUserMessage("Second"))
     check session.branchTo(first)

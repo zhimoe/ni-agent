@@ -19,7 +19,7 @@ import threading
 import time
 
 
-def read_repaints(master, marker=b""):
+def read_repaints(master, marker=b"", stop_on_marker=False):
     output = bytearray()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -28,6 +28,8 @@ def read_repaints(master, marker=b""):
                 return output
             continue
         output.extend(os.read(master, 65536))
+        if stop_on_marker and marker and marker in output and output.endswith(b"\x1b[?2026l"):
+            return output
     raise AssertionError(f"Timed out waiting for TUI repaint {marker!r}: {output[-1000:]!r}")
 
 
@@ -268,7 +270,7 @@ with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
 
         os.write(master, b"\x1b[200~" + b"Start response " * 32 + b"\x1b[201~\r")
         live_screen = bottom.copy()
-        waiting = read_repaints(master, marker=b"Thinking (0s")
+        waiting = read_repaints(master, marker=b"Thinking (0s", stop_on_marker=True)
         apply_repaints(live_screen, waiting)
         assert b"Thinking (0s" in live_screen[16] and b"Esc to interrupt" in live_screen[16]
         assert b"Type a message" in live_screen[18]
@@ -278,7 +280,7 @@ with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
         after = int(re.search(rb"(\d+)%/", live_screen[20])[1])
         assert after > before
 
-        tick = read_repaints(master, marker=b"Thinking (1s")
+        tick = read_repaints(master, marker=b"Thinking (1s", stop_on_marker=True)
         assert set(re.findall(rb"\x1b\[(\d+);1H", tick)) == {b"16"}, tick
         assert sum(mark.encode() in tick for mark in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏") >= 2
         apply_repaints(live_screen, tick)

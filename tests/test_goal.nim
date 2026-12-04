@@ -12,6 +12,7 @@ suite "Goal state":
     let sessions = tmp / "sessions"
     createDir(ws)
     let sess = newSessionManager(ws, sessions, persist = true)
+    defer: sess.close()
     let start = sess.appendMessage(newUserMessage("start"))
     let sessionPath = sess.filePath
     let jsonlBefore = readFile(sessionPath)
@@ -38,6 +39,7 @@ suite "Goal state":
     let ws = tmp / "ws"
     createDir(ws)
     let sess = newSessionManager(ws, tmp / "sessions", persist = true)
+    defer: sess.close()
     let start = sess.appendMessage(newUserMessage("start"))
     let sessionPath = sess.filePath
     let store = openGoalStore(sess)

@@ -723,6 +723,7 @@ All args: $@""")
 
     # Session tree items, fork, and HTML/Markdown export
     let sm = newSessionManager(ws, root / "sessions", persist = true, sessionName = "Export Demo")
+    defer: sm.close()
     let u1 = sm.appendMessage(newUserMessage("First question"))
     discard sm.appendMessage(AgentMessage(role: mrAssistant, timestampMs: nowUnixMs(), provider: "deepseek", model: "deepseek-v4-pro", assistantBlocks: @[textBlock("First answer")]))
     check sm.branchTo(u1)
@@ -1028,6 +1029,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     createDir(root)
     defer: removeDir(root)
     let sess = newSessionManager(root, root / "sessions")
+    defer: sess.close()
     let kept = sess.appendMessage(newUserMessage("Read note"))
     discard sess.appendMessage(AgentMessage(role: mrAssistant, stopReason: srToolUse,
       assistantBlocks: @[toolCallBlock("call_1", "read", %*{"path": "note.txt"})],
@@ -1152,6 +1154,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     let reg = newProviderRegistry(cfg)
     let sec = newSecurityPolicy(root, agentDir, smPermissive)
     let sm = newSessionManager(root, root / "sessions", persist = true)
+    defer: sm.close()
     let (model, _) = reg.resolveModel(cfg, "p1/m1", "", "")
     let rt = newAgentRuntime(cfg, reg, newToolRegistry(["read"]), nil, @[], sec, sm, model, tlMedium)
     rt.sessionsRoot = root / "sessions"

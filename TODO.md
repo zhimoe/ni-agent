@@ -1,6 +1,6 @@
 # main 状态与能力缺口
 
-2026-12-03 审计。本次本地包覆盖 macOS、Linux、Windows 的 x64 和 ARM64。 [发布验收](docs/lessons/release-checks.md) · [构建与校验记录](docs/lessons/package-validation.md)
+2026-12-04（`v0.7.0` 发布准备）。覆盖 macOS、Linux、Windows 三平台源码 CI 矩阵及发行包构建。 [发布验收](docs/lessons/release-checks.md) · [构建与校验记录](docs/lessons/package-validation.md)
 
 ## 已可用
 
@@ -12,9 +12,15 @@
 | 集成 | Pi 风格 JSONL/RPC、Nim 嵌入 SDK、ACP v1/v2、带权限对话框及有界事件重放的 HTTP/SSE、MCP stdio/HTTP/OAuth。 |
 | 平台 | CI 定义 macOS ARM64、Linux x64、Windows x64 矩阵。打包脚本生成三种平台的 x64 和 ARM64 发行包。 |
 
-## 本次修复
+## 本次修复（v0.7.0）
 
-- 新增挂起 rewind journal 的一键恢复与回滚闭环（`ni rewind recover [status|resume|rollback|clear]`、TUI `/rewind resume|rollback|clear|recover`、RPC `recover_rewind_journal` 与 HTTP `POST /rewind/journal`）。
+- 内存模型迁移至 Nim 2.4+ `--mm:yrc`，消除全部应用层 `CycleCreated` 警告，并释放工作线程级 OpenSSL `SSL_CTX` 与 `asyncdispatch` 选择器；修复 Windows `sdk.nim` 重复 `close()` 导致的 `CRITICAL_SECTION` 崩溃。
+- 收紧 OS 沙箱与安全边界：macOS Seatbelt 与 Linux `bwrap`（严格 `--unshare-user`）默认遮罩 `$HOME` 并按白名单挂载工具链目录；`smStrict` 下补齐敏感文件读拦截；危险命令检测做引号/空白/拆参归一化；子 Agent worktree 迁出 `agentDir` 解决与 `--sandbox` 互斥；`auth.json`/`trust.json` 改为先 `0600` 临时文件再原子替换；新增 JWT、`Basic` 认证头与 AWS Secret Key 脱敏。
+- 新增只读 Plan Mode（`/plan [task|approve|off]`）与结构化代码评审（`/review [base-ref]`）；新增用户级细粒度 `allow`/`ask`/`deny` 权限规则；新增 `ni doctor [--json] [--check-mcp]` 环境自检与 `ni completions <bash|zsh|fish>` Shell 补全；新增 Headless `--max-cost`（退出码 4）、`--timeout`（退出码 5）、`--output-schema`（退出码 6）与 `--output-file`。
+- 新增 TUI 长工具输出折叠/展开（`Ctrl+O` / `/expand`）、跨平台剪贴板 PNG 图片粘贴（`Ctrl+V` / `/paste`）、按需启用的零依赖 stdio JSON-RPC 2.0 LSP 编辑后诊断（`src/ni/lsp.nim`），以及统一字素簇宽度（ZWJ/肤色/`FE0F`）和全屏流式超长非代码块完整保留。
+- 补齐 Provider 多行 `data:` SSE 与非 SSE 纯 JSON 降级、`samplingParams` 全适配器支持、工具结果图片保留、Gemini 连续轮次合并、大小写代理与 `NO_PROXY`、`flock` 跨进程 OAuth 刷新锁；新增子 Agent 空闲进程回收上限/TTL 与 compaction/Goal/子 Agent 用量持久化。
+- HTTP Server 改为异步工作线程建连（含 MCP 初始化），新增单会话 SSE 订阅数上限、写超时与慢客户端确定性资源回收，以及远程明文 HTTP 启动警告。
+- 新增挂起 rewind journal 的一键恢复与回滚闭环（`ni rewind recover [status|resume|rollback|clear]`、TUI `/rewind`、RPC `recover_rewind_journal` 与 HTTP `POST /rewind/journal`）。
 - `serve.nim` 会话关闭改为非阻塞异步等待 worker 及活跃 SSE/RPC 调用退出后再释放 `commands` 通道与锁，避免阻塞事件循环或泄漏 OS 句柄。
 - 新增不完整工具事务自动恢复（重载时自动补齐缺失的 `toolResult` 并报诊断，下一轮提交前自动落盘修复）；新增 `turn_runner.nim` 将 TUI/RPC/ACP 执行循环与阻塞 I/O 解耦并移除 `ProviderRegistry.onIdleTick`；同轮连续内置只读工具（`read`/`ls`/`find`/`grep`）支持并发执行并按原顺序提交。
 - 抽取跨前端共享的 `session_ops.nim` 操作层并接入 TUI、RPC、HTTP、ACP 与 SDK；`AbortFlag` 原子化，`serve.nim` 所有会话读写均串行路由到单写者工作线程，修复 `/v1/models` 多会话重复返回，并在 SSE 队列溢出或旧游标超出历史窗口时推送 `resync_required`。
