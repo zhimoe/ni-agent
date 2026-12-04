@@ -2,6 +2,8 @@
 # One connection speaks exactly one negotiated version; business logic is shared.
 
 import std/[json, options, os, strutils]
+when defined(windows):
+  import std/winlean
 import ./[types, config, trust, session, agent, runtime_factory, tools, release_info, utf8, cli_options, session_ops, turn_runner]
 
 const
@@ -123,7 +125,11 @@ proc toolKind(name: string): string =
 proc readAvailableInput(state: AcpState) =
   if state.inputClosed:
     return
-  let (chunk, eof) = readAvailableFd(stdin.getFileHandle())
+  let stdinFd = when defined(windows):
+    FileHandle(getStdHandle(STD_INPUT_HANDLE))
+  else:
+    stdin.getFileHandle()
+  let (chunk, eof) = readAvailableFd(stdinFd)
   if chunk.len > 0:
     state.inputBuffer.add(chunk)
   if eof:
