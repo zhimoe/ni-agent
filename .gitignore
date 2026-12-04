@@ -7,3 +7,4 @@ tests/test_*
 !tests/test_*.nim
 *.dSYM/
 .DS_Store
+.idea/

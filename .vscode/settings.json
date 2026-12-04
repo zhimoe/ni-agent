@@ -1,10 +1,16 @@
 {
-  // Use the official Nim language server (nimlangserver, installed via nimble)
-  // for completions, hover, diagnostics, and navigation.
-  "nim.provider": "lsp",
+  // Official Nim extension (NimLang.nimlang) backed by nimlangserver.
+  // Map independent entry points so each file gets the right nimsuggest
+  // project context. More specific patterns must come first.
+  "nim.projectMapping": [
+    { "projectFile": "src/ni/sdk.nim", "fileRegex": "^src/ni/sdk\\.nim$" },
+    { "projectFile": "src/ni.nim", "fileRegex": "^src/ni/.*\\.nim$" },
+    { "projectFile": "tests/test_all.nim", "fileRegex": "^tests/.*\\.nim$" },
+    { "projectFile": "examples/embed_ni.nim", "fileRegex": "^examples/.*\\.nim$" }
+  ],
+  "nim.notificationVerbosity": "warning",
 
-  // `nim check` on this repository takes ~15s; rely on live LSP diagnostics
-  // instead of re-checking the project on every save.
+  "nim.provider": "none",
   "nim.lintOnSave": false,
   "nim.buildOnSave": false
 }
