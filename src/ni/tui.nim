@@ -1282,52 +1282,117 @@ proc runJsonMode*(rt: AgentRuntime, prompt: string, explicitFiles: seq[string],
 
 # Slash command handlers
 
-proc helpMarkdown(): string =
-  """
-### Slash Commands
+type HelpSection = tuple[title: string, rows: seq[(string, string)]]
 
-| Command | Description |
-| :--- | :--- |
-| `/model [query]` | Interactive model selector (configured providers, `Ctrl+S` save default) |
-| `/thinking [level]` | Set reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) |
-| `/copy [last\|code\|diff\|<N>]` | Copy last reply, fenced code block, or edit diff to clipboard |
-| `/diff` | Show the staged, unstaged, and untracked changes in this Git workspace |
-| `/plan [task\|approve\|off]` | Toggle read-only Plan Mode, or draft a plan and approve before execution |
-| `/review [base-ref]` | Run a read-only code review on the workspace diff (or diff since `<base-ref>`) |
-| `/expand [last\|all\|collapse]` | Expand or collapse truncated tool outputs (or press `Ctrl+O`) |
-| `/paste [clear]` | Attach a PNG image from the OS clipboard (or press `Ctrl+V`) |
-| `/search [query]` | Find text in the current conversation, including older saved messages |
-| `/new` · `/resume` · `/clear` | Start new session, resume saved session, or reset root branch |
-| `/tree` · `/rewind` · `/goal` · `/agents` · `/fork` · `/export` | Switch conversation branch, rewind files, run a verified goal, manage subagents, fork session, or export HTML/MD/JSONL |
-| `/compact` · `/session` · `/name` | Compact context history, inspect token/cost stats, or rename session |
-| `/skills` · `/prompts` · `/mcp` | List Agent Skills, Markdown prompt templates, or MCP servers |
-| `/tools` · `/trust` · `/reload` | Toggle tools, manage project trust, or reload `~/.pi/agent` config |
-| `/login` · `/logout` · `/hotkeys` | Manage provider credentials in `auth.json` or view editor shortcuts |
-| `!<cmd>` · `!!<cmd>` | Enter Bash mode. `!` adds the result to context. `!!` keeps it local. |
-"""
+const helpSections: seq[HelpSection] = @[
+  ("Session", @[
+    ("/new · /resume · /clear", "Start, resume, or reset the session"),
+    ("/tree · /fork · /rewind", "Switch branch, fork the session, or rewind files"),
+    ("/compact · /session · /name", "Compact context, show tokens and cost, or rename"),
+    ("/search [query]", "Find text in this conversation"),
+    ("/export [path]", "Export as .html, .md, or .jsonl"),
+  ]),
+  ("Model", @[
+    ("/model [query]", "Pick a model. Ctrl+S saves it as default"),
+    ("/thinking [level]", "Reasoning effort: off, minimal, low, medium, high, xhigh, max"),
+    ("/login · /logout", "Manage provider credentials in auth.json"),
+  ]),
+  ("Work", @[
+    ("/plan [task|approve|off]", "Read-only plan mode. Approve before it runs"),
+    ("/review [base-ref]", "Read-only review of the workspace diff"),
+    ("/goal · /agents", "Run a verified goal or manage subagents"),
+    ("/diff", "Show staged, unstaged, and untracked changes"),
+    ("/copy [last|code|diff|N]", "Copy a reply, code block, or edit diff"),
+    ("/paste [clear]", "Attach a PNG from the clipboard (Ctrl+V)"),
+    ("/expand [last|all|collapse]", "Expand or collapse tool output (Ctrl+O)"),
+  ]),
+  ("Resources", @[
+    ("/skills · /prompts · /mcp", "List skills, prompt templates, or MCP servers"),
+    ("/tools · /trust · /reload", "Toggle tools, manage trust, or reload config"),
+    ("/hotkeys · /quit", "Show editor shortcuts or exit"),
+  ]),
+  ("Input", @[
+    ("!<cmd>", "Run a shell command and add the result to context"),
+    ("!!<cmd>", "Run a shell command and keep the result local"),
+    ("@<path>", "Mention a file. Tab completes paths"),
+  ]),
+]
 
-proc hotkeysMarkdown(): string =
-  """
-### Editor Shortcuts
+const hotkeySections: seq[HelpSection] = @[
+  ("Submit", @[
+    ("Enter", "Send, or queue a steering message during a reply"),
+    ("Alt+Enter", "Queue a follow-up after the reply (Ctrl+Q on Windows)"),
+    ("Ctrl+J · Shift+Enter", "Insert a newline (or end the line with \\)"),
+    ("Esc · Ctrl+C", "Stop the reply or clear the input"),
+    ("Ctrl+D", "Exit on an empty prompt"),
+  ]),
+  ("Edit", @[
+    ("Tab · Shift+Tab", "Complete /commands, models, and @files"),
+    ("Ctrl+A · Ctrl+E", "Jump to the start or end of the line"),
+    ("Alt+B · Alt+F", "Jump by word"),
+    ("Ctrl+U · Ctrl+K · Ctrl+W", "Kill line or word into the kill ring"),
+    ("Ctrl+Y", "Yank from the kill ring"),
+    ("Ctrl+_ · Ctrl+Z", "Undo"),
+    ("Ctrl+G", "Open $VISUAL or $EDITOR"),
+  ]),
+  ("History", @[
+    ("↑ · ↓ · Ctrl+P · Ctrl+N", "Move lines, autocomplete, or input history"),
+    ("Ctrl+R", "Search input history. Repeat for older entries"),
+    ("PgUp · PgDn · wheel", "Scroll the transcript"),
+    ("Shift+↑ · Shift+↓", "Scroll one line"),
+    ("Home · End", "Jump to the oldest line or the live tail"),
+  ]),
+  ("Output", @[
+    ("Ctrl+O", "Expand or collapse the latest tool output"),
+    ("Ctrl+V", "Attach a clipboard PNG to the next prompt"),
+  ]),
+]
 
-| Keys | Action |
-| :--- | :--- |
-| `Enter` | Submit prompt or queue a steering message during a reply |
-| `!` at the start | Open Bash mode. `Enter` runs the command or queues it until the reply finishes. |
-| `Alt+Enter` (`Ctrl+Q` on Windows) | Default shortcut to queue a follow-up after the current reply |
-| `Ctrl+J` / `Shift+Enter` | Insert newline (or end line with `\`) |
-| `Ctrl+R` | Search input history. Repeat to go older, Enter to recall, or Esc to cancel. |
-| `Ctrl+O` | Expand or collapse the latest truncated tool output block |
-| `Ctrl+V` | Attach a PNG image from the OS clipboard to the next prompt |
-| `Tab` / `Shift+Tab` | Trigger or accept `/command`, `/model`, and `@file` autocomplete |
-| `↑` / `↓` · `Ctrl+P` / `Ctrl+N` | Navigate lines, autocomplete popup, or persistent history |
-| `Alt+B` / `Alt+F` · `Ctrl+A` / `Ctrl+E` | Jump by word or start/end of line |
-| `Ctrl+U` / `Ctrl+K` / `Ctrl+W` / `Ctrl+Y` | Kill line/word into kill-ring & yank |
-| `Ctrl+_` / `Ctrl+Z` · `Ctrl+G` | Undo edit or open `$VISUAL` / `$EDITOR` |
-| `PgUp` / `PgDn` · wheel | Scroll transcript history (input box stays pinned at the bottom) |
-| `Shift+↑` / `Shift+↓` · `Home` / `End` | Scroll one line, jump to the oldest row, or back to the live tail |
-| `Esc` / `Ctrl+C` · `Ctrl+D` | Interrupt active turn, clear input, or exit on empty prompt |
-"""
+proc dotJoin(parts: openArray[string]): string =
+  ## Join values in text color with structural `·` separators in the dim color.
+  for i, part in parts:
+    if i > 0: result.add(styleHint(" · "))
+    result.add(styleText(part))
+
+proc styleHelpKey(key: string): string =
+  ## Show command and key names in text color; separators and argument placeholders stay dim.
+  let tokens = key.split(' ')
+  for i, token in tokens:
+    if i > 0: result.add(" ")
+    if token == "·" or token.startsWith("["):
+      result.add(styleHint(token))
+    else:
+      let argAt = token.find('<')
+      if argAt > 0:
+        result.add(styleText(token[0 ..< argAt]) & styleHint(token[argAt .. ^1]))
+      else:
+        result.add(styleText(token))
+
+proc renderHelpSections(heading: string, sections: openArray[HelpSection], cols: int): seq[string] =
+  ## Render help as aligned key/description rows using theme colors only.
+  let width = clamp(cols - 1, 24, 96)
+  var keyWidth = 0
+  for section in sections:
+    for (key, _) in section.rows:
+      keyWidth = max(keyWidth, visibleWidth(key))
+  keyWidth = min(keyWidth, 28)
+  let descIndent = 4 + keyWidth + 2
+  let stacked = width - descIndent < 28
+  result.add("  " & styleBold(styleText(heading)))
+  for section in sections:
+    result.add("")
+    result.add("  " & styleHint(section.title))
+    for (key, desc) in section.rows:
+      let keyW = visibleWidth(key)
+      if stacked or keyW > keyWidth:
+        result.add(wrapAnsiText(styleHelpKey(key), width, firstIndent = "    ", contIndent = "    "))
+        let pad = if stacked: "      " else: " ".repeat(descIndent)
+        result.add(wrapAnsiText(styleMuted(desc), width, firstIndent = pad, contIndent = pad))
+      else:
+        let lead = "    " & styleHelpKey(key) & " ".repeat(keyWidth - keyW + 2)
+        result.add(wrapAnsiText(styleMuted(desc), width, firstIndent = lead,
+          contIndent = " ".repeat(descIndent)))
+  result.add("")
 
 proc handleCopyCommand*(rt: AgentRuntime, argStr: string, vp: DockViewport = nil) =
   proc say(s: string) =
@@ -1617,24 +1682,49 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
 
   let keyReady = rt.providerRegistry.resolveProviderApiKey(rt.cfg, rt.currentModel.provider, rt.cliApiKey).isSome
 
+  let (bannerCols, _) = terminalSize()
+  let bannerWidth = clamp(bannerCols - 1, 16, 76)
+  let bannerRule = styleBorder("─".repeat(bannerWidth))
+  proc bannerRow(label, value: string): seq[string] =
+    ## Keep values aligned in their own column; stack them under the label when too narrow.
+    if bannerWidth - 15 >= 24:
+      wrapAnsiText(value, bannerWidth, firstIndent = "    " & styleHint(alignLeft(label, 11)),
+        contIndent = " ".repeat(15))
+    else:
+      @["    " & styleHint(label)] &
+        wrapAnsiText(value, bannerWidth, firstIndent = "      ", contIndent = "      ")
+  var resources = @[$rt.toolRegistry.activeNames.len & " tools"]
+  if rt.skills.len > 0:
+    resources.add($rt.skills.len & " skills")
+  if rt.promptTemplates.len > 0:
+    resources.add($rt.promptTemplates.len & " prompts")
+  if rt.mcpManager.servers.len > 0:
+    resources.add($rt.mcpManager.servers.len & " MCP")
+  if rt.cfg.contextFiles.len > 0:
+    resources.add($rt.cfg.contextFiles.len & " AGENTS.md")
+  let modelText = styleText(rt.currentModel.provider & "/" & rt.currentModel.id & " (" & rt.currentModel.name & ")") &
+                   (if keyReady: styleSuccess(" ✓")
+                    else: styleWarning(" (no key — run /login " & rt.currentModel.provider & ")"))
+
   var banner: seq[string] = @[]
-  banner.add(styleBold(styleBrand(NiMark & " ni - coding agent")) & styleMuted(" · v" & NiVersion))
-  banner.add(styleMuted("  Native intelligence, built with Nim."))
-  banner.add(
-    styleMuted("  Model · ") & styleBrand(rt.currentModel.provider & "/" & rt.currentModel.id) &
-                   styleMuted(" (" & rt.currentModel.name & ")") &
-                   (if keyReady: styleSuccess(" ✓") else: styleWarning(" (no key — run /login " & rt.currentModel.provider & ")")))
-  banner.add(
-    styleMuted("  Resources · ") &
-                   $rt.toolRegistry.activeNames.len & " tools · " &
-                   $rt.skills.len & " skills · " &
-                   $rt.promptTemplates.len & " prompts · " &
-                   $rt.mcpManager.servers.len & " MCP" &
-                   (if rt.cfg.contextFiles.len > 0: " · " & $rt.cfg.contextFiles.len & " AGENTS.md" else: ""))
-  banner.add(styleHint("  Shortcuts · /model switch · /help commands · Tab complete · Ctrl+J newline · Esc interrupt"))
+  banner.add(bannerRule)
+  const bannerSlogan = "Native intelligence, built with Nim."
+  let bannerTitle = styleBold(styleBrand(NiMark & " ni")) & styleText(" · v" & NiVersion)
+  if 2 + visibleWidth(bannerTitle) + 5 + bannerSlogan.len <= bannerWidth:
+    banner.add("  " & bannerTitle & styleText("  —  " & bannerSlogan))
+  else:
+    banner.add("  " & bannerTitle)
+    banner.add(wrapAnsiText(styleText(bannerSlogan), bannerWidth, firstIndent = "    ", contIndent = "    "))
+  banner.add(wrapAnsiText(styleMuted("Inspired by Pi · works out of the box with Pi config."),
+                   bannerWidth, firstIndent = "    ", contIndent = "    "))
+  banner.add("")
+  banner.add(bannerRow("Model", modelText))
+  banner.add(bannerRow("Resources", dotJoin(resources)))
+  banner.add(bannerRow("Shortcuts", dotJoin(["/model", "/help", "Tab complete", "Ctrl+J newline", "Esc stop"])))
+  banner.add(bannerRule)
   banner.add("")
   for d in rt.cfg.diagnostics & rt.mcpManager.diagnostics:
-    banner.add("  " & styleWarning("! " & d))
+    banner.add(wrapAnsiText(styleWarning("! " & d), bannerWidth, firstIndent = "  ", contIndent = "    "))
 
   let ed = newInputEditor(
     workspaceRoot = rt.cfg.cwd,
@@ -1904,9 +1994,9 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         vp.suspendDock()
         break
       of "/help", "/?":
-        vp.printAboveDock(indentLines(renderMarkdown(helpMarkdown(), max(36, cols - 4)), "  ") & @[""])
+        vp.printAboveDock(renderHelpSections("Commands", helpSections, cols))
       of "/hotkeys", "/keys":
-        vp.printAboveDock(indentLines(renderMarkdown(hotkeysMarkdown(), max(36, cols - 4)), "  ") & @[""])
+        vp.printAboveDock(renderHelpSections("Editor shortcuts", hotkeySections, cols))
       of "/copy":
         handleCopyCommand(rt, arg, vp)
       of "/diff":
